@@ -184,8 +184,20 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     let mut peers: Vec<BTreeMap<String, String>> = Vec::new();
     let mut current: Option<&mut BTreeMap<String, String>> = None;
 
+    // Tolerate a UTF-8 BOM (some Windows editors/downloads add one).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (i, raw_line) in text.lines().enumerate() {
-        let raw = raw_line.trim();
+        // `lines()` + trim already handles CRLF. Also drop inline
+        // comments (`Address = 10.0.0.2/32 # home`) some providers add;
+        // no valid value contains " #" or " ;".
+        let without_comment = raw_line
+            .split(" #")
+            .next()
+            .unwrap_or(raw_line)
+            .split(" ;")
+            .next()
+            .unwrap_or(raw_line);
+        let raw = without_comment.trim();
         if raw.is_empty() || raw.starts_with('#') || raw.starts_with(';') {
             continue;
         }
@@ -527,6 +539,18 @@ mod tests {
         assert!(out.contains("BindAddress = 127.0.0.1:25344"));
         assert!(out.contains("CheckAlive = 1.1.1.1"));
         assert!(build_wireproxy_conf(&parsed, 0).is_err());
+    }
+
+    #[test]
+    fn parses_windows_file_shape_crlf_bom_inline_comments() {
+        // Real-world downloaded .conf on Windows: BOM, CRLF, comments,
+        // loose spacing around '='.
+        let text = format!(
+            "\u{feff}# Windscribe config\r\n[Interface]\r\nPrivateKey={PRIV}\r\nAddress = 10.200.200.2/32 # tunnel\r\nDNS = 10.255.255.1\r\nMTU = 1280\r\n\r\n[Peer]\r\nPublicKey = {PUB}\r\nPresharedKey = {PSK} ; shared\r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = au-syd.windscribe.com:443\r\nPersistentKeepalive = 25\r\n"
+        );
+        let parsed = parse_wireguard_conf(&text).unwrap();
+        assert_eq!(parsed.peer.endpoint.port, 443);
+        assert!(summarize(&parsed).full_tunnel);
     }
 
     #[test]

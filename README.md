@@ -26,6 +26,13 @@ It is a native Rust app (Tauri 2 + your OS webview), so the installer is a few m
 - **Manual proxy too** — SOCKS5/HTTP proxy route, or plain Direct, with the same fail-closed verification.
 - **Lightweight** — Rust core, system webview, no bundled Chromium. Dark/light/auto themes, plain-language UI.
 
+## What's new in 0.1.1
+
+- **Fixed: dialogs could be covered by the account page** (import, add/rename/delete account) and their buttons were unclickable on Windows. Account views now hide while a dialog is open and come back when it closes.
+- **Fixed: a disabled dialog button could stay disabled** in the next dialog.
+- Import is more forgiving: the file picker opens in front of the app, errors show inside the dialog, and you can **paste the config text** instead if the picker misbehaves. Configs with Windows line endings (CRLF), a BOM, or inline comments now parse.
+- Toasts moved over the sidebar so the account page cannot hide them; Escape closes dialogs; click the version note in the sidebar for copyable diagnostics (safe to share, no keys).
+
 ## Download
 
 Grab the installer for your OS from the [latest release](https://github.com/moccalatte/muse-deck/releases/latest):

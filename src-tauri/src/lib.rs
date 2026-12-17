@@ -48,6 +48,10 @@ struct AppState {
     route_lock: Arc<Mutex<()>>,
     generation: AtomicU64,
     current_proxy: Mutex<Option<Url>>,
+    /// True while a shell modal is open. Account webviews are native and
+    /// layered above the shell, so they must stay hidden then or they
+    /// cover the modal and swallow its clicks.
+    modal_open: Mutex<bool>,
 }
 
 #[derive(Clone, Serialize)]
@@ -381,7 +385,8 @@ fn create_account_webview(
         let store = state.store.lock().unwrap();
         store.state.active_account_id.clone()
     };
-    if active_id.as_deref() != Some(account.id.as_str()) {
+    let modal_open = *state.modal_open.lock().unwrap();
+    if modal_open || active_id.as_deref() != Some(account.id.as_str()) {
         let _ = webview.hide();
     } else {
         let _ = webview.set_focus();
@@ -742,9 +747,10 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         store.save_state()?;
         store.state.accounts.clone()
     };
+    let modal_open = *app.state::<AppState>().modal_open.lock().unwrap();
     for account in &accounts {
         if let Some(webview) = app.get_webview(&account_label(&account.id)) {
-            if account.id == account_id {
+            if account.id == account_id && !modal_open {
                 let bounds = *app.state::<AppState>().bounds.lock().unwrap();
                 let _ = webview.set_position(LogicalPosition::new(bounds.x, bounds.y));
                 let _ = webview.set_size(LogicalSize::new(bounds.width, bounds.height));
@@ -814,15 +820,42 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
     Ok(snapshot(&app))
 }
 
+/// Hide account webviews while a shell modal is open (they are native
+/// views layered above the shell and would cover the modal), restore the
+/// active account when it closes.
 #[tauri::command]
-async fn import_profile(
-    app: AppHandle,
+async fn set_modal_open(app: AppHandle, open: bool) -> Result<(), String> {
+    let (accounts, active_id, bounds) = {
+        let state = app.state::<AppState>();
+        *state.modal_open.lock().unwrap() = open;
+        let bounds = *state.bounds.lock().unwrap();
+        let store = state.store.lock().unwrap();
+        (
+            store.state.accounts.clone(),
+            store.state.active_account_id.clone(),
+            bounds,
+        )
+    };
+    for account in &accounts {
+        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
+            if !open && active_id.as_deref() == Some(account.id.as_str()) {
+                let _ = webview.set_position(LogicalPosition::new(bounds.x, bounds.y));
+                let _ = webview.set_size(LogicalSize::new(bounds.width, bounds.height));
+                let _ = webview.show();
+            } else {
+                let _ = webview.hide();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn import_profile_inner(
+    app: &AppHandle,
     provider: String,
     name: String,
-    path: String,
+    text: String,
 ) -> Result<Snapshot, String> {
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Could not read that file: {e}"))?;
     let parsed = wgconf::parse_wireguard_conf(&text).map_err(|e| e.0)?;
     let summary = wgconf::summarize(&parsed);
     let profile = VpnProfileMeta {
@@ -842,12 +875,39 @@ async fn import_profile(
     }
     if !summary.full_tunnel {
         toast(
-            &app,
+            app,
             "Note: this config does not route all traffic (AllowedIPs is not 0.0.0.0/0).",
         );
     }
-    emit_state(&app);
-    Ok(snapshot(&app))
+    emit_state(app);
+    Ok(snapshot(app))
+}
+
+#[tauri::command]
+async fn import_profile(
+    app: AppHandle,
+    provider: String,
+    name: String,
+    path: String,
+) -> Result<Snapshot, String> {
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Could not read that file: {e}"))?;
+    import_profile_inner(&app, provider, name, text)
+}
+
+/// Paste fallback for when the native file picker misbehaves. Same strict
+/// parser and encrypted storage; the text is never logged.
+#[tauri::command]
+async fn import_profile_text(
+    app: AppHandle,
+    provider: String,
+    name: String,
+    text: String,
+) -> Result<Snapshot, String> {
+    if text.trim().is_empty() {
+        return Err("Paste the whole .conf contents first.".to_string());
+    }
+    import_profile_inner(&app, provider, name, text)
 }
 
 #[tauri::command]
@@ -987,12 +1047,25 @@ async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn pick_conf_file(app: AppHandle) -> Result<Option<String>, String> {
-    let file = app
+    // Non-blocking picker with an explicit parent window so the dialog
+    // reliably comes to the front on Windows instead of opening behind
+    // the account webview.
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let mut builder = app
         .dialog()
         .file()
-        .add_filter("WireGuard config", &["conf"])
-        .blocking_pick_file();
-    Ok(file.map(|f| f.to_string()))
+        .set_title("Choose a WireGuard .conf file")
+        .add_filter("WireGuard config", &["conf", "txt"]);
+    if let Some(window) = app.get_window("main") {
+        builder = builder.set_parent(&window);
+    }
+    builder.pick_file(move |file| {
+        let path = file.and_then(|f| f.into_path().ok()).map(|p| p.to_string_lossy().to_string());
+        let _ = tx.send(path);
+    });
+    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+        .await
+        .map_err(|e| format!("File picker failed: {e}"))
 }
 
 #[tauri::command]
@@ -1120,6 +1193,7 @@ pub fn run() {
                 route_lock: Arc::new(Mutex::new(())),
                 generation: AtomicU64::new(0),
                 current_proxy: Mutex::new(None),
+                modal_open: Mutex::new(false),
             });
 
             let window = WindowBuilder::new(app, "main")
@@ -1151,7 +1225,9 @@ pub fn run() {
             switch_account,
             rename_account,
             delete_account,
+            set_modal_open,
             import_profile,
+            import_profile_text,
             select_profile,
             rename_profile,
             delete_profile,

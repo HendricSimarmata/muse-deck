@@ -65,7 +65,24 @@ interface ModalOptions {
   okLabel?: string;
   cancelLabel?: string | null;
   wide?: boolean;
-  onOk?: (value: string) => void | Promise<void>;
+  /** Return false to keep the modal open (e.g. file picker cancelled). */
+  onOk?: (value: string) => void | boolean | Promise<void | boolean>;
+}
+
+let modalOpen = false;
+
+/**
+ * The account page is a native child webview layered above this shell, so
+ * anything drawn in the shell over the account pane (modal, toast) would
+ * be covered and unclickable. While a modal is open the native account
+ * webviews are hidden; closing the modal restores the active one.
+ */
+async function setNativeViewsHiddenForModal(open: boolean) {
+  try {
+    await invoke("set_modal_open", { open });
+  } catch {
+    // Best effort: the modal still works in the sidebar area.
+  }
 }
 
 function showModal(options: ModalOptions) {
@@ -85,6 +102,11 @@ function showModal(options: ModalOptions) {
   }
   const ok = $<HTMLButtonElement>("modal-ok");
   const cancel = $<HTMLButtonElement>("modal-cancel");
+  // Always reset button state: a previous modal (e.g. import with an
+  // unsupported provider) must never leave OK disabled for the next one.
+  ok.disabled = false;
+  ok.style.opacity = "1";
+  cancel.disabled = false;
   ok.textContent = options.okLabel ?? "OK";
   if (options.cancelLabel === null) {
     cancel.classList.add("hidden");
@@ -92,25 +114,56 @@ function showModal(options: ModalOptions) {
     cancel.classList.remove("hidden");
     cancel.textContent = options.cancelLabel ?? "Cancel";
   }
+  modalOpen = true;
   backdrop.classList.remove("hidden");
+  void setNativeViewsHiddenForModal(true);
   if (options.input) input.focus();
 
   const close = () => {
+    if (!modalOpen) return;
+    modalOpen = false;
     backdrop.classList.add("hidden");
     ok.onclick = null;
     cancel.onclick = null;
     backdrop.onclick = null;
+    document.onkeydown = null;
+    void setNativeViewsHiddenForModal(false);
   };
   cancel.onclick = close;
   backdrop.onclick = (event) => {
     if (event.target === backdrop) close();
   };
+  document.onkeydown = (event) => {
+    if (event.key === "Escape") close();
+  };
   ok.onclick = async () => {
+    if (ok.disabled) return;
     const value = input.value;
-    close();
+    const wasDisabled = ok.disabled;
+    ok.disabled = true;
+    cancel.disabled = true;
     try {
-      await options.onOk?.(value);
+      const keepOpen = (await options.onOk?.(value)) === false;
+      if (keepOpen) {
+        ok.disabled = wasDisabled;
+        cancel.disabled = false;
+        return;
+      }
+      close();
     } catch (error) {
+      // Show the error inside the modal (visible, copyable) instead of
+      // only a toast that the native account view could cover.
+      const text = typeof error === "string" ? error : "Something went wrong.";
+      let errorEl = document.getElementById("modal-error");
+      if (!errorEl) {
+        errorEl = document.createElement("p");
+        errorEl.id = "modal-error";
+        errorEl.className = "modal-error";
+        $("modal-body").appendChild(errorEl);
+      }
+      errorEl.textContent = text;
+      ok.disabled = wasDisabled;
+      cancel.disabled = false;
       fail(error);
     }
   };
@@ -374,6 +427,12 @@ function showImportFlow() {
       <div id="import-guide" style="margin-top:12px"></div>
       <label class="field-label" for="import-name">Profile name</label>
       <input id="import-name" type="text" placeholder="e.g. Australia — Sydney" autocomplete="off">
+      <details id="import-paste-box">
+        <summary>File picker not working? Paste the config instead</summary>
+        <label class="field-label" for="import-paste">Paste the whole .conf contents</label>
+        <textarea id="import-paste" rows="6" spellcheck="false" autocomplete="off" placeholder="[Interface]&#10;PrivateKey = …"></textarea>
+        <p class="provider-note">Pasted configs go through the same strict parser and encrypted storage. The text is never logged.</p>
+      </details>
     `,
     okLabel: "Choose .conf file…",
     onOk: async () => {
@@ -381,12 +440,21 @@ function showImportFlow() {
       const provider = providerById(providerId);
       if (provider.status !== "wireguard") {
         toast(`${provider.name} cannot be imported yet — see the note in the guide.`);
-        return;
+        return false;
       }
       const name =
         $<HTMLInputElement>("import-name").value.trim() || `${provider.name} profile`;
+      const pasted = $<HTMLTextAreaElement>("import-paste").value.trim();
+      if (pasted) {
+        await invoke("import_profile_text", { provider: providerId, name, text: pasted });
+        toast("VPN profile imported. Flip the VPN switch to connect.");
+        return;
+      }
       const path = await invoke<string | null>("pick_conf_file");
-      if (!path) return;
+      if (!path) {
+        toast("No file chosen — import cancelled.");
+        return false;
+      }
       await invoke("import_profile", { provider: providerId, name, path });
       toast("VPN profile imported. Flip the VPN switch to connect.");
     },
@@ -413,6 +481,36 @@ function showImportFlow() {
   };
   select.addEventListener("change", update);
   update();
+  const paste = $<HTMLTextAreaElement>("import-paste");
+  paste.addEventListener("input", () => {
+    $<HTMLButtonElement>("modal-ok").textContent = paste.value.trim()
+      ? "Import pasted config"
+      : "Choose .conf file…";
+  });
+}
+
+function showDiagnostics() {
+  const snap = snapshot;
+  const lines = [
+    `Muse Deck v${snap?.version ?? "?"}`,
+    `Route: ${snap?.route.kind ?? "?"} · phase: ${snap?.phase ?? "?"}`,
+    `Accounts: ${snap?.accounts.length ?? 0} · VPN profiles: ${snap?.profiles.length ?? 0}`,
+    `Encryption available: ${snap?.encryptionAvailable ? "yes" : "no"}`,
+    `Public IP shown: ${snap?.publicIp ?? "unknown"}`,
+    `Last message: ${snap?.message ?? "none"}`,
+    ...(snap?.warnings.map((w) => `Warning: ${w}`) ?? []),
+  ];
+  showModal({
+    title: "Diagnostics",
+    wide: true,
+    bodyHtml: `<p>Safe to share when reporting a bug — no keys or configs included.</p>
+      <pre id="diagnostics-text" class="diagnostics">${escapeHtml(lines.join("\n"))}</pre>`,
+    okLabel: "Copy diagnostics",
+    onOk: async () => {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      toast("Diagnostics copied.");
+    },
+  });
 }
 
 function wireEvents() {
@@ -442,6 +540,9 @@ function wireEvents() {
     }
   });
 
+  $("version-note").addEventListener("click", showDiagnostics);
+  $("version-note").title = "Click for diagnostics (safe to share)";
+  $("version-note").style.cursor = "pointer";
   $("import-profile").addEventListener("click", showImportFlow);
   $("profile-help").addEventListener("click", showImportFlow);
   $("route-retry").addEventListener("click", async () => {
