@@ -70,6 +70,10 @@ struct Snapshot {
 
 fn snapshot(app: &AppHandle) -> Snapshot {
     let state = app.state::<AppState>();
+    let phase = state.machine.lock().unwrap().phase;
+    let public_ip = state.public_ip.lock().unwrap().clone();
+    let direct_ip = state.direct_ip.lock().unwrap().clone();
+    let message = state.message.lock().unwrap().clone();
     let store = state.store.lock().unwrap();
     Snapshot {
         accounts: store.state.accounts.clone(),
@@ -77,10 +81,10 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         profiles: store.state.profiles.clone(),
         selected_profile_id: store.state.selected_profile_id.clone(),
         route: store.state.route.clone(),
-        phase: state.machine.lock().unwrap().phase,
-        public_ip: state.public_ip.lock().unwrap().clone(),
-        direct_ip: state.direct_ip.lock().unwrap().clone(),
-        message: state.message.lock().unwrap().clone(),
+        phase,
+        public_ip,
+        direct_ip,
+        message,
         encryption_available: store.encryption_available(),
         warnings: store.warnings.clone(),
         theme: store.state.theme.clone(),
@@ -656,10 +660,9 @@ async fn retry_route(app: AppHandle) -> Result<Snapshot, String> {
 async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
     let (phase, proxy) = {
         let state = app.state::<AppState>();
-        (
-            state.machine.lock().unwrap().phase,
-            state.current_proxy.lock().unwrap().clone(),
-        )
+        let phase = state.machine.lock().unwrap().phase;
+        let proxy = state.current_proxy.lock().unwrap().clone();
+        (phase, proxy)
     };
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -703,10 +706,9 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
     };
     let (allowed, proxy) = {
         let state = app.state::<AppState>();
-        (
-            state.machine.lock().unwrap().traffic_allowed(),
-            state.current_proxy.lock().unwrap().clone(),
-        )
+        let allowed = state.machine.lock().unwrap().traffic_allowed();
+        let proxy = state.current_proxy.lock().unwrap().clone();
+        (allowed, proxy)
     };
     if allowed {
         // Hide others, create the new one visible.
