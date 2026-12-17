@@ -21,40 +21,18 @@ It is a native Rust app (Tauri 2 + your OS webview), so the installer is a few m
 
 - **Multi-account, truly isolated** — add as many accounts as you like; cookies, storage, and cache never mix between them (WebView2 named profiles on Windows, `WKWebsiteDataStore` on macOS, per-account data directories on Linux). Switching is instant and background accounts stay signed in.
 - **One-click built-in VPN** — import a WireGuard `.conf` once, then flip one switch. The VPN is global for the whole app: every account shares the same exit IP, and switching accounts never changes it.
-- **Fail-closed, always** — while the VPN connects (or if it drops), account pages are blocked instead of loading on your real IP. "Connected" only appears after the app proves your public IP actually changed through the tunnel.
-- **Bring your own VPN** — works with any provider that offers manual WireGuard configs (see the table below). Your config is stored encrypted with your OS keychain and never leaves your machine except to your VPN server.
-- **Manual proxy too** — SOCKS5/HTTP proxy route, or plain Direct, with the same fail-closed verification.
-- **Lightweight** — Rust core, system webview, no bundled Chromium. Dark/light/auto themes, plain-language UI.
+- **Fail-closed, always** — while the VPN connects (or if it drops), account pages are blocked instead of loading on your real IP. "Connected" only appears after the app proves your public IP actually changed through the tunnel. A confirmed drop auto-reconnects a few times with backoff, still blocked throughout.
+- **Bring your own VPN** — works with any provider that offers manual WireGuard configs (see the table below), including Proton VPN Free. Your config is stored encrypted with your OS keychain and never leaves your machine except to your VPN server.
 - **Privacy isolation** — account pages present the VPN location's timezone and language (Auto), or your custom choice, instead of your system values. Geolocation is blocked by default (or faked to the VPN city), and WebRTC is blocked so no IP can leak around the route.
+- **Manual proxy too** — SOCKS5/HTTP proxy route, or plain Direct, with the same fail-closed verification.
+- **Built-in leak test** — one click opens a test page inside the account pane (same route, same isolation) showing exit IP + approximate location, presented timezone/language, geolocation and WebRTC status, with a plain verdict against the selected profile.
+- **Encrypted backup** — export accounts, VPN profiles and settings to one password-encrypted file (Argon2id + AES-256-GCM) and import it on another machine. Muse sign-in sessions are not included; you sign in again after importing.
+- **Optional app lock** — password/PIN lock (off by default) with auto-lock after idle, lock hotkey, escalating delays after wrong attempts, and account traffic blocked while locked. No recovery: forgetting it means resetting app data.
+- **Tray, hotkey, update check** — tray menu with route status, global hotkey to toggle the VPN (default Ctrl+Alt+V, changeable/off), optional close-to-tray, and a polite update check against GitHub Releases that never downloads anything by itself.
+- **Comfortable window** — page zoom (− / % / +, Ctrl+±/0) so the Muse composer fits narrow windows, reload/back/forward/home that work from toolbar and keyboard, dark/light/auto themes, plain-language UI.
+- **Lightweight** — Rust core, system webview, no bundled Chromium; installers are a few megabytes on Windows/macOS.
 
-## What's new in 0.1.4
-
-- **Privacy isolation (new sidebar section).** A Singapore exit IP no longer sits next to an Asia/Jakarta browser timezone: with **Auto** (the default), account pages present the selected VPN profile's timezone and language — detected from the profile name/endpoint, falling back to UTC when unknown. **Custom** lets you pick any listed timezone/language; **System** turns the spoof off. Geolocation is **blocked by default**, can be faked to the VPN city, or set to System. WebRTC is blocked by default. Changing a setting reloads account pages with the new values.
-  - Honest limits: this covers the browser-visible signals (Intl/Date timezone, `navigator.language`, geolocation, WebRTC; on Windows the Accept-Language header too, applied at app start). It cannot change the **timezone stored on your Muse account itself** — change that in each account's Muse settings. Hardware/screen fingerprint signals are deliberately not spoofed: inconsistent values are easier to detect than honest ones.
-- **Fixed: reload that silently did nothing.** The toolbar reload now falls back through native reload → JS reload → navigate, and shows a "Reloading…" toast. Ctrl+R / F5 and Alt+←/→ now also work while the account page has focus.
-- **Fixed: account page could cover the toolbar or clip the composer.** Account-view bounds are now clamped in Rust inside the window and below the toolbar, and re-measured after resize/maximize/DPI changes, so nav buttons always receive clicks and the page bottom is never cut off. A page-zoom control (− / % / + in the toolbar, Ctrl+±/0) helps the Muse composer fit narrow windows, and the sidebar is denser so it fits a 900×600 window.
-- **Audit fixes:** importing the same `.conf` twice is now refused with a clear message; oversized/wrong files are rejected up front; switching VPN profile while connected reconnects in the backend (no caller can forget); the exit IP is re-verified every minute while connected (sleep/resume, silent tunnel death → blocked, never leaked); manual proxy hosts are validated; sign-in popups are clamped to the window.
-
-## What's new in 0.1.3
-
-- **Fixed (again, properly): the import dialog could still extend below the window on Windows**, with its Cancel / Choose .conf buttons unreachable and the body refusing to scroll — windowed or maximized. The dialog layout no longer relies on CSS viewport units or grid centering: it is height-clamped in JS from the measured window size, centers with `margin: auto` inside a scrollable backdrop, and the shell webview is explicitly refit to the window on every resize/DPI change.
-- **The import dialog is compact now**: provider, status, and profile name up front; the step-by-step provider guide is collapsed behind "How to get the .conf" and can no longer push the buttons off-screen.
-- **Single instance**: launching Muse Deck again focuses the running app instead of opening a second copy that could overwrite your saved profiles/accounts.
-- Saved state is harder to lose: unreadable state files now warn loudly instead of silently resetting, and state writes retry on filesystems that refuse rename-over-existing. Diagnostics (click the version note) now include the shell viewport size.
-
-## What's new in 0.1.2
-
-- **Fixed: turning the VPN on could leave the account page stuck on "Preparing your account…" forever** (Windows error `0x8007139F`). Account webviews are no longer recreated when the route changes — account pages now use one fixed local forwarder, and toggling the VPN just flips where that forwarder sends traffic. Pages reload in place; logins survive.
-- **Fixed: the import dialog could be cut off** in small windows. Dialogs now cap at the viewport height, scroll their body, and always keep their buttons visible.
-- Route errors always come with a working **Try again / Use Direct** exit, and a long "Connecting…" surfaces those actions instead of freezing.
-- QUIC/WebRTC UDP is disabled on Windows so account traffic cannot bypass the route.
-
-## What's new in 0.1.1
-
-- **Fixed: dialogs could be covered by the account page** (import, add/rename/delete account) and their buttons were unclickable on Windows. Account views now hide while a dialog is open and come back when it closes.
-- **Fixed: a disabled dialog button could stay disabled** in the next dialog.
-- Import is more forgiving: the file picker opens in front of the app, errors show inside the dialog, and you can **paste the config text** instead if the picker misbehaves. Configs with Windows line endings (CRLF), a BOM, or inline comments now parse.
-- Toasts moved over the sidebar so the account page cannot hide them; Escape closes dialogs; click the version note in the sidebar for copyable diagnostics (safe to share, no keys).
+Release history lives in the [CHANGELOG](CHANGELOG.md).
 
 ## Download
 
@@ -72,7 +50,7 @@ Verify your download against `SHA256SUMS.txt` in the same release:
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
-> Installers are not code-signed yet, so Windows SmartScreen / macOS Gatekeeper may warn on first launch. On Windows choose **More info → Run anyway**; on macOS right-click the app and choose **Open**.
+> Installers are not code-signed yet, so Windows SmartScreen / macOS Gatekeeper may warn on first launch. On Windows choose **More info → Run anyway**; on macOS right-click the app and choose **Open**. Installing over an older version keeps your accounts and profiles.
 
 ## Quick start
 
@@ -94,7 +72,7 @@ Verified against each provider's official help pages (December 2026):
 | **Surfshark** | ✅ | Account → VPN → Manual setup → WireGuard → generate key pair → Locations → download `.conf`. [Guide](https://support.surfshark.com/hc/en-us/articles/12672238950290-How-to-set-up-WireGuard-on-FRITZ-Box) |
 | **NordVPN** | ✅ | Nord Account → NordVPN → Advanced Settings → Set up NordVPN manually → pick a server → WireGuard → Download config. [Guide](https://support.nordvpn.com/hc/en-us/articles/19617516982929-How-to-find-various-server-configuration-files-for-NordVPN) |
 | **Mullvad** | ✅ | Log in → WireGuard configuration generator → download. [FAQ](https://mullvad.net/en/help/faq) |
-| **Proton VPN** | ✅ (free plan too) | account.protonvpn.com → Downloads → WireGuard configuration → Create → Download. [Guide](https://protonvpn.com/support/wireguard-configurations) |
+| **Proton VPN** | ✅ Free works too (verified 18 Dec 2026) | account.protonvpn.com → Downloads → WireGuard configuration → Create → Download. Free: servers in 10 countries (NL, JP, RO, PL, NO, CH, SG, MX, CA, US), 1 device at a time, VPN Accelerator only (NetShield/Moderate NAT/Secure Core/port forwarding are paid). [Guide](https://protonvpn.com/support/wireguard-configurations) |
 | **IVPN** | ✅ | Client Area → config generator → download zip, extract the `.conf`. [Guide](https://www.ivpn.net/setup/windows-10-wireguard) |
 | **AirVPN** | ✅ | Config Generator → Generate → download/extract the `.conf`. [Guide](https://airvpn.org/ios/wireguard/appstore/) |
 | **hide.me** | ✅ | Member Area → WireGuard → Generate keys → choose server → Download. [Guide](https://hide.me/en/help/fritzbox-wireguard-vpn-client-hide-me/) |
@@ -114,6 +92,16 @@ OpenVPN (`.ovpn`) is a different format and a different engine; Muse Deck does n
 1. Run your provider's app with **split tunneling** set to route only Muse Deck, and leave Muse Deck itself on **Direct**. Your other apps keep their normal IP.
 2. Use a provider from the ✅ list above for the built-in one-click VPN.
 
+## Privacy isolation
+
+A VPN exit IP in Singapore next to a browser timezone of Asia/Jakarta is an obvious mismatch. The **Privacy isolation** section in the sidebar controls what account pages see:
+
+- **Timezone / language** — **Auto** (default) follows the selected VPN profile's location, detected from the profile name/endpoint (keep the country in the name, e.g. `NL-FREE` or `SG - Laksa`); unknown locations fall back to UTC. **Custom** lets you pick any listed timezone/language; **System** turns the spoof off. On Direct, Auto presents system values instead of inventing a mismatch.
+- **Geolocation** — **blocked by default**, can be faked to the VPN city, or set to System (real location, explicit opt-in only).
+- **WebRTC** — blocked by default so no IP can leak around the route. Camera/microphone/notification permissions are denied by default.
+
+Honest limits: this covers the browser-visible signals (Intl/Date timezone, `navigator.language`, geolocation, WebRTC; on Windows the Accept-Language header too, applied at app start). It cannot change the **timezone stored on your Muse account itself** — change that in each account's Muse settings. Hardware/screen fingerprint signals are deliberately not spoofed: inconsistent values are easier to detect than honest ones.
+
 ## How it works
 
 ```
@@ -130,8 +118,8 @@ OpenVPN (`.ovpn`) is a different format and a different engine; Muse Deck does n
 
 - The tunnel engine is [wireproxy](https://github.com/windtf/wireproxy) (ISC-licensed, userspace WireGuard), pinned to a specific version and SHA-256-verified at build time, bundled as a sidecar. It binds SOCKS5 to `127.0.0.1` on a random port — nothing is exposed to your network.
 - Toggling the route first sets the forwarder to **Blocked** (every connection refused, live connections aborted, pages hidden), brings the tunnel up, waits for its health check, and probes the public IP **through** the tunnel. Only after the IP is proven changed does the forwarder switch upstream and pages reload. If anything fails, pages stay blocked with a plain-language reason and a Try again / Use Direct exit. Domain names are forwarded unresolved through the VPN/manual proxy, so DNS does not leak locally; UDP/QUIC is refused/disabled so it cannot bypass the route.
-- Imported configs are parsed strictly (attribute whitelist; script/routing keys like `PostUp` are rejected) and stored AES-256-GCM-encrypted with a key in your OS keychain. The private key never reaches the frontend, logs, or this repo.
-- Public-IP checks go to small echo services (api.ipify.org and fallbacks), never to muse.ai.
+- Imported configs are parsed strictly (attribute whitelist; script/routing keys like `PostUp` are rejected) and stored AES-256-GCM-encrypted with a key in your OS keychain (Windows Credential Manager / macOS Keychain / Linux Secret Service). The private key never reaches the frontend, logs, or this repo.
+- Public-IP checks go to small echo services (api.ipify.org and fallbacks), never to muse.ai. No telemetry, no analytics, no servers of ours.
 
 ## Build from source
 
@@ -158,7 +146,6 @@ npm run typecheck
 - Android version
 - OpenVPN engine (ExpressVPN, PIA, and other `.ovpn` providers)
 - SSH tunnel route
-- Update notifications from GitHub Releases
 - Code-signed installers
 
 ## FAQ
@@ -170,13 +157,19 @@ No. Only Muse Deck's own traffic goes through the tunnel. Browsers and other app
 No — one global switch for the whole app, by design. Every account shares the exit IP; switching accounts never changes it.
 
 **What happens if the VPN drops mid-session?**
-Account traffic is blocked immediately (fail-closed) with a banner explaining why. Reconnect or switch to Direct; nothing silently falls back to your real IP.
+Account traffic is blocked immediately (fail-closed) and the app auto-reconnects a few times with backoff, still blocked throughout. If it cannot reconnect, you get a plain-language error with Try again / Use Direct. Nothing silently falls back to your real IP.
 
-**My network blocks UDP. Will it work?**
-WireGuard runs over UDP. If your network blocks UDP entirely, the tunnel will fail to connect and the app will say so while keeping traffic blocked. Try a config on port 443 (Windscribe offers this), another network, or the manual proxy route.
+**My profile says "Needs re-import" after updating. Why?**
+Versions up to 0.1.4 stored the vault key in a mock keychain that did not persist, so configs stored by those versions can no longer be decrypted. Click **Re-import .conf** on the profile and pick the same file once — from 0.1.5 on, the real OS keychain is used and profiles survive restarts. A saved manual-proxy password likewise needs re-entering once.
 
 **Why does Muse still guess my real city?**
 Two signals can give you away, and Muse Deck handles one of them. The browser signals (timezone, language, geolocation, WebRTC) are covered by Privacy isolation above. The other is the timezone/locale stored on your Muse account on Muse's servers — no app can change that for you. Open each account's Muse settings and set its timezone to match your VPN location (or wherever you want to appear). Also note: anything you told Muse in chat is in its memory regardless of IP or timezone.
+
+**Windows says the installer is unrecognized. Is it safe?**
+Installers are not code-signed yet, so SmartScreen warns on first launch. Verify the download against `SHA256SUMS.txt` in the release, then choose **More info → Run anyway**. On macOS, right-click the app and choose **Open**.
+
+**My network blocks UDP. Will it work?**
+WireGuard runs over UDP. If your network blocks UDP entirely, the tunnel will fail to connect and the app will say so while keeping traffic blocked. Try a config on port 443 (Windscribe offers this), another network, or the manual proxy route.
 
 **Google sign-in inside the app?**
 Sign-in popups open in the same isolated profile as the account. If a provider ever refuses sign-in inside a webview, use Muse's email sign-in instead.

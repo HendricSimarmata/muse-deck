@@ -8,7 +8,11 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 pub enum RoutePref {
     Direct,
     Vpn,
@@ -29,6 +33,10 @@ impl Default for RoutePref {
 impl RoutePref {
     pub fn is_direct(&self) -> bool {
         matches!(self, RoutePref::Direct)
+    }
+
+    pub fn kind_is_manual(&self) -> bool {
+        matches!(self, RoutePref::Manual { .. })
     }
 }
 
@@ -92,6 +100,120 @@ impl RouteMachine {
     }
 }
 
+/// What the tunnel monitor should do after an observation.
+///
+/// Field bug v0.1.4: VPN connected, ~1 minute later "tunnel dropped",
+/// repeat. The old monitor declared death after 3 failed `/readyz`
+/// checks (~6 s). But `/readyz` only proves an ICMP pong from
+/// 1.1.1.1 arrived within CheckAliveInterval+2 s — a provider that
+/// rate-limits or drops ICMP makes a perfectly healthy TCP tunnel
+/// look dead. Process exit is proof of death; a stale pong is only a
+/// suspicion that must be cross-checked with a real TCP probe
+/// through the tunnel before dropping the route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthAction {
+    Keep,
+    /// Pong has been stale long enough: probe the exit IP through
+    /// the tunnel. Probe OK (changed IP) = tunnel fine, ICMP is
+    /// just blocked. Probe failed/direct = really drop.
+    CrossCheck,
+    Drop,
+}
+
+/// Consecutive stale-pong ticks (monitor ticks every 2 s) tolerated
+/// before cross-checking: ~40 s. Traffic to a truly dead tunnel
+/// fails at the SOCKS layer meanwhile, so nothing leaks by waiting.
+pub const PONG_STALE_TICKS: u32 = 20;
+
+#[derive(Debug, Default)]
+pub struct HealthTracker {
+    stale_ticks: u32,
+}
+
+impl HealthTracker {
+    pub fn observe_process_exited(&mut self) -> HealthAction {
+        self.stale_ticks = 0;
+        HealthAction::Drop
+    }
+
+    pub fn observe_pong(&mut self, ready: bool) -> HealthAction {
+        if ready {
+            self.stale_ticks = 0;
+            return HealthAction::Keep;
+        }
+        self.stale_ticks += 1;
+        if self.stale_ticks >= PONG_STALE_TICKS {
+            // Reset so a successful cross-check gets a full new
+            // tolerance window instead of re-probing every tick.
+            self.stale_ticks = 0;
+            HealthAction::CrossCheck
+        } else {
+            HealthAction::Keep
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.stale_ticks = 0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Exit IP differs from direct: route is carrying traffic.
+    Changed,
+    /// Exit IP equals direct IP: possible leak, confirm once more.
+    Direct,
+    /// Probe could not complete (timeout, echo service down, ...).
+    Failed,
+}
+
+/// Periodic exit-IP reverify decisions. A single failed probe is
+/// never a drop (echo services rate-limit and time out); a direct-IP
+/// result must be confirmed by a second probe before dropping.
+#[derive(Debug, Default)]
+pub struct ReverifyTracker {
+    failed_probes: u32,
+    direct_seen: bool,
+}
+
+impl ReverifyTracker {
+    pub fn observe(&mut self, outcome: ProbeOutcome) -> HealthAction {
+        match outcome {
+            ProbeOutcome::Changed => {
+                self.failed_probes = 0;
+                self.direct_seen = false;
+                HealthAction::Keep
+            }
+            ProbeOutcome::Direct => {
+                if self.direct_seen {
+                    self.direct_seen = false;
+                    HealthAction::Drop
+                } else {
+                    self.direct_seen = true;
+                    HealthAction::CrossCheck
+                }
+            }
+            ProbeOutcome::Failed => {
+                self.failed_probes += 1;
+                if self.failed_probes >= 3 {
+                    self.failed_probes = 0;
+                    // Three minutes of failed probes: cross-check
+                    // tunnel health before deciding. The caller
+                    // drops only if the tunnel also looks dead.
+                    HealthAction::CrossCheck
+                } else {
+                    HealthAction::Keep
+                }
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.failed_probes = 0;
+        self.direct_seen = false;
+    }
+}
+
 /// Decide whether a probed IP proves the route changed.
 /// `direct_ip` may be unknown (probe failed); then a successful route
 /// probe alone is accepted, because the tunnel health check already
@@ -143,6 +265,56 @@ mod tests {
         // Late success from the cancelled attempt must not unblock.
         assert_eq!(m.apply(Event::Verified), Phase::Failed);
         assert!(!m.traffic_allowed());
+    }
+
+    #[test]
+    fn stale_pong_alone_never_drops_quickly() {
+        // v0.1.4 dropped after 3 stale checks (~6 s). ICMP loss must
+        // be tolerated far longer, then cross-checked, never dropped
+        // on pong evidence alone.
+        let mut t = HealthTracker::default();
+        for _ in 0..(PONG_STALE_TICKS - 1) {
+            assert_eq!(t.observe_pong(false), HealthAction::Keep);
+        }
+        assert_eq!(t.observe_pong(false), HealthAction::CrossCheck);
+        // After a cross-check the tolerance window restarts.
+        assert_eq!(t.observe_pong(false), HealthAction::Keep);
+        // A fresh pong resets everything.
+        assert_eq!(t.observe_pong(true), HealthAction::Keep);
+        for _ in 0..(PONG_STALE_TICKS - 1) {
+            assert_eq!(t.observe_pong(false), HealthAction::Keep);
+        }
+    }
+
+    #[test]
+    fn process_exit_drops_immediately() {
+        let mut t = HealthTracker::default();
+        assert_eq!(t.observe_process_exited(), HealthAction::Drop);
+    }
+
+    #[test]
+    fn failed_probes_are_tolerated_then_cross_checked() {
+        let mut t = ReverifyTracker::default();
+        assert_eq!(t.observe(ProbeOutcome::Failed), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Failed), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Failed), HealthAction::CrossCheck);
+        // A good probe clears the failure count.
+        assert_eq!(t.observe(ProbeOutcome::Failed), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Changed), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Failed), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Failed), HealthAction::Keep);
+    }
+
+    #[test]
+    fn direct_ip_must_be_confirmed_before_drop() {
+        let mut t = ReverifyTracker::default();
+        assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::CrossCheck);
+        assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::Drop);
+        // Changed in between clears the suspicion.
+        let mut t = ReverifyTracker::default();
+        assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::CrossCheck);
+        assert_eq!(t.observe(ProbeOutcome::Changed), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::CrossCheck);
     }
 
     #[test]

@@ -81,11 +81,11 @@ export const PROVIDERS: Provider[] = [
     guideUrl: "https://protonvpn.com/support/wireguard-configurations",
     steps: [
       "Sign in at account.protonvpn.com and open Downloads → WireGuard configuration.",
-      "Name the config, pick platform options and a server, then click Create.",
+      "Name the config, choose a platform and a server, then click Create.",
       "Click Download to save the .conf file.",
-      "Import the downloaded .conf file here.",
+      "Import the downloaded .conf file here — keep the country in the profile name (e.g. “NL-FREE”) so Privacy isolation can follow it.",
     ],
-    note: "Works on the free plan too; paid plans unlock NetShield and Moderate NAT options.",
+    note: "Free works (verified against Proton's support pages, Dec 2026): free accounts can download WireGuard .conf files, with servers in 10 countries (NL, JP, RO, PL, NO, CH, SG, MX, CA, US) and 1 device connected at a time — disconnect the Proton app first. On Free the only VPN option offered is VPN Accelerator; NetShield, Moderate NAT, Secure Core and port forwarding need a paid plan. Proton does not document an expiry for these configs; if one stops working, download a fresh one.",
   },
   {
     id: "ivpn",

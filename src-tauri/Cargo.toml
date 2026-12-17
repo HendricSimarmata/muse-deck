@@ -1,6 +1,6 @@
 [package]
 name = "muse-deck"
-version = "0.1.4"
+version = "0.1.5"
 description = "Many Muse accounts in one lightweight window, with a one-click built-in VPN."
 authors = ["Muse Deck contributors"]
 edition = "2021"
@@ -15,17 +15,25 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["unstable"] }
+tauri = { version = "2", features = ["unstable", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-global-shortcut = "2"
+argon2 = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 aes-gcm = "0.10"
 rand = "0.9"
-keyring = "3"
+# The platform store features are load-bearing: without one, keyring
+# silently uses an in-memory mock store, so the vault key vanishes on
+# every restart and stored profiles become undecryptable (the v0.1.4
+# field bug). windows-native = Windows Credential Manager,
+# apple-native = macOS Keychain, sync-secret-service = Linux Secret
+# Service over D-Bus. Never drop these features.
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 ureq = { version = "2", features = ["socks-proxy", "tls"] }
 url = "2"
 

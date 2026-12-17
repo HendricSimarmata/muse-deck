@@ -1,0 +1,72 @@
+# Changelog
+
+All notable changes to Muse Deck. Release downloads and checksums are on
+[GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
+
+## v0.1.5
+
+- **Fixed: stored VPN profiles became undecryptable after restart** ("Could not decrypt the stored profile"). The `keyring` crate was built without its platform store features, so it silently used an in-memory mock keychain and the vault key died with the process. Real OS keychain backends are now compiled in (Windows Credential Manager / macOS Keychain / Linux Secret Service) and the stored key is read back to prove it persists. **One-time recovery:** profiles stored by 0.1.4 or earlier are marked **Needs re-import** — click **Re-import .conf** and pick the same file once; after that they survive restarts. Same for a saved manual-proxy password.
+- **Fixed: "VPN tunnel dropped" ~1 minute after connecting, on repeat.** A stale ICMP pong from wireproxy's health check was treated as proof of death after ~6 s; providers that drop/rate-limit ICMP killed healthy tunnels. Process exit is now proof, a stale pong is tolerated ~40 s and cross-checked with a TCP exit-IP probe, the ICMP interval is 15 s, exit-IP re-verification tolerates failed probes and confirms direct-IP results twice, and a confirmed drop auto-reconnects up to 3 times with backoff while staying fail-closed.
+- **Proton VPN Free verified** against Proton's official support pages (18 Dec 2026): free accounts can download manual WireGuard `.conf` files; free servers in 10 countries (NL, JP, RO, PL, NO, CH, SG, MX, CA, US), 1 device at a time, VPN Accelerator the only Free VPN option. Guide updated; Privacy isolation Auto recognises all ten free countries.
+- Route errors show in one place only; toasts no longer block controls under them.
+
+- **New: built-in leak test** (sidebar → App, backup & lock): opens inside
+  the account pane through the same route/isolation, showing exit IP +
+  approximate location, presented timezone/language, geolocation and
+  WebRTC status with a verdict against the selected profile. DNS resolver
+  identity is honestly not tested (needs a third-party service).
+- **New: update check** against GitHub Releases on startup + manual button;
+  polite notice with a link, never auto-downloads, can be turned off.
+- **New: encrypted backup export/import** (Argon2id + AES-256-GCM):
+  accounts, VPN profiles and settings in one password-protected file.
+  Muse sign-in sessions are not included.
+- **New: tray icon + global hotkey** (default Ctrl+Alt+V toggles the VPN,
+  changeable/off; conflicts are reported), optional close-to-tray
+  (default off), route status in the tray tooltip.
+- **New: optional app lock** (off by default): password/PIN with Argon2id
+  hash, auto-lock after idle, Ctrl+Alt+L / Lock now, escalating delays
+  after wrong attempts, account pages hidden and traffic blocked while
+  locked. No recovery — forgetting it means resetting app data.
+- README reorganised: version history moved to CHANGELOG.md.
+
+## v0.1.4
+
+- **Privacy isolation (new sidebar section).** A Singapore exit IP no longer sits next to an Asia/Jakarta browser timezone: with **Auto** (the default), account pages present the selected VPN profile's timezone and language — detected from the profile name/endpoint, falling back to UTC when unknown. **Custom** lets you pick any listed timezone/language; **System** turns the spoof off. Geolocation is **blocked by default**, can be faked to the VPN city, or set to System. WebRTC is blocked by default. Changing a setting reloads account pages with the new values.
+  - Honest limits: this covers the browser-visible signals (Intl/Date timezone, `navigator.language`, geolocation, WebRTC; on Windows the Accept-Language header too, applied at app start). It cannot change the **timezone stored on your Muse account itself** — change that in each account's Muse settings. Hardware/screen fingerprint signals are deliberately not spoofed: inconsistent values are easier to detect than honest ones.
+- **Fixed: reload that silently did nothing.** The toolbar reload now falls back through native reload → JS reload → navigate, and shows a "Reloading…" toast. Ctrl+R / F5 and Alt+←/→ now also work while the account page has focus.
+- **Fixed: account page could cover the toolbar or clip the composer.** Account-view bounds are now clamped in Rust inside the window and below the toolbar, and re-measured after resize/maximize/DPI changes, so nav buttons always receive clicks and the page bottom is never cut off. A page-zoom control (− / % / + in the toolbar, Ctrl+±/0) helps the Muse composer fit narrow windows, and the sidebar is denser so it fits a 900×600 window.
+- **Audit fixes:** importing the same `.conf` twice is now refused with a clear message; oversized/wrong files are rejected up front; switching VPN profile while connected reconnects in the backend (no caller can forget); the exit IP is re-verified every minute while connected (sleep/resume, silent tunnel death → blocked, never leaked); manual proxy hosts are validated; sign-in popups are clamped to the window.
+
+## v0.1.3
+
+- **Fixed (again, properly): the import dialog could still extend below the window on Windows**, with its Cancel / Choose .conf buttons unreachable and the body refusing to scroll — windowed or maximized. The dialog layout no longer relies on CSS viewport units or grid centering: it is height-clamped in JS from the measured window size, centers with `margin: auto` inside a scrollable backdrop, and the shell webview is explicitly refit to the window on every resize/DPI change.
+- **The import dialog is compact now**: provider, status, and profile name up front; the step-by-step provider guide is collapsed behind "How to get the .conf" and can no longer push the buttons off-screen.
+- **Single instance**: launching Muse Deck again focuses the running app instead of opening a second copy that could overwrite your saved profiles/accounts.
+- Saved state is harder to lose: unreadable state files now warn loudly instead of silently resetting, and state writes retry on filesystems that refuse rename-over-existing. Diagnostics (click the version note) now include the shell viewport size.
+
+## v0.1.2
+
+- **Fixed: turning the VPN on could leave the account page stuck on "Preparing your account…" forever** (Windows error `0x8007139F`). Account webviews are no longer recreated when the route changes — account pages now use one fixed local forwarder, and toggling the VPN just flips where that forwarder sends traffic. Pages reload in place; logins survive.
+- **Fixed: the import dialog could be cut off** in small windows. Dialogs now cap at the viewport height, scroll their body, and always keep their buttons visible.
+- Route errors always come with a working **Try again / Use Direct** exit, and a long "Connecting…" surfaces those actions instead of freezing.
+- QUIC/WebRTC UDP is disabled on Windows so account traffic cannot bypass the route.
+
+## v0.1.1
+
+- **Fixed: dialogs could be covered by the account page** (import, add/rename/delete account) and their buttons were unclickable on Windows. Account views now hide while a dialog is open and come back when it closes.
+- **Fixed: a disabled dialog button could stay disabled** in the next dialog.
+- Import is more forgiving: the file picker opens in front of the app, errors show inside the dialog, and you can **paste the config text** instead if the picker misbehaves. Configs with Windows line endings (CRLF), a BOM, or inline comments now parse.
+- Toasts moved over the sidebar so the account page cannot hide them; Escape closes dialogs; click the version note in the sidebar for copyable diagnostics (safe to share, no keys).
+
+## v0.1.0
+
+- First public release: multi-account Muse in one lightweight Rust/Tauri
+  window, each account in an isolated browser profile.
+- One-click built-in WireGuard VPN (global for the whole app) with
+  fail-closed routing: account pages stay blocked until the tunnel is up
+  and the public IP is proven changed.
+- Manual WireGuard `.conf` import for Windscribe, Surfshark, NordVPN,
+  Mullvad, Proton VPN, IVPN, AirVPN, hide.me, IPVanish, PrivadoVPN,
+  PureVPN, VPN Unlimited and generic configs; ExpressVPN/PIA honestly
+  marked not supported yet (OpenVPN-only).
+- Manual SOCKS5/HTTP proxy route, dark/light/auto themes.

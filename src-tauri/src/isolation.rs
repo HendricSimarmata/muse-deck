@@ -90,40 +90,293 @@ pub struct Place {
 }
 
 pub const PLACES: &[Place] = &[
-    Place { timezone: "Asia/Singapore", language: "en-SG", latitude: 1.3521, longitude: 103.8198, tokens: &["singapore", "sg", "sin"] },
-    Place { timezone: "Australia/Sydney", language: "en-AU", latitude: -33.8688, longitude: 151.2093, tokens: &["sydney", "syd", "australia", "au"] },
-    Place { timezone: "Australia/Melbourne", language: "en-AU", latitude: -37.8136, longitude: 144.9631, tokens: &["melbourne", "mel"] },
-    Place { timezone: "Australia/Perth", language: "en-AU", latitude: -31.9505, longitude: 115.8605, tokens: &["perth", "per"] },
-    Place { timezone: "Australia/Brisbane", language: "en-AU", latitude: -27.4698, longitude: 153.0251, tokens: &["brisbane", "bne"] },
-    Place { timezone: "Pacific/Auckland", language: "en-NZ", latitude: -36.8485, longitude: 174.7633, tokens: &["auckland", "new zealand", "nz"] },
-    Place { timezone: "Asia/Tokyo", language: "ja-JP", latitude: 35.6762, longitude: 139.6503, tokens: &["tokyo", "japan", "jp", "nrt", "hnd"] },
-    Place { timezone: "Asia/Seoul", language: "ko-KR", latitude: 37.5665, longitude: 126.9780, tokens: &["seoul", "korea", "kr", "icn"] },
-    Place { timezone: "Asia/Hong_Kong", language: "en-HK", latitude: 22.3193, longitude: 114.1694, tokens: &["hong kong", "hk", "hkg"] },
-    Place { timezone: "Asia/Taipei", language: "zh-TW", latitude: 25.0330, longitude: 121.5654, tokens: &["taipei", "taiwan", "tw", "tpe"] },
-    Place { timezone: "Asia/Kuala_Lumpur", language: "en-MY", latitude: 3.1390, longitude: 101.6869, tokens: &["kuala lumpur", "malaysia", "my", "kul"] },
-    Place { timezone: "Asia/Jakarta", language: "id-ID", latitude: -6.2088, longitude: 106.8456, tokens: &["jakarta", "indonesia", "id", "cgk"] },
-    Place { timezone: "Asia/Bangkok", language: "th-TH", latitude: 13.7563, longitude: 100.5018, tokens: &["bangkok", "thailand", "th", "bkk"] },
-    Place { timezone: "Asia/Manila", language: "en-PH", latitude: 14.5995, longitude: 120.9842, tokens: &["manila", "philippines", "ph", "mnl"] },
-    Place { timezone: "Asia/Ho_Chi_Minh", language: "vi-VN", latitude: 10.8231, longitude: 106.6297, tokens: &["ho chi minh", "saigon", "vietnam", "vn", "sgn"] },
-    Place { timezone: "Asia/Kolkata", language: "en-IN", latitude: 19.0760, longitude: 72.8777, tokens: &["mumbai", "india", "in", "bom", "delhi", "del"] },
-    Place { timezone: "Asia/Dubai", language: "en-AE", latitude: 25.2048, longitude: 55.2708, tokens: &["dubai", "uae", "ae", "dxb"] },
-    Place { timezone: "Europe/London", language: "en-GB", latitude: 51.5074, longitude: -0.1278, tokens: &["london", "united kingdom", "uk", "gb", "lhr"] },
-    Place { timezone: "Europe/Dublin", language: "en-IE", latitude: 53.3498, longitude: -6.2603, tokens: &["dublin", "ireland", "ie", "dub"] },
-    Place { timezone: "Europe/Paris", language: "fr-FR", latitude: 48.8566, longitude: 2.3522, tokens: &["paris", "france", "fr", "cdg"] },
-    Place { timezone: "Europe/Berlin", language: "de-DE", latitude: 52.5200, longitude: 13.4050, tokens: &["berlin", "frankfurt", "germany", "de", "fra", "ber"] },
-    Place { timezone: "Europe/Amsterdam", language: "nl-NL", latitude: 52.3676, longitude: 4.9041, tokens: &["amsterdam", "netherlands", "nl", "ams"] },
-    Place { timezone: "Europe/Zurich", language: "de-CH", latitude: 47.3769, longitude: 8.5417, tokens: &["zurich", "switzerland", "ch", "zrh"] },
-    Place { timezone: "Europe/Stockholm", language: "sv-SE", latitude: 59.3293, longitude: 18.0686, tokens: &["stockholm", "sweden", "se", "arn"] },
-    Place { timezone: "Europe/Madrid", language: "es-ES", latitude: 40.4168, longitude: -3.7038, tokens: &["madrid", "spain", "es", "mad"] },
-    Place { timezone: "Europe/Rome", language: "it-IT", latitude: 41.9028, longitude: 12.4964, tokens: &["rome", "milan", "italy", "it", "mxp"] },
-    Place { timezone: "America/New_York", language: "en-US", latitude: 40.7128, longitude: -74.0060, tokens: &["new york", "nyc", "jfk", "ewr", "ashburn", "iad"] },
-    Place { timezone: "America/Chicago", language: "en-US", latitude: 41.8781, longitude: -87.6298, tokens: &["chicago", "ord", "dallas", "dal", "dfw"] },
-    Place { timezone: "America/Denver", language: "en-US", latitude: 39.7392, longitude: -104.9903, tokens: &["denver", "den", "phoenix", "phx"] },
-    Place { timezone: "America/Los_Angeles", language: "en-US", latitude: 34.0522, longitude: -118.2437, tokens: &["los angeles", "lax", "san jose", "sjc", "seattle", "sea", "san francisco", "sfo"] },
-    Place { timezone: "America/Toronto", language: "en-CA", latitude: 43.6532, longitude: -79.3832, tokens: &["toronto", "canada", "ca", "yyz", "vancouver", "yvr"] },
-    Place { timezone: "America/Sao_Paulo", language: "pt-BR", latitude: -23.5505, longitude: -46.6333, tokens: &["sao paulo", "brazil", "br", "gru"] },
-    Place { timezone: "Africa/Johannesburg", language: "en-ZA", latitude: -26.2041, longitude: 28.0473, tokens: &["johannesburg", "south africa", "za", "jnb"] },
-    Place { timezone: "UTC", language: "en-US", latitude: 0.0, longitude: 0.0, tokens: &["utc"] },
+    Place {
+        timezone: "Asia/Singapore",
+        language: "en-SG",
+        latitude: 1.3521,
+        longitude: 103.8198,
+        tokens: &["singapore", "sg", "sin"],
+    },
+    Place {
+        timezone: "Australia/Sydney",
+        language: "en-AU",
+        latitude: -33.8688,
+        longitude: 151.2093,
+        tokens: &["sydney", "syd", "australia", "au"],
+    },
+    Place {
+        timezone: "Australia/Melbourne",
+        language: "en-AU",
+        latitude: -37.8136,
+        longitude: 144.9631,
+        tokens: &["melbourne", "mel"],
+    },
+    Place {
+        timezone: "Australia/Perth",
+        language: "en-AU",
+        latitude: -31.9505,
+        longitude: 115.8605,
+        tokens: &["perth", "per"],
+    },
+    Place {
+        timezone: "Australia/Brisbane",
+        language: "en-AU",
+        latitude: -27.4698,
+        longitude: 153.0251,
+        tokens: &["brisbane", "bne"],
+    },
+    Place {
+        timezone: "Pacific/Auckland",
+        language: "en-NZ",
+        latitude: -36.8485,
+        longitude: 174.7633,
+        tokens: &["auckland", "new zealand", "nz"],
+    },
+    Place {
+        timezone: "Asia/Tokyo",
+        language: "ja-JP",
+        latitude: 35.6762,
+        longitude: 139.6503,
+        tokens: &["tokyo", "japan", "jp", "nrt", "hnd"],
+    },
+    Place {
+        timezone: "Asia/Seoul",
+        language: "ko-KR",
+        latitude: 37.5665,
+        longitude: 126.9780,
+        tokens: &["seoul", "korea", "kr", "icn"],
+    },
+    Place {
+        timezone: "Asia/Hong_Kong",
+        language: "en-HK",
+        latitude: 22.3193,
+        longitude: 114.1694,
+        tokens: &["hong kong", "hk", "hkg"],
+    },
+    Place {
+        timezone: "Asia/Taipei",
+        language: "zh-TW",
+        latitude: 25.0330,
+        longitude: 121.5654,
+        tokens: &["taipei", "taiwan", "tw", "tpe"],
+    },
+    Place {
+        timezone: "Asia/Kuala_Lumpur",
+        language: "en-MY",
+        latitude: 3.1390,
+        longitude: 101.6869,
+        tokens: &["kuala lumpur", "malaysia", "my", "kul"],
+    },
+    Place {
+        timezone: "Asia/Jakarta",
+        language: "id-ID",
+        latitude: -6.2088,
+        longitude: 106.8456,
+        tokens: &["jakarta", "indonesia", "id", "cgk"],
+    },
+    Place {
+        timezone: "Asia/Bangkok",
+        language: "th-TH",
+        latitude: 13.7563,
+        longitude: 100.5018,
+        tokens: &["bangkok", "thailand", "th", "bkk"],
+    },
+    Place {
+        timezone: "Asia/Manila",
+        language: "en-PH",
+        latitude: 14.5995,
+        longitude: 120.9842,
+        tokens: &["manila", "philippines", "ph", "mnl"],
+    },
+    Place {
+        timezone: "Asia/Ho_Chi_Minh",
+        language: "vi-VN",
+        latitude: 10.8231,
+        longitude: 106.6297,
+        tokens: &["ho chi minh", "saigon", "vietnam", "vn", "sgn"],
+    },
+    Place {
+        timezone: "Asia/Kolkata",
+        language: "en-IN",
+        latitude: 19.0760,
+        longitude: 72.8777,
+        tokens: &["mumbai", "india", "in", "bom", "delhi", "del"],
+    },
+    Place {
+        timezone: "Asia/Dubai",
+        language: "en-AE",
+        latitude: 25.2048,
+        longitude: 55.2708,
+        tokens: &["dubai", "uae", "ae", "dxb"],
+    },
+    Place {
+        timezone: "Europe/London",
+        language: "en-GB",
+        latitude: 51.5074,
+        longitude: -0.1278,
+        tokens: &["london", "united kingdom", "uk", "gb", "lhr"],
+    },
+    Place {
+        timezone: "Europe/Dublin",
+        language: "en-IE",
+        latitude: 53.3498,
+        longitude: -6.2603,
+        tokens: &["dublin", "ireland", "ie", "dub"],
+    },
+    Place {
+        timezone: "Europe/Paris",
+        language: "fr-FR",
+        latitude: 48.8566,
+        longitude: 2.3522,
+        tokens: &["paris", "france", "fr", "cdg"],
+    },
+    Place {
+        timezone: "Europe/Berlin",
+        language: "de-DE",
+        latitude: 52.5200,
+        longitude: 13.4050,
+        tokens: &["berlin", "frankfurt", "germany", "de", "fra", "ber"],
+    },
+    Place {
+        timezone: "Europe/Amsterdam",
+        language: "nl-NL",
+        latitude: 52.3676,
+        longitude: 4.9041,
+        tokens: &["amsterdam", "netherlands", "nl", "ams"],
+    },
+    // Proton VPN Free countries (verified against Proton's support
+    // pages 2026-12-18): NL, JP, RO, PL, NO, CH, SG, MX, CA, US.
+    Place {
+        timezone: "Europe/Bucharest",
+        language: "ro-RO",
+        latitude: 44.4268,
+        longitude: 26.1025,
+        tokens: &["bucharest", "romania", "ro", "otp"],
+    },
+    Place {
+        timezone: "Europe/Warsaw",
+        language: "pl-PL",
+        latitude: 52.2297,
+        longitude: 21.0122,
+        tokens: &["warsaw", "poland", "pl", "waw"],
+    },
+    Place {
+        timezone: "Europe/Oslo",
+        language: "nb-NO",
+        latitude: 59.9139,
+        longitude: 10.7522,
+        tokens: &["oslo", "norway", "no", "osl"],
+    },
+    Place {
+        timezone: "America/Mexico_City",
+        language: "es-MX",
+        latitude: 19.4326,
+        longitude: -99.1332,
+        tokens: &["mexico city", "mexico", "mx", "mex"],
+    },
+    Place {
+        timezone: "Europe/Zurich",
+        language: "de-CH",
+        latitude: 47.3769,
+        longitude: 8.5417,
+        tokens: &["zurich", "switzerland", "ch", "zrh"],
+    },
+    Place {
+        timezone: "Europe/Stockholm",
+        language: "sv-SE",
+        latitude: 59.3293,
+        longitude: 18.0686,
+        tokens: &["stockholm", "sweden", "se", "arn"],
+    },
+    Place {
+        timezone: "Europe/Madrid",
+        language: "es-ES",
+        latitude: 40.4168,
+        longitude: -3.7038,
+        tokens: &["madrid", "spain", "es", "mad"],
+    },
+    Place {
+        timezone: "Europe/Rome",
+        language: "it-IT",
+        latitude: 41.9028,
+        longitude: 12.4964,
+        tokens: &["rome", "milan", "italy", "it", "mxp"],
+    },
+    Place {
+        timezone: "America/New_York",
+        language: "en-US",
+        latitude: 40.7128,
+        longitude: -74.0060,
+        tokens: &[
+            "new york",
+            "nyc",
+            "jfk",
+            "ewr",
+            "ashburn",
+            "iad",
+            "united states",
+            "usa",
+            "us",
+        ],
+    },
+    Place {
+        timezone: "America/Chicago",
+        language: "en-US",
+        latitude: 41.8781,
+        longitude: -87.6298,
+        tokens: &["chicago", "ord", "dallas", "dal", "dfw"],
+    },
+    Place {
+        timezone: "America/Denver",
+        language: "en-US",
+        latitude: 39.7392,
+        longitude: -104.9903,
+        tokens: &["denver", "den", "phoenix", "phx"],
+    },
+    Place {
+        timezone: "America/Los_Angeles",
+        language: "en-US",
+        latitude: 34.0522,
+        longitude: -118.2437,
+        tokens: &[
+            "los angeles",
+            "lax",
+            "san jose",
+            "sjc",
+            "seattle",
+            "sea",
+            "san francisco",
+            "sfo",
+        ],
+    },
+    Place {
+        timezone: "America/Toronto",
+        language: "en-CA",
+        latitude: 43.6532,
+        longitude: -79.3832,
+        tokens: &["toronto", "canada", "ca", "yyz", "vancouver", "yvr"],
+    },
+    Place {
+        timezone: "America/Sao_Paulo",
+        language: "pt-BR",
+        latitude: -23.5505,
+        longitude: -46.6333,
+        tokens: &["sao paulo", "brazil", "br", "gru"],
+    },
+    Place {
+        timezone: "Africa/Johannesburg",
+        language: "en-ZA",
+        latitude: -26.2041,
+        longitude: 28.0473,
+        tokens: &["johannesburg", "south africa", "za", "jnb"],
+    },
+    Place {
+        timezone: "UTC",
+        language: "en-US",
+        latitude: 0.0,
+        longitude: 0.0,
+        tokens: &["utc"],
+    },
 ];
 
 pub fn timezone_info(timezone: &str) -> Option<&'static Place> {
@@ -188,7 +441,10 @@ pub fn effective(
                     selected_profile.map(|p| p.name.as_str()).unwrap_or("VPN")
                 ),
             ),
-            None => (timezone_info("UTC"), "Auto · location unknown, using UTC".to_string()),
+            None => (
+                timezone_info("UTC"),
+                "Auto · location unknown, using UTC".to_string(),
+            ),
         },
         RoutePref::Manual { .. } => (
             timezone_info("UTC"),
@@ -538,15 +794,47 @@ mod tests {
     #[test]
     fn detects_singapore_from_name_and_endpoint() {
         assert_eq!(
-            detect_place(&profile("SG - Laksa", "sin-17.example.invalid")).unwrap().timezone,
+            detect_place(&profile("SG - Laksa", "sin-17.example.invalid"))
+                .unwrap()
+                .timezone,
             "Asia/Singapore"
         );
         assert_eq!(
-            detect_place(&profile("My profile", "sg.example.invalid")).unwrap().timezone,
+            detect_place(&profile("My profile", "sg.example.invalid"))
+                .unwrap()
+                .timezone,
             "Asia/Singapore"
         );
         // Word boundaries: "single" must not match "sin"/"sg".
         assert!(detect_place(&profile("Single malt", "example.invalid")).is_none());
+    }
+
+    #[test]
+    fn detects_proton_free_countries() {
+        // Proton Free server names look like "NL-FREE#123" /
+        // "JP-FREE#45"; endpoints may be bare IPs, so the profile
+        // name the user keeps matters. All ten free countries
+        // (verified 2026-12-18) must resolve.
+        for (name, tz) in [
+            ("NL-FREE#123", "Europe/Amsterdam"),
+            ("JP-FREE#45", "Asia/Tokyo"),
+            ("RO-FREE#7", "Europe/Bucharest"),
+            ("PL-FREE#9", "Europe/Warsaw"),
+            ("NO-FREE#3", "Europe/Oslo"),
+            ("CH-FREE#5", "Europe/Zurich"),
+            ("SG-FREE#11", "Asia/Singapore"),
+            ("MX-FREE#2", "America/Mexico_City"),
+            ("CA-FREE#8", "America/Toronto"),
+            ("US-FREE#21", "America/New_York"),
+        ] {
+            assert_eq!(
+                detect_place(&profile(name, "185.159.157.131"))
+                    .unwrap()
+                    .timezone,
+                tz,
+                "{name}"
+            );
+        }
     }
 
     #[test]

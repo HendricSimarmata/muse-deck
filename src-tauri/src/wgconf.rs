@@ -75,7 +75,14 @@ const PEER_KEYS: &[&str] = &[
     "endpoint",
     "persistentkeepalive",
 ];
-const DANGEROUS_KEYS: &[&str] = &["preup", "postup", "predown", "postdown", "table", "saveconfig"];
+const DANGEROUS_KEYS: &[&str] = &[
+    "preup",
+    "postup",
+    "predown",
+    "postdown",
+    "table",
+    "saveconfig",
+];
 
 pub fn is_valid_key(value: &str) -> bool {
     use base64::Engine;
@@ -123,11 +130,15 @@ fn parse_cidr_list(value: &str, field: &str) -> Result<Vec<String>, WgConfError>
             return err(format!("{field} \"{item}\" has a non-numeric prefix."));
         };
         let Ok(ip) = addr.parse::<IpAddr>() else {
-            return err(format!("{field} \"{item}\" is not a valid IP/CIDR address."));
+            return err(format!(
+                "{field} \"{item}\" is not a valid IP/CIDR address."
+            ));
         };
         let max = if ip.is_ipv6() { 128 } else { 32 };
         if prefix > max {
-            return err(format!("{field} \"{item}\" is not a valid IP/CIDR address."));
+            return err(format!(
+                "{field} \"{item}\" is not a valid IP/CIDR address."
+            ));
         }
     }
     Ok(items)
@@ -257,12 +268,16 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
 
     for k in iface.keys() {
         if !INTERFACE_KEYS.contains(&k.as_str()) {
-            return err(format!("Key \"{k}\" in [Interface] is not recognized and is rejected."));
+            return err(format!(
+                "Key \"{k}\" in [Interface] is not recognized and is rejected."
+            ));
         }
     }
     for k in peer.keys() {
         if !PEER_KEYS.contains(&k.as_str()) {
-            return err(format!("Key \"{k}\" in [Peer] is not recognized and is rejected."));
+            return err(format!(
+                "Key \"{k}\" in [Peer] is not recognized and is rejected."
+            ));
         }
     }
 
@@ -279,7 +294,11 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
 
     let mut dns = Vec::new();
     if let Some(dns_raw) = iface.get("dns") {
-        for d in dns_raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        for d in dns_raw
+            .split(',')
+            .map(|x| x.trim())
+            .filter(|x| !x.is_empty())
+        {
             if d.parse::<IpAddr>().is_err() && !is_hostname(d) {
                 return err(format!("DNS \"{d}\" is not valid."));
             }
@@ -373,15 +392,24 @@ pub fn build_wireproxy_conf(parsed: &WgConf, socks_port: u16) -> Result<String, 
     if let Some(mtu) = parsed.interface.mtu {
         lines.push(format!("MTU = {mtu}"));
     }
+    // One CheckAlive target only: /readyz reports 503 if *any*
+    // target's pong is stale, so more targets means more false
+    // alarms. Interval 15 (not 5): the staleness threshold is
+    // interval+2 s, and pinging every 5 s invites provider ICMP
+    // rate-limiting — the likely trigger of the v0.1.4
+    // "tunnel dropped after ~1 minute" loop.
     lines.push("CheckAlive = 1.1.1.1".into());
-    lines.push("CheckAliveInterval = 5".into());
+    lines.push("CheckAliveInterval = 15".into());
     lines.push(String::new());
     lines.push("[Peer]".into());
     lines.push(format!("PublicKey = {}", parsed.peer.public_key));
     if let Some(psk) = &parsed.peer.preshared_key {
         lines.push(format!("PresharedKey = {psk}"));
     }
-    lines.push(format!("AllowedIPs = {}", parsed.peer.allowed_ips.join(", ")));
+    lines.push(format!(
+        "AllowedIPs = {}",
+        parsed.peer.allowed_ips.join(", ")
+    ));
     lines.push(format!("Endpoint = {}", parsed.peer.endpoint.raw));
     lines.push(format!(
         "PersistentKeepalive = {}",
@@ -452,7 +480,11 @@ mod tests {
     #[test]
     fn parses_surfshark_shape() {
         // Surfshark: no preshared key, DNS present, hostname endpoint.
-        let text = conf("DNS = 162.252.172.57, 149.154.159.92", "", "au-syd.prod.surfshark.com:51820");
+        let text = conf(
+            "DNS = 162.252.172.57, 149.154.159.92",
+            "",
+            "au-syd.prod.surfshark.com:51820",
+        );
         let parsed = parse_wireguard_conf(&text).unwrap();
         assert_eq!(parsed.interface.dns.len(), 2);
         assert!(parsed.peer.preshared_key.is_none());
@@ -487,8 +519,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_proton_free_shape() {
+        // Proton Free manual WireGuard config (verified against
+        // Proton's official support pages 2026-12-18): free accounts
+        // can still download .conf files; only VPN Accelerator is
+        // offered as a VPN option on Free. Typical shape: /32
+        // address, DNS 10.2.0.1, full-tunnel AllowedIPs, IP endpoint
+        // on 51820, keepalive 25. Some downloads include an MTU.
+        for mtu_line in ["", "MTU = 1280\n"] {
+            let text = format!(
+                "# Key for NL-FREE#123\n[Interface]\nPrivateKey = {PRIV}\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n{mtu_line}\n[Peer]\nPublicKey = {PUB}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 185.159.157.131:51820\nPersistentKeepalive = 25\n"
+            );
+            let parsed = parse_wireguard_conf(&text).unwrap();
+            assert_eq!(parsed.interface.dns, vec!["10.2.0.1"]);
+            assert_eq!(parsed.peer.endpoint.port, 51820);
+            assert_eq!(parsed.peer.persistent_keepalive, 25);
+            assert!(summarize(&parsed).full_tunnel);
+            let out = build_wireproxy_conf(&parsed, 25344).unwrap();
+            assert!(out.contains("PersistentKeepalive = 25"));
+            assert!(out.contains("DNS = 10.2.0.1"));
+        }
+    }
+
+    #[test]
     fn rejects_dangerous_keys() {
-        for key in ["PostUp = rm -rf /", "PreDown = evil", "Table = off", "SaveConfig = true"] {
+        for key in [
+            "PostUp = rm -rf /",
+            "PreDown = evil",
+            "Table = off",
+            "SaveConfig = true",
+        ] {
             let text = conf(key, "", "example.com:51820");
             let e = parse_wireguard_conf(&text).unwrap_err();
             assert!(e.0.contains("rejected for safety"), "{key}: {e}");
@@ -499,7 +559,10 @@ mod tests {
     fn rejects_unknown_keys_and_sections() {
         let text = conf("FwMark = 123", "", "example.com:51820");
         assert!(parse_wireguard_conf(&text).is_err());
-        let text = format!("{}\n[Socks5]\nBindAddress = 127.0.0.1:1080\n", conf("", "", "example.com:51820"));
+        let text = format!(
+            "{}\n[Socks5]\nBindAddress = 127.0.0.1:1080\n",
+            conf("", "", "example.com:51820")
+        );
         assert!(parse_wireguard_conf(&text).is_err());
     }
 
@@ -519,7 +582,10 @@ mod tests {
         assert!(parse_wireguard_conf("[Interface]\nAddress = 10.0.0.2/32\n").is_err());
         let dup = conf("DNS = 1.1.1.1\nDNS = 8.8.8.8", "", "example.com:51820");
         assert!(parse_wireguard_conf(&dup).is_err());
-        let two_peers = format!("{}\n[Peer]\nPublicKey = {PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = example.com:51820\n", conf("", "", "example.com:51820"));
+        let two_peers = format!(
+            "{}\n[Peer]\nPublicKey = {PUB}\nAllowedIPs = 0.0.0.0/0\nEndpoint = example.com:51820\n",
+            conf("", "", "example.com:51820")
+        );
         assert!(parse_wireguard_conf(&two_peers).is_err());
     }
 
@@ -534,10 +600,15 @@ mod tests {
 
     #[test]
     fn wireproxy_conf_binds_localhost_only() {
-        let parsed = parse_wireguard_conf(&conf("DNS = 10.255.255.1", "", "example.com:443")).unwrap();
+        let parsed =
+            parse_wireguard_conf(&conf("DNS = 10.255.255.1", "", "example.com:443")).unwrap();
         let out = build_wireproxy_conf(&parsed, 25344).unwrap();
         assert!(out.contains("BindAddress = 127.0.0.1:25344"));
         assert!(out.contains("CheckAlive = 1.1.1.1"));
+        assert!(out.contains("CheckAliveInterval = 15"));
+        // PersistentKeepalive defaults to 25 and is always forwarded:
+        // an idle tunnel must keep its NAT mapping/handshake fresh.
+        assert!(out.contains("PersistentKeepalive = 25"));
         assert!(build_wireproxy_conf(&parsed, 0).is_err());
     }
 
@@ -556,7 +627,10 @@ mod tests {
     #[test]
     fn sanitize_names() {
         assert_eq!(sanitize_name("../../etc/passwd", "Account"), "etc passwd");
-        assert_eq!(sanitize_name("  Work   account ", "Account"), "Work account");
+        assert_eq!(
+            sanitize_name("  Work   account ", "Account"),
+            "Work account"
+        );
         assert_eq!(sanitize_name("", "Account"), "Account");
         assert!(sanitize_name(&"x".repeat(100), "Account").chars().count() <= 40);
     }

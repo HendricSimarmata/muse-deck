@@ -30,7 +30,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -77,6 +79,8 @@ impl Target {
 
 struct Inner {
     mode: Mutex<(Upstream, u64)>,
+    /// Epoch seconds of the last accepted connection (idle/auto-lock).
+    last_activity: AtomicU64,
     /// Live sockets per connection so a mode switch can abort them all.
     connections: Mutex<HashMap<u64, Vec<TcpStream>>>,
     next_id: AtomicU64,
@@ -93,12 +97,10 @@ impl Forwarder {
     pub fn start() -> Result<Arc<Forwarder>, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Could not start the local route forwarder: {e}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| e.to_string())?
-            .port();
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let inner = Arc::new(Inner {
             mode: Mutex::new((Upstream::Blocked, 0)),
+            last_activity: AtomicU64::new(0),
             connections: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         });
@@ -118,6 +120,10 @@ impl Forwarder {
             }
         });
         Ok(Arc::new(Forwarder { port, inner }))
+    }
+
+    pub fn last_activity_epoch(&self) -> u64 {
+        self.inner.last_activity.load(Ordering::SeqCst)
     }
 
     pub fn proxy_url(&self) -> String {
@@ -147,7 +153,6 @@ impl Forwarder {
             }
         }
     }
-
 }
 
 fn register(inner: &Inner, id: u64, stream: &TcpStream) {
@@ -167,6 +172,13 @@ fn unregister(inner: &Inner, id: u64) {
 }
 
 fn handle_connection(mut client: TcpStream, inner: Arc<Inner>) {
+    inner.last_activity.store(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        Ordering::SeqCst,
+    );
     let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
     register(&inner, id, &client);
     let result = serve(&mut client, &inner, id);
@@ -328,9 +340,7 @@ fn dial_host(host: &str, port: u16) -> io::Result<TcpStream> {
 
 fn dial_direct(target: &Target, port: u16) -> io::Result<TcpStream> {
     match target {
-        Target::Ip(ip) => {
-            TcpStream::connect_timeout(&SocketAddr::new(*ip, port), CONNECT_TIMEOUT)
-        }
+        Target::Ip(ip) => TcpStream::connect_timeout(&SocketAddr::new(*ip, port), CONNECT_TIMEOUT),
         // Direct mode resolves locally, exactly like no proxy at all.
         Target::Domain(domain) => dial_host(domain, port),
     }
@@ -522,11 +532,7 @@ mod tests {
 
     /// Minimal SOCKS5 client CONNECT through the forwarder.
     /// Returns (stream, reply code).
-    fn socks_connect(
-        forwarder_port: u16,
-        target: &Target,
-        target_port: u16,
-    ) -> (TcpStream, u8) {
+    fn socks_connect(forwarder_port: u16, target: &Target, target_port: u16) -> (TcpStream, u8) {
         let mut stream = TcpStream::connect(("127.0.0.1", forwarder_port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))

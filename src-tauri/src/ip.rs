@@ -13,27 +13,59 @@ const ENDPOINTS: &[&str] = &[
     "https://icanhazip.com",
 ];
 
+/// Smoke-test override: `MUSE_DECK_IP_PROBE_URL` may point the probe
+/// at a loopback http echo server (same guard as the home-URL
+/// override). Never honoured for non-loopback or https URLs, so a
+/// stray environment variable cannot redirect IP checks elsewhere.
+fn probe_endpoints() -> Vec<String> {
+    if let Ok(raw) = std::env::var("MUSE_DECK_IP_PROBE_URL") {
+        if let Ok(url) = url::Url::parse(&raw) {
+            let loopback = matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"));
+            if url.scheme() == "http" && loopback {
+                return vec![raw];
+            }
+        }
+    }
+    ENDPOINTS.iter().map(|s| s.to_string()).collect()
+}
+
 /// `proxy_url`: `socks5://127.0.0.1:port`, `http://host:port`, or None for direct.
 pub fn probe_public_ip(proxy_url: Option<&str>) -> Result<String, String> {
+    probe_with_timeouts(proxy_url, 6, 8)
+}
+
+/// Shorter-timeout probe for monitor cross-checks: the monitor must
+/// not stall for half a minute deciding whether a tunnel died.
+pub fn probe_public_ip_quick(proxy_url: Option<&str>) -> Result<String, String> {
+    probe_with_timeouts(proxy_url, 3, 4)
+}
+
+fn probe_with_timeouts(
+    proxy_url: Option<&str>,
+    connect_secs: u64,
+    read_secs: u64,
+) -> Result<String, String> {
     let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout_read(Duration::from_secs(8))
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_read(Duration::from_secs(read_secs))
         .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)");
     if let Some(url) = proxy_url {
-        let proxy = ureq::Proxy::new(url).map_err(|e| format!("Proxy address is not valid: {e}"))?;
+        let proxy =
+            ureq::Proxy::new(url).map_err(|e| format!("Proxy address is not valid: {e}"))?;
         builder = builder.proxy(proxy);
     }
     let agent = builder.build();
     let mut last_error = String::new();
-    for endpoint in ENDPOINTS {
-        match agent.get(endpoint).call() {
+    for endpoint in probe_endpoints() {
+        match agent.get(&endpoint).call() {
             Ok(response) => match response.into_string() {
                 Ok(body) => {
                     let ip = body.trim().to_string();
                     if ip.parse::<IpAddr>().is_ok() {
                         return Ok(ip);
                     }
-                    last_error = format!("{endpoint} returned something that is not an IP address.");
+                    last_error =
+                        format!("{endpoint} returned something that is not an IP address.");
                 }
                 Err(e) => last_error = e.to_string(),
             },

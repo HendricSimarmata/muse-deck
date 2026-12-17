@@ -50,10 +50,45 @@ Everything in this repo is English: UI, docs, code comments, commits.
   collapsed in `<details>`. Smoke tests must click dialogs and prove
   footer buttons are inside the viewport.
 
+- Dependency features are load-bearing. `keyring` without
+  `apple-native`/`windows-native`/`sync-secret-service` silently
+  uses an in-memory mock store and the vault key dies on restart
+  (v0.1.4 field bug). Audit feature flags of every dependency whose
+  behaviour changes by feature (keyring, tauri, ureq tls/socks,
+  dialog/opener/single-instance) and verify the claimed backend is
+  in `Cargo.lock` for each OS. A feature that is off must be a
+  deliberate, documented choice — never a silent mock/fallback.
+- Tunnel health: wireproxy `/readyz` is an ICMP-pong signal, not
+  proof of death. Only process exit drops immediately; stale pong
+  is tolerated and cross-checked with a TCP exit-IP probe. Never
+  reintroduce drop-on-stale-pong (v0.1.4 "dropped after ~1 minute"
+  loop). Auto-reconnect stays fail-closed with a capped budget.
+- **Release gate — restart persistence:** no release without a
+  smoke that imports a profile, fully restarts the app, uses the
+  profile again, and restarts once more. Same for settings
+  (isolation, zoom, route, accounts) surviving restart.
+
+- **Code quality gate:** `cargo fmt --check` clean and
+  `cargo clippy --all-targets -- -D warnings` clean (CI enforces
+  both). Fix lint findings; `#[allow(...)]` only with a written
+  reason next to it. Production `unwrap()` is limited to mutex
+  poisoning (a bug, not a runtime condition) and parsing
+  compile-time-validated constants; everything else returns a
+  user-readable error. Dead code gets deleted, not kept "for
+  later". Comments explain why, not what.
+- **lib.rs size:** it orchestrates Tauri state/commands and is
+  large by design of the current architecture; feature logic
+  belongs in its own module (store, route, tunnel, forwarder,
+  isolation, leak, backup, lock, update). Splitting lib.rs
+  further is known debt — do it only with a full smoke after,
+  never as a drive-by during a bugfix release.
+
 ## Verify before calling anything done
 
 ```bash
 npm run typecheck && npm run build
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run fetch:wireproxy
 npm run tauri build   # installers for your OS; CI covers all three

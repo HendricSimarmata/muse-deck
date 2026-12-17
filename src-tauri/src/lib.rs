@@ -1,20 +1,32 @@
+mod backup;
 mod forwarder;
-mod isolation;
 mod ip;
+mod isolation;
+mod leak;
+mod lock;
 mod route;
 mod store;
 mod tunnel;
+mod update;
 mod wgconf;
 
 use forwarder::{Forwarder, Upstream};
-use route::{Event, Phase, RouteMachine, RoutePref};
+use route::{
+    Event, HealthAction, HealthTracker, Phase, ProbeOutcome, ReverifyTracker, RouteMachine,
+    RoutePref,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use store::{Account, Store, VpnProfileMeta, MANUAL_PASSWORD_KEY};
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebviewBuilder};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WindowBuilder};
+use tauri::webview::{
+    DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
+    WebviewBuilder,
+};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WindowBuilder,
+};
 use tauri_plugin_dialog::DialogExt;
 
 const HOME_URL: &str = "https://muse.ai/";
@@ -112,6 +124,15 @@ struct AppState {
     /// layered above the shell, so they must stay hidden then or they
     /// cover the modal and swallow its clicks.
     modal_open: Mutex<bool>,
+    /// Consecutive automatic reconnect attempts since the last manual
+    /// route action or long stable connection. Capped so a flapping
+    /// tunnel ends in an honest Failed state instead of looping.
+    reconnect_attempts: Mutex<u32>,
+    leak_port: u16,
+    locked: Mutex<bool>,
+    lock_attempts: Mutex<u32>,
+    lockout_until: Mutex<Option<std::time::Instant>>,
+    last_activity: Mutex<std::time::Instant>,
     /// Identical Windows browser args for every webview, built once
     /// at startup (includes --accept-lang from isolation settings).
     #[cfg(target_os = "windows")]
@@ -120,10 +141,20 @@ struct AppState {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ProfileSnapshot {
+    #[serde(flatten)]
+    meta: VpnProfileMeta,
+    /// Stored config missing/undecryptable: UI offers Re-import
+    /// instead of a Try again that can never succeed.
+    needs_reimport: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Snapshot {
     accounts: Vec<Account>,
     active_account_id: Option<String>,
-    profiles: Vec<VpnProfileMeta>,
+    profiles: Vec<ProfileSnapshot>,
     selected_profile_id: Option<String>,
     route: RoutePref,
     phase: Phase,
@@ -131,12 +162,19 @@ struct Snapshot {
     direct_ip: Option<String>,
     message: Option<String>,
     encryption_available: bool,
+    manual_password_needs_reentry: bool,
     warnings: Vec<String>,
     theme: String,
     version: String,
     isolation: isolation::IsolationSettings,
     effective_isolation: isolation::EffectiveIsolation,
     zoom: f64,
+    check_updates: bool,
+    close_to_tray: bool,
+    hotkey: String,
+    lock_enabled: bool,
+    auto_lock_minutes: u32,
+    locked: bool,
 }
 
 /// Effective isolation for the current store state (route + selected
@@ -156,11 +194,20 @@ fn snapshot(app: &AppHandle) -> Snapshot {
     let public_ip = state.public_ip.lock().unwrap().clone();
     let direct_ip = state.direct_ip.lock().unwrap().clone();
     let message = state.message.lock().unwrap().clone();
+    let locked = *state.locked.lock().unwrap();
     let store = state.store.lock().unwrap();
     Snapshot {
         accounts: store.state.accounts.clone(),
         active_account_id: store.state.active_account_id.clone(),
-        profiles: store.state.profiles.clone(),
+        profiles: store
+            .state
+            .profiles
+            .iter()
+            .map(|meta| ProfileSnapshot {
+                needs_reimport: store.profile_needs_reimport(&meta.id),
+                meta: meta.clone(),
+            })
+            .collect(),
         selected_profile_id: store.state.selected_profile_id.clone(),
         route: store.state.route.clone(),
         phase,
@@ -168,17 +215,50 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         direct_ip,
         message,
         encryption_available: store.encryption_available(),
+        manual_password_needs_reentry: store.vault_entry_status(MANUAL_PASSWORD_KEY)
+            == store::VaultEntryStatus::Undecryptable,
         warnings: store.warnings.clone(),
         theme: store.state.theme.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         isolation: store.state.isolation.clone(),
         effective_isolation: current_effective(&store),
         zoom: store.state.zoom,
+        check_updates: store.state.check_updates,
+        close_to_tray: store.state.close_to_tray,
+        hotkey: store.state.hotkey.clone(),
+        lock_enabled: store.state.lock_enabled,
+        auto_lock_minutes: store.state.auto_lock_minutes,
+        locked,
     }
 }
 
 fn emit_state(app: &AppHandle) {
-    let _ = app.emit("state-changed", snapshot(app));
+    let snap = snapshot(app);
+    if let Some(tray) = app.tray_by_id("main") {
+        let status = if snap.locked {
+            "Muse Deck — locked".to_string()
+        } else {
+            match snap.phase {
+                Phase::Connected => format!(
+                    "Muse Deck — {} connected{}",
+                    if snap.route.kind_is_manual() {
+                        "proxy"
+                    } else {
+                        "VPN"
+                    },
+                    snap.public_ip
+                        .as_deref()
+                        .map(|ip| format!(" ({ip})"))
+                        .unwrap_or_default()
+                ),
+                Phase::Connecting => "Muse Deck — connecting…".to_string(),
+                Phase::Failed => "Muse Deck — route blocked (fail-closed)".to_string(),
+                Phase::Off => "Muse Deck — Direct".to_string(),
+            }
+        };
+        let _ = tray.set_tooltip(Some(status));
+    }
+    let _ = app.emit("state-changed", snap);
 }
 
 fn toast(app: &AppHandle, text: &str) {
@@ -206,9 +286,11 @@ fn navigation_allowed(url: &Url) -> bool {
     match url.scheme() {
         "about" | "data" | "blob" => return true,
         "https" => {}
-        // Local smoke-test home page only (see home_url()).
-        "http" if test_home_active()
-            && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) =>
+        // Local smoke-test home page (see home_url()) and the
+        // built-in leak-test page on loopback.
+        "http"
+            if matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
+                && (test_home_active() || url.path() == "/leak") =>
         {
             return true
         }
@@ -407,7 +489,11 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             .initialization_script(popup_init)
             .window_features(features)
             .on_navigation(move |url| {
-                if url.host_str().map(|h| h == "muse.ai" || h.ends_with(".muse.ai")).unwrap_or(false) {
+                if url
+                    .host_str()
+                    .map(|h| h == "muse.ai" || h.ends_with(".muse.ai"))
+                    .unwrap_or(false)
+                {
                     if let Some(win) = app_close.get_webview_window(&auth_label_for_close) {
                         let _ = win.close();
                     }
@@ -431,14 +517,12 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             {
                 let state = app_popup.state::<AppState>();
                 let store = state.store.lock().unwrap();
-                window_builder = window_builder.data_directory(store.account_data_dir(&popup_account.id));
+                window_builder =
+                    window_builder.data_directory(store.account_data_dir(&popup_account.id));
             }
             // Same fixed forwarder proxy + browser args as every other
             // webview, so WebView2 environment options always match.
-            let forwarder_url = app_popup
-                .state::<AppState>()
-                .forwarder
-                .proxy_url();
+            let forwarder_url = app_popup.state::<AppState>().forwarder.proxy_url();
             if let Ok(proxy_url) = Url::parse(&forwarder_url) {
                 window_builder = window_builder.proxy_url(proxy_url);
             }
@@ -478,7 +562,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 let url = payload.url().to_string();
                 let state = app_load.state::<AppState>();
                 let mut store = state.store.lock().unwrap();
-                if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
+                if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id)
+                {
                     if account.last_url.as_deref() != Some(url.as_str()) {
                         account.last_url = Some(url);
                         let _ = store.save_state();
@@ -517,7 +602,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         store.state.active_account_id.clone()
     };
     let modal_open = *state.modal_open.lock().unwrap();
-    let traffic_allowed = state.machine.lock().unwrap().traffic_allowed();
+    let locked = *state.locked.lock().unwrap();
+    let traffic_allowed = state.machine.lock().unwrap().traffic_allowed() && !locked;
     if modal_open || !traffic_allowed || active_id.as_deref() != Some(account.id.as_str()) {
         let _ = webview.hide();
     } else {
@@ -578,7 +664,8 @@ fn hide_account_webviews(app: &AppHandle) {
 fn show_active_account_webview(app: &AppHandle) {
     let state = app.state::<AppState>();
     let modal_open = *state.modal_open.lock().unwrap();
-    let traffic_allowed = state.machine.lock().unwrap().traffic_allowed();
+    let locked = *state.locked.lock().unwrap();
+    let traffic_allowed = state.machine.lock().unwrap().traffic_allowed() && !locked;
     let bounds = *state.bounds.lock().unwrap();
     let (accounts, active_id) = {
         let store = state.store.lock().unwrap();
@@ -589,8 +676,7 @@ fn show_active_account_webview(app: &AppHandle) {
     };
     for account in &accounts {
         if let Some(webview) = app.get_webview(&account_label(&account.id)) {
-            if traffic_allowed && !modal_open && active_id.as_deref() == Some(account.id.as_str())
-            {
+            if traffic_allowed && !modal_open && active_id.as_deref() == Some(account.id.as_str()) {
                 let _ = webview.set_position(LogicalPosition::new(bounds.x, bounds.y));
                 let _ = webview.set_size(LogicalSize::new(bounds.width, bounds.height));
                 let _ = webview.show();
@@ -659,7 +745,18 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
     } else {
         set_phase(app, Event::BeginConnect);
     }
-    set_message(app, None);
+    // Keep an automatic-reconnect notice visible while it runs; any
+    // other stale message is cleared. Success/failure overwrite it.
+    let keep_reconnect_notice = state
+        .message
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map(|m| m.starts_with("Reconnecting"))
+        .unwrap_or(false);
+    if !keep_reconnect_notice {
+        set_message(app, None);
+    }
     emit_state(app);
 
     // Block first: the forwarder rejects everything and aborts live
@@ -684,10 +781,31 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 let (profile_id, conf_text) = {
                     let store = state.store.lock().unwrap();
                     let Some(profile_id) = store.state.selected_profile_id.clone() else {
-                        return Err("Import a WireGuard .conf profile first, then turn the VPN on.".to_string());
+                        return Err(
+                            "Import a WireGuard .conf profile first, then turn the VPN on."
+                                .to_string(),
+                        );
                     };
-                    let Some(conf_text) = store.vault_get(&profile_id)? else {
-                        return Err("The selected VPN profile is missing its config. Import it again.".to_string());
+                    let conf_text = match store.vault_get(&profile_id) {
+                        Ok(Some(text)) => text,
+                        Ok(None) => {
+                            return Err("The selected VPN profile is missing its stored config. Use Re-import .conf on that profile to restore it.".to_string());
+                        }
+                        Err(_) => {
+                            // Undecryptable stored config (e.g. sealed
+                            // by v0.1.4's mock keychain). Retrying can
+                            // never fix this; re-importing once can.
+                            let name = store
+                                .state
+                                .profiles
+                                .iter()
+                                .find(|p| p.id == profile_id)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "This profile".to_string());
+                            return Err(format!(
+                                "\u{201c}{name}\u{201d} was stored by an older version and can no longer be decrypted. Click Re-import .conf on that profile and pick the same .conf file once — after that it survives restarts."
+                            ));
+                        }
                     };
                     (profile_id, conf_text)
                 };
@@ -707,12 +825,14 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                     old.stop();
                 }
                 let socks_port = tunnel::pick_socks_port()?;
-                let runtime_conf = wgconf::build_wireproxy_conf(&parsed, socks_port).map_err(|e| e.0)?;
+                let runtime_conf =
+                    wgconf::build_wireproxy_conf(&parsed, socks_port).map_err(|e| e.0)?;
                 let runtime_dir = {
                     let store = state.store.lock().unwrap();
                     store.runtime_dir()
                 };
-                let mut tunnel = tunnel::Tunnel::start(app, &runtime_dir, &runtime_conf, socks_port)?;
+                let mut tunnel =
+                    tunnel::Tunnel::start(app, &runtime_dir, &runtime_conf, socks_port)?;
                 if superseded(&state) {
                     tunnel.stop();
                     return Err("__superseded__".to_string());
@@ -722,7 +842,9 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                     Ok(ip) => ip,
                     Err(e) => {
                         tunnel.stop();
-                        return Err(format!("The tunnel is up but traffic does not flow through it yet. {e}"));
+                        return Err(format!(
+                            "The tunnel is up but traffic does not flow through it yet. {e}"
+                        ));
                     }
                 };
                 let direct_ip = state.direct_ip.lock().unwrap().clone();
@@ -759,9 +881,21 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 }
                 let password = {
                     let store = state.store.lock().unwrap();
-                    store.vault_get(MANUAL_PASSWORD_KEY)?.unwrap_or_default()
+                    match store.vault_get(MANUAL_PASSWORD_KEY) {
+                        Ok(password) => password.unwrap_or_default(),
+                        Err(_) => {
+                            return Err(
+                                "The saved manual-proxy password can no longer be decrypted. Enter it again in the manual proxy form and apply."
+                                    .to_string(),
+                            );
+                        }
+                    }
                 };
-                let scheme = if proxy_type == "http" { "http" } else { "socks5" };
+                let scheme = if proxy_type == "http" {
+                    "http"
+                } else {
+                    "socks5"
+                };
                 let auth = if username.is_empty() {
                     String::new()
                 } else {
@@ -802,6 +936,20 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
 
     if superseded(&state) {
         // A newer route request is queued; leave traffic blocked for it.
+        return;
+    }
+
+    if *state.locked.lock().unwrap() {
+        // Locked: account traffic stays blocked whatever the route
+        // result was. Unlocking re-applies the route and re-verifies.
+        state.forwarder.set_mode(Upstream::Blocked);
+        hide_account_webviews(app);
+        set_phase(app, Event::BeginConnect);
+        set_message(
+            app,
+            Some("Locked. Unlock Muse Deck to restore the route.".to_string()),
+        );
+        emit_state(app);
         return;
     }
 
@@ -901,6 +1049,8 @@ async fn set_route(app: AppHandle, pref: RoutePref) -> Result<Snapshot, String> 
             );
         }
     }
+    // A manual route action resets the auto-reconnect budget.
+    *app.state::<AppState>().reconnect_attempts.lock().unwrap() = 0;
     request_route(app.clone(), pref);
     Ok(snapshot(&app))
 }
@@ -912,6 +1062,7 @@ async fn retry_route(app: AppHandle) -> Result<Snapshot, String> {
         let store = state.store.lock().unwrap();
         store.state.route.clone()
     };
+    *app.state::<AppState>().reconnect_attempts.lock().unwrap() = 0;
     request_route(app.clone(), pref);
     Ok(snapshot(&app))
 }
@@ -1008,7 +1159,11 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
 }
 
 #[tauri::command]
-async fn rename_account(app: AppHandle, account_id: String, name: String) -> Result<Snapshot, String> {
+async fn rename_account(
+    app: AppHandle,
+    account_id: String,
+    name: String,
+) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
@@ -1031,8 +1186,7 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         };
         let removed = store.state.accounts.remove(index);
         if store.state.active_account_id.as_deref() == Some(account_id.as_str()) {
-            store.state.active_account_id =
-                store.state.accounts.first().map(|a| a.id.clone());
+            store.state.active_account_id = store.state.accounts.first().map(|a| a.id.clone());
         }
         let next = store.state.active_account_id.clone();
         store.save_state()?;
@@ -1097,6 +1251,7 @@ fn import_profile_inner(
     provider: String,
     name: String,
     text: String,
+    target_profile_id: Option<String>,
 ) -> Result<Snapshot, String> {
     if text.len() > MAX_CONF_BYTES {
         return Err(
@@ -1107,35 +1262,64 @@ fn import_profile_inner(
     let parsed = wgconf::parse_wireguard_conf(&text).map_err(|e| e.0)?;
     let summary = wgconf::summarize(&parsed);
     let hash = config_hash(&text);
-    {
+    // Decide what this import lands on:
+    // - explicit Re-import target: overwrite that profile in place,
+    //   keeping its id (and name unless the user typed a new one);
+    // - same config as a profile that needs re-import: heal that
+    //   profile instead of refusing as a duplicate;
+    // - same config as a healthy profile: refuse as a duplicate;
+    // - otherwise: a brand-new profile.
+    let heal_target = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
-        if let Some(existing) = store
+        if let Some(target) = &target_profile_id {
+            if !store.state.profiles.iter().any(|p| &p.id == target) {
+                return Err("That profile no longer exists.".to_string());
+            }
+        }
+        match store
             .state
             .profiles
             .iter()
             .find(|p| p.config_hash.as_deref() == Some(hash.as_str()))
         {
-            return Err(format!(
-                "This exact config is already imported as \u{201c}{}\u{201d}. Select it in the profile list instead of importing it again.",
-                existing.name
-            ));
+            Some(existing)
+                if Some(existing.id.as_str()) != target_profile_id.as_deref()
+                    && !store.profile_needs_reimport(&existing.id) =>
+            {
+                return Err(format!(
+                    "This exact config is already imported as \u{201c}{}\u{201d}. Select it in the profile list instead of importing it again.",
+                    existing.name
+                ));
+            }
+            Some(existing) if target_profile_id.is_none() => Some(existing.id.clone()),
+            _ => target_profile_id.clone(),
         }
-    }
-    let profile = VpnProfileMeta {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: wgconf::sanitize_name(&name, "VPN profile"),
-        provider: wgconf::sanitize_name(&provider, "WireGuard"),
-        endpoint_host: summary.endpoint_host,
-        endpoint_port: summary.endpoint_port,
-        config_hash: Some(hash),
     };
+    let profile_id = heal_target.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        store.vault_put(&profile.id, &text)?;
-        store.state.profiles.push(profile.clone());
-        store.state.selected_profile_id = Some(profile.id.clone());
+        store.vault_put(&profile_id, &text)?;
+        if let Some(existing) = store.state.profiles.iter_mut().find(|p| p.id == profile_id) {
+            existing.provider = wgconf::sanitize_name(&provider, "WireGuard");
+            existing.endpoint_host = summary.endpoint_host.clone();
+            existing.endpoint_port = summary.endpoint_port;
+            existing.config_hash = Some(hash);
+            if !name.trim().is_empty() {
+                existing.name = wgconf::sanitize_name(&name, "VPN profile");
+            }
+        } else {
+            store.state.profiles.push(VpnProfileMeta {
+                id: profile_id.clone(),
+                name: wgconf::sanitize_name(&name, "VPN profile"),
+                provider: wgconf::sanitize_name(&provider, "WireGuard"),
+                endpoint_host: summary.endpoint_host.clone(),
+                endpoint_port: summary.endpoint_port,
+                config_hash: Some(hash),
+            });
+        }
+        store.state.selected_profile_id = Some(profile_id);
         store.save_state()?;
     }
     if !summary.full_tunnel {
@@ -1164,6 +1348,7 @@ async fn import_profile(
     provider: String,
     name: String,
     path: String,
+    profile_id: Option<String>,
 ) -> Result<Snapshot, String> {
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > MAX_CONF_BYTES as u64 {
@@ -1173,9 +1358,9 @@ async fn import_profile(
             );
         }
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Could not read that file: {e}"))?;
-    import_profile_inner(&app, provider, name, text)
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("Could not read that file: {e}"))?;
+    import_profile_inner(&app, provider, name, text, profile_id)
 }
 
 /// Paste fallback for when the native file picker misbehaves. Same strict
@@ -1186,11 +1371,12 @@ async fn import_profile_text(
     provider: String,
     name: String,
     text: String,
+    profile_id: Option<String>,
 ) -> Result<Snapshot, String> {
     if text.trim().is_empty() {
         return Err("Paste the whole .conf contents first.".to_string());
     }
-    import_profile_inner(&app, provider, name, text)
+    import_profile_inner(&app, provider, name, text, profile_id)
 }
 
 #[tauri::command]
@@ -1219,7 +1405,11 @@ async fn select_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
 }
 
 #[tauri::command]
-async fn rename_profile(app: AppHandle, profile_id: String, name: String) -> Result<Snapshot, String> {
+async fn rename_profile(
+    app: AppHandle,
+    profile_id: String,
+    name: String,
+) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     let Some(profile) = store.state.profiles.iter_mut().find(|p| p.id == profile_id) else {
@@ -1239,13 +1429,11 @@ async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
     let reapply_vpn = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        let was_selected =
-            store.state.selected_profile_id.as_deref() == Some(profile_id.as_str());
+        let was_selected = store.state.selected_profile_id.as_deref() == Some(profile_id.as_str());
         let route_is_vpn = matches!(store.state.route, RoutePref::Vpn);
         store.state.profiles.retain(|p| p.id != profile_id);
         if was_selected {
-            store.state.selected_profile_id =
-                store.state.profiles.first().map(|p| p.id.clone());
+            store.state.selected_profile_id = store.state.profiles.first().map(|p| p.id.clone());
         }
         store.vault_remove(&profile_id)?;
         store.save_state()?;
@@ -1446,6 +1634,496 @@ async fn set_zoom(app: AppHandle, zoom: f64) -> Result<Snapshot, String> {
     Ok(snapshot(&app))
 }
 
+// ------------------------------------------------- app settings / lock /
+// backup / update / leak test commands
+
+fn toggle_vpn(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if *state.locked.lock().unwrap() {
+        show_main_window(app);
+        return;
+    }
+    let (pref, has_profiles) = {
+        let store = state.store.lock().unwrap();
+        (store.state.route.clone(), !store.state.profiles.is_empty())
+    };
+    *state.reconnect_attempts.lock().unwrap() = 0;
+    if matches!(pref, RoutePref::Vpn) {
+        request_route(app.clone(), RoutePref::Direct);
+    } else if has_profiles {
+        request_route(app.clone(), RoutePref::Vpn);
+    } else {
+        show_main_window(app);
+        toast(
+            app,
+            "Import a WireGuard .conf profile first, then turn the VPN on.",
+        );
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn lock_app(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let enabled = {
+        let store = state.store.lock().unwrap();
+        store.state.lock_enabled
+    };
+    if !enabled {
+        return;
+    }
+    *state.locked.lock().unwrap() = true;
+    // Account traffic is blocked while locked; the tunnel process
+    // may stay up, but nothing flows until unlock re-verifies.
+    state.forwarder.set_mode(Upstream::Blocked);
+    hide_account_webviews(app);
+    emit_state(app);
+}
+
+#[tauri::command]
+async fn set_app_settings(
+    app: AppHandle,
+    check_updates: bool,
+    close_to_tray: bool,
+    hotkey: String,
+    auto_lock_minutes: u32,
+) -> Result<Snapshot, String> {
+    let hotkey = match hotkey.as_str() {
+        "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off" => hotkey,
+        _ => return Err("Unknown hotkey choice.".to_string()),
+    };
+    let auto_lock_minutes = match auto_lock_minutes {
+        0 | 1 | 5 | 15 | 30 | 60 => auto_lock_minutes,
+        _ => return Err("Unknown auto-lock interval.".to_string()),
+    };
+    // Register first: a conflict must be reported, not silently saved.
+    register_hotkeys(&app, &hotkey)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.check_updates = check_updates;
+        store.state.close_to_tray = close_to_tray;
+        store.state.hotkey = hotkey;
+        store.state.auto_lock_minutes = auto_lock_minutes;
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+fn register_hotkeys(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
+    if hotkey != "off" {
+        manager.register(hotkey).map_err(|e| {
+            format!("Could not register hotkey {hotkey} (already used by another app?): {e}")
+        })?;
+    }
+    // Lock hotkey is always available when the lock is enabled.
+    let _ = manager.register("ctrl+alt+l");
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_lock_password(
+    app: AppHandle,
+    new_password: Option<String>,
+    current_password: Option<String>,
+) -> Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    if store.state.lock_enabled {
+        let current = current_password.unwrap_or_default();
+        let hash = store.state.lock_hash.clone().unwrap_or_default();
+        if !lock::verify_password(&current, &hash) {
+            return Err("Current lock password is wrong.".to_string());
+        }
+    }
+    match new_password {
+        Some(password) => {
+            store.state.lock_hash = Some(lock::hash_password(&password)?);
+            store.state.lock_enabled = true;
+        }
+        None => {
+            store.state.lock_enabled = false;
+            store.state.lock_hash = None;
+            store.state.auto_lock_minutes = 0;
+        }
+    }
+    store.save_state()?;
+    drop(store);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn unlock_app(app: AppHandle, password: String) -> Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    if let Some(until) = *state.lockout_until.lock().unwrap() {
+        if std::time::Instant::now() < until {
+            let secs = until.duration_since(std::time::Instant::now()).as_secs() + 1;
+            return Err(format!(
+                "Too many wrong attempts. Wait {secs}s and try again."
+            ));
+        }
+    }
+    let hash = {
+        let store = state.store.lock().unwrap();
+        store.state.lock_hash.clone().unwrap_or_default()
+    };
+    if !lock::verify_password(&password, &hash) {
+        let attempts = {
+            let mut guard = state.lock_attempts.lock().unwrap();
+            *guard += 1;
+            *guard
+        };
+        let delay = lock::lockout_delay_secs(attempts);
+        *state.lockout_until.lock().unwrap() =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
+        return Err(format!("Wrong password. Next try in {delay}s."));
+    }
+    *state.lock_attempts.lock().unwrap() = 0;
+    *state.lockout_until.lock().unwrap() = None;
+    *state.locked.lock().unwrap() = false;
+    *state.last_activity.lock().unwrap() = std::time::Instant::now();
+    let pref = {
+        let store = state.store.lock().unwrap();
+        store.state.route.clone()
+    };
+    emit_state(&app);
+    // Re-verify the route before account traffic flows again.
+    request_route(app.clone(), pref);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn lock_now(app: AppHandle) -> Result<Snapshot, String> {
+    lock_app(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn note_activity(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    *state.last_activity.lock().unwrap() = std::time::Instant::now();
+    Ok(())
+}
+
+/// Forgot the lock password: wipe app data. There is no recovery —
+/// VPN profiles and accounts are forgotten and must be re-imported /
+/// signed in again. The UI warns loudly before calling this.
+#[tauri::command]
+async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
+    let old_accounts = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.accounts.clone()
+    };
+    for account in &old_accounts {
+        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
+            let _ = webview.close();
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let _ = app.remove_profile(profile_bytes(account)).await;
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let state = app.state::<AppState>();
+            let dir = {
+                let store = state.store.lock().unwrap();
+                store.account_data_dir(&account.id)
+            };
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    {
+        let state = app.state::<AppState>();
+        if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
+            tunnel.stop();
+        }
+        let mut store = state.store.lock().unwrap();
+        store.reset()?;
+        let account = Account {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Account 1".to_string(),
+            profile_id: uuid::Uuid::new_v4().to_string(),
+            last_url: None,
+        };
+        store.state.active_account_id = Some(account.id.clone());
+        store.state.accounts.push(account);
+        store.save_state()?;
+    }
+    *app.state::<AppState>().locked.lock().unwrap() = false;
+    let _ = ensure_account_webviews(&app);
+    emit_state(&app);
+    request_route(app.clone(), RoutePref::Direct);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::UpdateInfo>, String> {
+    let enabled = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.check_updates
+    };
+    if !manual && !enabled {
+        return Ok(None);
+    }
+    let result = tauri::async_runtime::spawn_blocking(|| {
+        update::check_for_update(env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    match result {
+        Ok(info) => Ok(info),
+        Err(e) => {
+            if manual {
+                Err(e)
+            } else {
+                Ok(None) // silent on startup
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    if *state.locked.lock().unwrap() {
+        return Err("Unlock Muse Deck first.".to_string());
+    }
+    let phase = state.machine.lock().unwrap().phase;
+    if !matches!(phase, Phase::Off | Phase::Connected) {
+        return Err(
+            "The route is blocked right now, so the leak test page cannot load either (fail-closed). Connect or switch to Direct first."
+                .to_string(),
+        );
+    }
+    let (route_kind, direct_ip, expected_tz, active_id) = {
+        let store = state.store.lock().unwrap();
+        let eff = current_effective(&store);
+        (
+            match store.state.route {
+                RoutePref::Direct => "direct",
+                RoutePref::Vpn => "vpn",
+                RoutePref::Manual { .. } => "manual proxy",
+            },
+            state.direct_ip.lock().unwrap().clone().unwrap_or_default(),
+            eff.timezone.unwrap_or_default(),
+            store.state.active_account_id.clone(),
+        )
+    };
+    let Some(active_id) = active_id else {
+        return Err("No account is selected yet.".to_string());
+    };
+    let account = {
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == active_id)
+            .cloned()
+    };
+    if let Some(account) = account {
+        create_account_webview(&app, &account)?;
+    }
+    show_active_account_webview(&app);
+    let url = format!(
+        "http://127.0.0.1:{}/leak?route={}&directIp={}&expectedTz={}",
+        state.leak_port,
+        percent_encode(route_kind),
+        percent_encode(&direct_ip),
+        percent_encode(&expected_tz)
+    );
+    let webview = app
+        .get_webview(&account_label(&active_id))
+        .ok_or_else(|| "The account view is not ready yet.".to_string())?;
+    webview
+        .navigate(Url::parse(&url).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Could not open the leak test: {e}"))?;
+    // The isolation config lives in per-origin localStorage, and the
+    // leak page is a fresh loopback origin that has never received it.
+    // Push the current config into the page and reload once so the
+    // values it measures are the ones muse.ai would see.
+    {
+        let app_thread = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let state = app_thread.state::<AppState>();
+            if *state.locked.lock().unwrap() {
+                return;
+            }
+            let script = {
+                let store = state.store.lock().unwrap();
+                isolation::update_script(&current_effective(&store))
+            };
+            if let Some(webview) = app_thread.get_webview(&account_label(&active_id)) {
+                let on_leak_page = webview.url().map(|u| u.path() == "/leak").unwrap_or(false);
+                if on_leak_page {
+                    let _ = webview.eval(&script);
+                    let _ = webview.reload();
+                }
+            }
+        });
+    }
+    toast(
+        &app,
+        "Leak test opened in the account pane. Use Back to return to Muse.",
+    );
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn export_backup(app: AppHandle, password: String) -> Result<Snapshot, String> {
+    let (payload, skipped) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let (entries, skipped) = store.export_vault_entries();
+        let mut state_copy = store.state.clone();
+        // Never export the lock hash: a backup must not become a way
+        // to carry (or crack offline) the app-lock credential.
+        state_copy.lock_enabled = false;
+        state_copy.lock_hash = None;
+        (
+            backup::BackupPayload {
+                state: state_copy,
+                vault_entries: entries,
+            },
+            skipped,
+        )
+    };
+    let text = backup::encrypt_backup(&payload, &password)?;
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Save encrypted Muse Deck backup")
+        .set_file_name("muse-deck-backup.json")
+        .add_filter("Muse Deck backup", &["json"]);
+    if let Some(window) = app.get_window("main") {
+        builder = builder.set_parent(&window);
+    }
+    builder.save_file(move |file| {
+        let path = file
+            .and_then(|f| f.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string());
+        let _ = tx.send(path);
+    });
+    let path = tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(path) = path else {
+        return Err("Export cancelled.".to_string());
+    };
+    std::fs::write(&path, text).map_err(|e| format!("Could not write the backup: {e}"))?;
+    if skipped > 0 {
+        toast(
+            &app,
+            &format!("Backup saved. Note: {skipped} stored item(s) could not be decrypted and were left out (re-import them first)."),
+        );
+    } else {
+        toast(
+            &app,
+            "Encrypted backup saved. Muse sign-in sessions are not included.",
+        );
+    }
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Choose a Muse Deck backup")
+        .add_filter("Muse Deck backup", &["json"]);
+    if let Some(window) = app.get_window("main") {
+        builder = builder.set_parent(&window);
+    }
+    builder.pick_file(move |file| {
+        let path = file
+            .and_then(|f| f.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string());
+        let _ = tx.send(path);
+    });
+    let path = tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(path) = path else {
+        return Err("Import cancelled.".to_string());
+    };
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("Could not read that file: {e}"))?;
+    let payload = backup::decrypt_backup(&text, &password)?;
+    // Validate every profile config before touching current data.
+    for profile in &payload.state.profiles {
+        let Some(conf) = payload.vault_entries.get(&profile.id) else {
+            return Err(format!(
+                "Backup is incomplete: profile \u{201c}{}\u{201d} has no stored config. Nothing was changed.",
+                profile.name
+            ));
+        };
+        wgconf::parse_wireguard_conf(conf).map_err(|e| {
+            format!(
+                "Backup profile \u{201c}{}\u{201d} is invalid: {}. Nothing was changed.",
+                profile.name, e.0
+            )
+        })?;
+    }
+    let old_accounts = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.accounts.clone()
+    };
+    let imported_route = payload.state.route.clone();
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        // Keep this machine's lock settings; the backup carries none.
+        let lock_enabled = store.state.lock_enabled;
+        let lock_hash = store.state.lock_hash.clone();
+        let auto_lock = store.state.auto_lock_minutes;
+        store.state = payload.state;
+        store.state.lock_enabled = lock_enabled;
+        store.state.lock_hash = lock_hash;
+        store.state.auto_lock_minutes = auto_lock;
+        store.replace_vault_entries(&payload.vault_entries)?;
+        store.save_state()?;
+    }
+    // Close webviews of accounts that no longer exist, create the rest.
+    let new_ids: Vec<String> = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.accounts.iter().map(|a| a.id.clone()).collect()
+    };
+    for account in &old_accounts {
+        if !new_ids.contains(&account.id) {
+            if let Some(webview) = app.get_webview(&account_label(&account.id)) {
+                let _ = webview.close();
+            }
+        }
+    }
+    let _ = ensure_account_webviews(&app);
+    emit_state(&app);
+    toast(
+        &app,
+        "Backup imported. Muse sign-in sessions are not part of a backup, so sign in again on each account.",
+    );
+    request_route(app.clone(), imported_route);
+    Ok(snapshot(&app))
+}
+
 #[tauri::command]
 async fn pick_conf_file(app: AppHandle) -> Result<Option<String>, String> {
     // Non-blocking picker with an explicit parent window so the dialog
@@ -1461,7 +2139,9 @@ async fn pick_conf_file(app: AppHandle) -> Result<Option<String>, String> {
         builder = builder.set_parent(&window);
     }
     builder.pick_file(move |file| {
-        let path = file.and_then(|f| f.into_path().ok()).map(|p| p.to_string_lossy().to_string());
+        let path = file
+            .and_then(|f| f.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string());
         let _ = tx.send(path);
     });
     tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
@@ -1480,79 +2160,237 @@ async fn open_external(url: String) -> Result<(), String> {
 
 // ------------------------------------------------------------------- setup
 
+const MAX_AUTO_RECONNECTS: u32 = 3;
+
+/// A confirmed route drop: block everything first (fail-closed), then
+/// either auto-reconnect with backoff or land in an honest Failed
+/// state once the attempt budget is spent. Pages stay hidden/blocked
+/// for the whole reconnect; nothing ever falls back to the real IP.
+fn handle_route_drop(app: &AppHandle, reason: &str) {
+    let state = app.state::<AppState>();
+    if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
+        tunnel.stop();
+    }
+    state.forwarder.set_mode(Upstream::Blocked);
+    hide_account_webviews(app);
+    let pref = {
+        let store = state.store.lock().unwrap();
+        store.state.route.clone()
+    };
+    let attempt = {
+        let mut attempts = state.reconnect_attempts.lock().unwrap();
+        *attempts += 1;
+        *attempts
+    };
+    if pref.is_direct() || attempt > MAX_AUTO_RECONNECTS {
+        set_phase(app, Event::Failed);
+        set_message(
+            app,
+            Some(format!(
+                "{reason} Automatic reconnect gave up after {MAX_AUTO_RECONNECTS} attempts. Account traffic stays blocked so nothing leaks on your real IP. Try again or switch to Direct."
+            )),
+        );
+        emit_state(app);
+        return;
+    }
+    set_phase(app, Event::BeginConnect);
+    set_message(
+        app,
+        Some(format!(
+            "Reconnecting automatically (attempt {attempt} of {MAX_AUTO_RECONNECTS})… {reason} Account traffic stays blocked until the new IP is verified."
+        )),
+    );
+    emit_state(app);
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        // Backoff: 2s, 4s, 8s. If the user picked another route in
+        // the meantime, their choice wins and this attempt dies.
+        std::thread::sleep(std::time::Duration::from_secs(1u64 << attempt));
+        let state = app_clone.state::<AppState>();
+        let current_pref = {
+            let store = state.store.lock().unwrap();
+            store.state.route.clone()
+        };
+        let phase = state.machine.lock().unwrap().phase;
+        if current_pref == pref && phase == Phase::Connecting {
+            request_route(app_clone, pref);
+        }
+    });
+}
+
 fn monitor_loop(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut failures = 0u32;
+        let mut health = HealthTracker::default();
+        let mut reverify = ReverifyTracker::default();
         let mut tick = 0u64;
+        let mut connected_ticks = 0u64;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             tick += 1;
             let state = app.state::<AppState>();
-            let phase = state.machine.lock().unwrap().phase;
-
-            // Tunnel health: 3 consecutive failures (~6s) = tunnel died.
-            if phase == Phase::Connected {
-                let alive = {
-                    let mut tunnel_guard = state.tunnel.lock().unwrap();
-                    match tunnel_guard.as_mut() {
-                        Some(tunnel) => tunnel.is_alive(),
-                        None => true, // manual proxy route has no tunnel to watch
-                    }
+            // Auto-lock after idle minutes (shell activity, account
+            // page traffic through the forwarder, or URL changes all
+            // count as activity via last_activity/forwarder stamps).
+            {
+                let (enabled, minutes) = {
+                    let store = state.store.lock().unwrap();
+                    (store.state.lock_enabled, store.state.auto_lock_minutes)
                 };
-                if alive {
-                    failures = 0;
-                } else {
-                    failures += 1;
-                    if failures >= 3 {
-                        failures = 0;
-                        if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
-                            tunnel.stop();
-                        }
-                        set_phase(&app, Event::Failed);
-                        set_message(
-                            &app,
-                            Some(
-                                "The VPN tunnel dropped. Account traffic is blocked so nothing leaks on your real IP. Reconnect or switch to Direct."
-                                    .to_string(),
-                            ),
-                        );
-                        state.forwarder.set_mode(Upstream::Blocked);
-                        hide_account_webviews(&app);
-                        emit_state(&app);
-                        continue;
+                if enabled && minutes > 0 && !*state.locked.lock().unwrap() {
+                    let shell_idle = state.last_activity.lock().unwrap().elapsed().as_secs();
+                    let now_epoch = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let traffic_idle =
+                        now_epoch.saturating_sub(state.forwarder.last_activity_epoch());
+                    let idle = shell_idle.min(if state.forwarder.last_activity_epoch() == 0 {
+                        u64::MAX
+                    } else {
+                        traffic_idle
+                    });
+                    if idle >= u64::from(minutes) * 60 {
+                        lock_app(&app);
                     }
                 }
             }
+            let phase = state.machine.lock().unwrap().phase;
+            if phase != Phase::Connected {
+                connected_ticks = 0;
+                health.reset();
+                reverify.reset();
+            } else {
+                connected_ticks += 1;
+                // Five stable minutes earn a fresh reconnect budget.
+                if connected_ticks == 150 {
+                    *state.reconnect_attempts.lock().unwrap() = 0;
+                }
 
-            // Periodic exit-IP verification while connected (~every
-            // 60s): catches a tunnel that died silently, a network
-            // change after sleep/resume, or traffic escaping on the
-            // real IP. Three failed probes or a probe that returns
-            // the direct IP blocks traffic (fail-closed).
-            if phase == Phase::Connected && tick % 30 == 0 {
-                let proxy = state.forwarder.proxy_url();
-                let direct_ip = state.direct_ip.lock().unwrap().clone();
-                match ip::probe_public_ip(Some(proxy.as_str())) {
-                    Ok(ip) => {
-                        if direct_ip.as_deref() == Some(ip.as_str()) {
-                            set_phase(&app, Event::Failed);
-                            set_message(
-                                &app,
-                                Some(
-                                    "The public IP is back on your real connection, so the route is no longer carrying traffic. Account traffic is blocked. Reconnect or switch to Direct."
-                                        .to_string(),
-                                ),
-                            );
-                            state.forwarder.set_mode(Upstream::Blocked);
-                            hide_account_webviews(&app);
+                // Tunnel health. Process exit = proof of death.
+                // A stale ICMP pong is only a suspicion (providers
+                // drop/rate-limit ICMP; v0.1.4 dropped healthy
+                // tunnels ~1 minute in on exactly this) and must be
+                // cross-checked with a TCP exit-IP probe through the
+                // tunnel before the route is dropped.
+                let (has_tunnel, process_exited, pong_ready) = {
+                    let mut tunnel_guard = state.tunnel.lock().unwrap();
+                    match tunnel_guard.as_mut() {
+                        Some(tunnel) => (true, tunnel.process_exited(), tunnel.pong_ready()),
+                        None => (false, false, true), // manual proxy: no tunnel
+                    }
+                };
+                if has_tunnel && process_exited {
+                    let _ = health.observe_process_exited();
+                    reverify.reset();
+                    handle_route_drop(&app, "The VPN engine stopped.");
+                    continue;
+                }
+                if has_tunnel && health.observe_pong(pong_ready) == HealthAction::CrossCheck {
+                    let proxy = state.forwarder.proxy_url();
+                    let direct_ip = state.direct_ip.lock().unwrap().clone();
+                    match ip::probe_public_ip_quick(Some(proxy.as_str())) {
+                        Ok(ip) if direct_ip.as_deref() != Some(ip.as_str()) => {
+                            // TCP through the tunnel works; only
+                            // ICMP is being dropped. Stay connected.
+                            *state.public_ip.lock().unwrap() = Some(ip);
                             emit_state(&app);
+                        }
+                        Ok(_) => {
+                            handle_route_drop(
+                                &app,
+                                "The public IP is back on your real connection, so the route is no longer carrying traffic.",
+                            );
                             continue;
                         }
-                        *state.public_ip.lock().unwrap() = Some(ip);
+                        Err(_) => {
+                            handle_route_drop(
+                                &app,
+                                "The VPN tunnel stopped answering (no ICMP pong and no traffic through it).",
+                            );
+                            continue;
+                        }
                     }
-                    Err(_) => {
-                        // Transient probe failures are tolerated; the
-                        // tunnel health check above owns hard failure.
+                }
+
+                // Periodic exit-IP verification (~every 60 s). One
+                // failed probe is never a drop: echo services
+                // rate-limit and time out. A direct-IP result must
+                // be confirmed by a second probe. Three failed
+                // probes cross-check tunnel health first.
+                if tick % 30 == 0 {
+                    let proxy = state.forwarder.proxy_url();
+                    let direct_ip = state.direct_ip.lock().unwrap().clone();
+                    let outcome = match ip::probe_public_ip_quick(Some(proxy.as_str())) {
+                        Ok(ip) => {
+                            if direct_ip.as_deref() == Some(ip.as_str()) {
+                                ProbeOutcome::Direct
+                            } else {
+                                *state.public_ip.lock().unwrap() = Some(ip);
+                                ProbeOutcome::Changed
+                            }
+                        }
+                        Err(_) => ProbeOutcome::Failed,
+                    };
+                    match reverify.observe(outcome) {
+                        HealthAction::Keep => {}
+                        HealthAction::Drop => {
+                            handle_route_drop(
+                                &app,
+                                "The public IP is back on your real connection, so the route is no longer carrying traffic.",
+                            );
+                            continue;
+                        }
+                        HealthAction::CrossCheck => {
+                            if outcome == ProbeOutcome::Direct {
+                                // Confirm immediately with a second
+                                // probe before believing a leak.
+                                match ip::probe_public_ip_quick(Some(proxy.as_str())) {
+                                    Ok(ip) if direct_ip.as_deref() == Some(ip.as_str()) => {
+                                        if reverify.observe(ProbeOutcome::Direct)
+                                            == HealthAction::Drop
+                                        {
+                                            handle_route_drop(
+                                                &app,
+                                                "The public IP is back on your real connection, so the route is no longer carrying traffic.",
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    Ok(ip) => {
+                                        *state.public_ip.lock().unwrap() = Some(ip);
+                                        reverify.observe(ProbeOutcome::Changed);
+                                    }
+                                    Err(_) => {
+                                        // Inconclusive: keep the
+                                        // suspicion, re-check next
+                                        // cycle. Traffic still routes
+                                        // through the forwarder, so
+                                        // nothing leaks meanwhile.
+                                    }
+                                }
+                            } else {
+                                // Repeated probe failures: drop only
+                                // if the tunnel itself also looks
+                                // dead; otherwise the echo services
+                                // are the problem, not the route.
+                                let tunnel_dead = {
+                                    let mut tunnel_guard = state.tunnel.lock().unwrap();
+                                    match tunnel_guard.as_mut() {
+                                        Some(tunnel) => {
+                                            tunnel.process_exited() || !tunnel.pong_ready()
+                                        }
+                                        None => true,
+                                    }
+                                };
+                                if tunnel_dead {
+                                    handle_route_drop(
+                                        &app,
+                                        "The route stopped answering (exit-IP checks keep failing and the tunnel looks dead).",
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1631,11 +2469,23 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    use tauri_plugin_global_shortcut::ShortcutState;
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if shortcut.key == tauri_plugin_global_shortcut::Code::KeyL {
+                        lock_app(app);
+                    } else {
+                        toggle_vpn(app);
+                    }
+                })
+                .build(),
+        )
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .expect("app data dir must exist");
+            let data_dir = app.path().app_data_dir().expect("app data dir must exist");
             let mut store = Store::load(data_dir);
             if store.state.accounts.is_empty() {
                 let account = Account {
@@ -1649,6 +2499,9 @@ pub fn run() {
                 let _ = store.save_state();
             }
             let initial_route = store.state.route.clone();
+            let start_locked = store.state.lock_enabled;
+            let initial_hotkey = store.state.hotkey.clone();
+            let leak_port = leak::start_server().unwrap_or(0);
             // The forwarder starts Blocked; the restored route must be
             // verified before any account traffic flows.
             let forwarder = Forwarder::start().expect("local route forwarder must start");
@@ -1661,11 +2514,8 @@ pub fn run() {
                     .selected_profile_id
                     .as_ref()
                     .and_then(|id| store.state.profiles.iter().find(|p| &p.id == id));
-                let eff = isolation::effective(
-                    &store.state.isolation,
-                    &store.state.route,
-                    selected,
-                );
+                let eff =
+                    isolation::effective(&store.state.isolation, &store.state.route, selected);
                 windows_browser_args(eff.language.as_deref())
             };
             app.manage(AppState {
@@ -1680,6 +2530,12 @@ pub fn run() {
                 generation: AtomicU64::new(0),
                 forwarder: forwarder.clone(),
                 modal_open: Mutex::new(false),
+                reconnect_attempts: Mutex::new(0),
+                leak_port,
+                locked: Mutex::new(start_locked),
+                lock_attempts: Mutex::new(0),
+                lockout_until: Mutex::new(None),
+                last_activity: Mutex::new(std::time::Instant::now()),
                 #[cfg(target_os = "windows")]
                 browser_args: browser_args.clone(),
             });
@@ -1726,12 +2582,26 @@ pub fn run() {
                 let app_handle = app.handle().clone();
                 let window_clone = window.clone();
                 window.on_window_event(move |event| {
-                    if matches!(
-                        event,
+                    match event {
                         tauri::WindowEvent::Resized(_)
-                            | tauri::WindowEvent::ScaleFactorChanged { .. }
-                    ) {
-                        fit_shell(&app_handle, &window_clone);
+                        | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                            fit_shell(&app_handle, &window_clone);
+                        }
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
+                            // Close-to-tray is opt-in (default off):
+                            // only hide instead of quitting when the
+                            // user enabled it and a tray icon exists.
+                            let state = app_handle.state::<AppState>();
+                            let close_to_tray = {
+                                let store = state.store.lock().unwrap();
+                                store.state.close_to_tray
+                            };
+                            if close_to_tray && app_handle.tray_by_id("main").is_some() {
+                                api.prevent_close();
+                                let _ = window_clone.hide();
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -1744,6 +2614,40 @@ pub fn run() {
                 set_message(app.handle(), Some(e));
             }
             hide_account_webviews(app.handle());
+
+            // Tray icon: best-effort. On Linux it may be unavailable
+            // (no StatusNotifier host) — degrade honestly, never crash.
+            {
+                use tauri::menu::{Menu, MenuItem};
+                use tauri::tray::TrayIconBuilder;
+                let show = MenuItem::with_id(app, "show", "Show Muse Deck", true, None::<&str>);
+                let toggle = MenuItem::with_id(app, "toggle-vpn", "Toggle VPN", true, None::<&str>);
+                let lock = MenuItem::with_id(app, "lock", "Lock now", true, None::<&str>);
+                let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>);
+                if let (Ok(show), Ok(toggle), Ok(lock), Ok(quit)) = (show, toggle, lock, quit) {
+                    if let Ok(menu) = Menu::with_items(app, &[&show, &toggle, &lock, &quit]) {
+                        let mut tray = TrayIconBuilder::with_id("main")
+                            .menu(&menu)
+                            .tooltip("Muse Deck")
+                            .on_menu_event(|app, event| match event.id().as_ref() {
+                                "show" => show_main_window(app),
+                                "toggle-vpn" => toggle_vpn(app),
+                                "lock" => lock_app(app),
+                                "quit" => app.exit(0),
+                                _ => {}
+                            });
+                        if let Some(icon) = app.default_window_icon().cloned() {
+                            tray = tray.icon(icon);
+                        }
+                        if let Err(e) = tray.build(app) {
+                            eprintln!("tray icon unavailable: {e}");
+                        }
+                    }
+                }
+            }
+            if let Err(e) = register_hotkeys(app.handle(), &initial_hotkey) {
+                set_message(app.handle(), Some(e));
+            }
 
             monitor_loop(app.handle().clone());
             request_route(app.handle().clone(), initial_route);
@@ -1772,6 +2676,16 @@ pub fn run() {
             set_zoom,
             pick_conf_file,
             open_external,
+            set_app_settings,
+            set_lock_password,
+            unlock_app,
+            lock_now,
+            note_activity,
+            reset_app_data,
+            check_update,
+            open_leak_test,
+            export_backup,
+            import_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Muse Deck");
@@ -1801,8 +2715,14 @@ mod bounds_tests {
 
     #[test]
     fn duplicate_config_hash_is_stable() {
-        assert_eq!(config_hash("[Interface]\nA=1\n"), config_hash("[Interface]\r\nA=1\r\n"));
-        assert_ne!(config_hash("[Interface]\nA=1"), config_hash("[Interface]\nA=2"));
+        assert_eq!(
+            config_hash("[Interface]\nA=1\n"),
+            config_hash("[Interface]\r\nA=1\r\n")
+        );
+        assert_ne!(
+            config_hash("[Interface]\nA=1"),
+            config_hash("[Interface]\nA=2")
+        );
     }
 }
 

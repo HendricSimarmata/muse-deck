@@ -36,7 +36,11 @@ pub fn wireproxy_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
-    let exe_name = if cfg!(windows) { "wireproxy.exe" } else { "wireproxy" };
+    let exe_name = if cfg!(windows) {
+        "wireproxy.exe"
+    } else {
+        "wireproxy"
+    };
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -144,8 +148,19 @@ impl Tunnel {
         }
     }
 
-    pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None)) && health_ready(self.health_port)
+    /// The wireproxy process itself is gone: proof the tunnel died.
+    pub fn process_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// wireproxy's `/readyz`: an ICMP pong from the CheckAlive
+    /// target arrived recently. False does *not* prove the tunnel
+    /// died — providers may drop/rate-limit ICMP while TCP traffic
+    /// flows fine (v0.1.4 field bug: "tunnel dropped" ~1 minute
+    /// after connecting, on repeat). Callers must cross-check with
+    /// a TCP probe before dropping the route on this alone.
+    pub fn pong_ready(&self) -> bool {
+        health_ready(self.health_port)
     }
 
     pub fn stop(&mut self) {

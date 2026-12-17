@@ -276,13 +276,15 @@ summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--accen
   border-top: 1px solid var(--hairline);
 }
 /* Toast lives over the sidebar: the native account webview covers the
-   right pane and would hide a centered toast. */
+   right pane and would hide a centered toast. It must never block the
+   controls under it (field screenshot v0.1.4: toast covering the
+   Privacy isolation section), so clicks pass straight through. */
 #toast {
   position: fixed; left: 16px; bottom: 16px;
   background: var(--ink); color: var(--canvas);
-  padding: 12px 18px; border-radius: 16px; font-size: 14px; font-weight: 600;
+  padding: 10px 14px; border-radius: 14px; font-size: 13px; font-weight: 600;
   box-shadow: var(--shadow-float); z-index: 60; max-width: 288px;
-  text-align: left;
+  text-align: left; pointer-events: none;
 }
 .modal-error {
   margin-top: 12px; padding: 10px 12px; border-radius: 12px;
@@ -358,5 +360,20 @@ details { margin-top: 10px; padding-top: 10px; }
   .accounts .note { display: none; }
 }
 
-.row-gap { flex-wrap: nowrap; }
+.row-gap { flex-wrap: wrap; }
 .row-gap .btn { padding: 8px 12px; white-space: nowrap; }
+
+/* ---------- lock screen ---------- */
+#lock-screen {
+  position: fixed; inset: 0; z-index: 100;
+  background: var(--canvas);
+  display: grid; place-items: center; padding: 16px;
+}
+#lock-screen.hidden { display: none !important; }
+.lock-card {
+  width: min(380px, 92vw); background: var(--surface);
+  border-radius: 24px; padding: 28px; box-shadow: var(--shadow-float);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.lock-card h2 { font-size: 20px; }
+.btn-block { width: 100%; }

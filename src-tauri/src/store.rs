@@ -3,9 +3,20 @@
 //! `state.json` holds accounts, VPN profile metadata, and preferences —
 //! never secrets. `vault.json` holds imported `.conf` texts and the manual
 //! proxy password, encrypted with AES-256-GCM using a random key kept in
-//! the OS keychain (DPAPI / Keychain / Secret Service). If no keychain is
-//! available, entries fall back to plaintext with a loud flag the UI shows
-//! as a warning; the file permissions are still restricted on Unix.
+//! the OS keychain (Windows Credential Manager / macOS Keychain / Linux
+//! Secret Service, via the `keyring` crate's platform store features —
+//! without those features keyring silently uses an in-memory mock and
+//! the key dies with the process; that was the v0.1.4 field bug). If no
+//! keychain is available, entries fall back to plaintext with a loud
+//! flag the UI shows as a warning; the file permissions are still
+//! restricted on Unix.
+//!
+//! Each vault entry carries its own encoding prefix (`enc1:` /
+//! `plain1:`), so a keychain that appears or disappears between runs
+//! can never flip the interpretation of unrelated entries. Unprefixed
+//! entries are legacy (v0.1.4 and earlier) and follow the file-level
+//! `encrypted` flag. An entry that cannot be decrypted is reported as
+//! needing re-import instead of failing the route forever.
 //!
 //! Writes are atomic (tmp file + rename). A corrupt file is backed up to
 //! `*.corrupt-<timestamp>` and the app starts from defaults instead of
@@ -59,6 +70,34 @@ pub struct State {
     /// Account page zoom factor (0.5..=1.5).
     #[serde(default = "default_zoom")]
     pub zoom: f64,
+    /// Check GitHub Releases for a newer version on startup.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    /// Close button hides to tray instead of quitting (opt-in;
+    /// default off so closing the window behaves as expected).
+    #[serde(default)]
+    pub close_to_tray: bool,
+    /// Global hotkey that toggles the VPN: "ctrl+alt+v" |
+    /// "ctrl+shift+v" | "alt+v" | "off".
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+    /// Optional app lock (off by default). Only the Argon2id PHC
+    /// hash is stored, never the password.
+    #[serde(default)]
+    pub lock_enabled: bool,
+    #[serde(default)]
+    pub lock_hash: Option<String>,
+    /// Auto-lock after this many idle minutes; 0 = never.
+    #[serde(default)]
+    pub auto_lock_minutes: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_hotkey() -> String {
+    "ctrl+alt+v".to_string()
 }
 
 fn default_zoom() -> f64 {
@@ -76,6 +115,12 @@ impl Default for State {
             theme: "auto".to_string(),
             isolation: IsolationSettings::default(),
             zoom: 1.0,
+            check_updates: true,
+            close_to_tray: false,
+            hotkey: default_hotkey(),
+            lock_enabled: false,
+            lock_hash: None,
+            auto_lock_minutes: 0,
         }
     }
 }
@@ -83,9 +128,26 @@ impl Default for State {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct VaultFile {
     version: u32,
+    /// Legacy flag: whether *unprefixed* entries (written by v0.1.4
+    /// and earlier) are encrypted. New entries carry their own
+    /// `enc1:` / `plain1:` prefix and ignore this flag.
     encrypted: bool,
     /// profile id -> sealed conf text; plus "__manual_proxy_password".
     entries: BTreeMap<String, String>,
+}
+
+const ENC_PREFIX: &str = "enc1:";
+const PLAIN_PREFIX: &str = "plain1:";
+
+/// Health of one vault entry, for recovery UX. `Undecryptable` means
+/// the entry exists but the current key cannot open it (the v0.1.4
+/// mock-keychain bug, a changed keychain, or corruption): the only
+/// honest fix is re-importing that profile once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultEntryStatus {
+    Missing,
+    Ok,
+    Undecryptable,
 }
 
 pub const MANUAL_PASSWORD_KEY: &str = "__manual_proxy_password";
@@ -133,7 +195,10 @@ fn backup_corrupt(path: &Path) {
     let _ = std::fs::rename(path, backup);
 }
 
-fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path, warnings: &mut Vec<String>) -> T {
+fn load_json<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> T {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<T>(&text) {
             Ok(value) => value,
@@ -161,23 +226,74 @@ fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path, warnings: &m
     }
 }
 
-/// Get or create the vault key in the OS keychain.
+/// Where the vault key lives between runs. The real implementation is
+/// the OS keychain; tests use a persistent fake to prove restart
+/// behaviour without touching the developer's keychain.
+pub trait VaultKeyStore {
+    /// Ok(Some) = stored key, Ok(None) = no entry yet,
+    /// Err = store unavailable (locked, no Secret Service, ...).
+    fn get(&self) -> Result<Option<String>, String>;
+    fn set(&self, value: &str) -> Result<(), String>;
+}
+
+struct OsKeychain;
+
+impl VaultKeyStore for OsKeychain {
+    fn get(&self) -> Result<Option<String>, String> {
+        let entry =
+            keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(|e| e.to_string())?;
+        match entry.get_password() {
+            Ok(encoded) => Ok(Some(encoded)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn set(&self, value: &str) -> Result<(), String> {
+        let entry =
+            keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(|e| e.to_string())?;
+        entry.set_password(value).map_err(|e| e.to_string())
+    }
+}
+
+fn decode_key(encoded: &str) -> Option<[u8; 32]> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    bytes.try_into().ok()
+}
+
+/// Get or create the vault key in the key store.
 /// Returns None when no keychain is available (caller falls back loudly).
-fn load_vault_key() -> Option<[u8; 32]> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()?;
-    match entry.get_password() {
-        Ok(encoded) => {
-            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-            bytes.try_into().ok()
+///
+/// A stored value that is not a valid key is replaced: nothing could
+/// ever be decrypted with it, and keeping it would wedge every future
+/// import. A store that errors (locked keychain, no Secret Service)
+/// is *not* overwritten — the real key may still be in there.
+fn load_vault_key_from(store: &dyn VaultKeyStore) -> Option<[u8; 32]> {
+    match store.get() {
+        Ok(Some(encoded)) => {
+            if let Some(key) = decode_key(&encoded) {
+                return Some(key);
+            }
+            create_vault_key(store)
         }
-        Err(keyring::Error::NoEntry) => {
-            let mut key = [0u8; 32];
-            rand::fill(&mut key);
-            let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-            entry.set_password(&encoded).ok()?;
-            Some(key)
-        }
+        Ok(None) => create_vault_key(store),
         Err(_) => None,
+    }
+}
+
+fn create_vault_key(store: &dyn VaultKeyStore) -> Option<[u8; 32]> {
+    let mut key = [0u8; 32];
+    rand::fill(&mut key);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+    store.set(&encoded).ok()?;
+    // Read back: a store that accepts the write but cannot return the
+    // same value would silently orphan everything sealed with this
+    // key on the next restart. Treat that as "no keychain".
+    match store.get() {
+        Ok(Some(read_back)) if decode_key(&read_back) == Some(key) => Some(key),
+        _ => None,
     }
 }
 
@@ -211,11 +327,15 @@ fn unseal(key: &[u8; 32], encoded: &str) -> Result<String, String> {
 
 impl Store {
     pub fn load(dir: PathBuf) -> Store {
+        Store::load_with_key_store(dir, &OsKeychain)
+    }
+
+    pub fn load_with_key_store(dir: PathBuf, key_store: &dyn VaultKeyStore) -> Store {
         let _ = std::fs::create_dir_all(&dir);
         let mut warnings = Vec::new();
         let state: State = load_json(&dir.join("state.json"), &mut warnings);
         let vault: VaultFile = load_json(&dir.join("vault.json"), &mut warnings);
-        let vault_key = load_vault_key();
+        let vault_key = load_vault_key_from(key_store);
         if vault_key.is_none() {
             warnings.push(
                 "OS keychain is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private."
@@ -246,35 +366,105 @@ impl Store {
     }
 
     pub fn vault_put(&mut self, key: &str, plaintext: &str) -> Result<(), String> {
+        // Per-entry prefix: never touch the legacy file-level flag, so
+        // writing one entry can never change how the others decode.
         let stored = match &self.vault_key {
-            Some(k) => seal(k, plaintext)?,
-            None => plaintext.to_string(),
+            Some(k) => format!("{ENC_PREFIX}{}", seal(k, plaintext)?),
+            None => format!("{PLAIN_PREFIX}{plaintext}"),
         };
-        self.vault.version = 1;
-        self.vault.encrypted = self.vault_key.is_some();
+        self.vault.version = 2;
         self.vault.entries.insert(key.to_string(), stored);
         self.save_vault()
     }
 
-    pub fn vault_get(&self, key: &str) -> Result<Option<String>, String> {
-        let Some(stored) = self.vault.entries.get(key) else {
-            return Ok(None);
-        };
-        if self.vault.encrypted {
+    fn decode_entry(&self, stored: &str) -> Result<String, String> {
+        if let Some(sealed) = stored.strip_prefix(ENC_PREFIX) {
             let Some(k) = &self.vault_key else {
                 return Err(
                     "This profile is encrypted but the OS keychain is unavailable right now."
                         .to_string(),
                 );
             };
-            Ok(Some(unseal(k, stored)?))
+            unseal(k, sealed)
+        } else if let Some(plain) = stored.strip_prefix(PLAIN_PREFIX) {
+            Ok(plain.to_string())
+        } else if self.vault.encrypted {
+            // Legacy entry (v0.1.4 and earlier): file-level flag rules.
+            let Some(k) = &self.vault_key else {
+                return Err(
+                    "This profile is encrypted but the OS keychain is unavailable right now."
+                        .to_string(),
+                );
+            };
+            unseal(k, stored)
         } else {
-            Ok(Some(stored.clone()))
+            Ok(stored.to_string())
         }
+    }
+
+    pub fn vault_get(&self, key: &str) -> Result<Option<String>, String> {
+        let Some(stored) = self.vault.entries.get(key) else {
+            return Ok(None);
+        };
+        Ok(Some(self.decode_entry(stored)?))
+    }
+
+    pub fn vault_entry_status(&self, key: &str) -> VaultEntryStatus {
+        match self.vault.entries.get(key) {
+            None => VaultEntryStatus::Missing,
+            Some(stored) => match self.decode_entry(stored) {
+                Ok(_) => VaultEntryStatus::Ok,
+                Err(_) => VaultEntryStatus::Undecryptable,
+            },
+        }
+    }
+
+    /// A profile needs re-import when its stored config is missing or
+    /// cannot be decrypted with the current keychain key.
+    pub fn profile_needs_reimport(&self, profile_id: &str) -> bool {
+        self.vault_entry_status(profile_id) != VaultEntryStatus::Ok
     }
 
     pub fn vault_remove(&mut self, key: &str) -> Result<(), String> {
         self.vault.entries.remove(key);
+        self.save_vault()
+    }
+
+    /// All vault entries decrypted, for encrypted-backup export.
+    /// Entries that cannot be decrypted are skipped and reported.
+    pub fn export_vault_entries(&self) -> (std::collections::BTreeMap<String, String>, usize) {
+        let mut out = std::collections::BTreeMap::new();
+        let mut skipped = 0;
+        for key in self.vault.entries.keys() {
+            match self.vault_get(key) {
+                Ok(Some(value)) => {
+                    out.insert(key.clone(), value);
+                }
+                _ => skipped += 1,
+            }
+        }
+        (out, skipped)
+    }
+
+    /// Replace all vault entries (backup import). Entries are
+    /// re-sealed with the current keychain key.
+    pub fn replace_vault_entries(
+        &mut self,
+        entries: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.vault.entries.clear();
+        for (key, value) in entries {
+            self.vault_put(key, value)?;
+        }
+        self.save_vault()
+    }
+
+    /// Wipe state + vault back to defaults (forgot-lock-password
+    /// reset). Browser profile data is handled by the caller.
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.state = State::default();
+        self.vault = VaultFile::default();
+        self.save_state()?;
         self.save_vault()
     }
 
@@ -298,7 +488,10 @@ mod tests {
         let key = [7u8; 32];
         let sealed = seal(&key, "[Interface]\nPrivateKey = secret").unwrap();
         assert!(!sealed.contains("secret"));
-        assert_eq!(unseal(&key, &sealed).unwrap(), "[Interface]\nPrivateKey = secret");
+        assert_eq!(
+            unseal(&key, &sealed).unwrap(),
+            "[Interface]\nPrivateKey = secret"
+        );
         let wrong = [8u8; 32];
         assert!(unseal(&wrong, &sealed).is_err());
         assert!(unseal(&key, "not-base64!!").is_err());
@@ -363,6 +556,213 @@ mod tests {
         let reloaded = Store::load(dir.clone());
         assert_eq!(reloaded.state.profiles.len(), 1);
         assert_eq!(reloaded.state.theme, "dark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Persistent fake keychain: survives across Store instances the
+    /// way the OS keychain survives app restarts.
+    #[derive(Default)]
+    struct FakeKeyStore {
+        value: std::cell::RefCell<Option<String>>,
+        available: bool,
+        drop_writes: bool,
+    }
+
+    impl FakeKeyStore {
+        fn working() -> Self {
+            FakeKeyStore {
+                value: std::cell::RefCell::new(None),
+                available: true,
+                drop_writes: false,
+            }
+        }
+    }
+
+    impl VaultKeyStore for FakeKeyStore {
+        fn get(&self) -> Result<Option<String>, String> {
+            if !self.available {
+                return Err("keychain unavailable".to_string());
+            }
+            Ok(self.value.borrow().clone())
+        }
+        fn set(&self, value: &str) -> Result<(), String> {
+            if !self.available {
+                return Err("keychain unavailable".to_string());
+            }
+            if !self.drop_writes {
+                *self.value.borrow_mut() = Some(value.to_string());
+            }
+            Ok(())
+        }
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn vault_survives_restart_with_persistent_keychain() {
+        // The v0.1.4 field bug: import, restart, profile undecryptable.
+        // This is the release gate that was missing.
+        let dir = temp_dir();
+        let keychain = FakeKeyStore::working();
+        {
+            let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+            assert!(store.encryption_available());
+            store
+                .vault_put("p1", "[Interface]\nPrivateKey = secret")
+                .unwrap();
+            store.vault_put(MANUAL_PASSWORD_KEY, "hunter2").unwrap();
+        }
+        // Restart twice: same keychain, fresh Store each time.
+        for _ in 0..2 {
+            let store = Store::load_with_key_store(dir.clone(), &keychain);
+            assert_eq!(
+                store.vault_get("p1").unwrap().as_deref(),
+                Some("[Interface]\nPrivateKey = secret")
+            );
+            assert_eq!(
+                store.vault_get(MANUAL_PASSWORD_KEY).unwrap().as_deref(),
+                Some("hunter2")
+            );
+            assert!(!store.profile_needs_reimport("p1"));
+        }
+        // The file on disk must not contain the plaintext.
+        let raw = std::fs::read_to_string(dir.join("vault.json")).unwrap();
+        assert!(!raw.contains("secret"));
+        assert!(!raw.contains("hunter2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undecryptable_legacy_entry_needs_reimport_then_recovers() {
+        // Simulate a v0.1.4 vault: legacy unprefixed entry sealed with
+        // a key that no longer exists (mock keychain died on restart).
+        let dir = temp_dir();
+        let lost_key = [9u8; 32];
+        let sealed = seal(&lost_key, "[Interface]\nPrivateKey = old").unwrap();
+        std::fs::write(
+            dir.join("vault.json"),
+            serde_json::json!({
+                "version": 1,
+                "encrypted": true,
+                "entries": { "p1": sealed }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let keychain = FakeKeyStore::working();
+        let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(
+            store.vault_entry_status("p1"),
+            VaultEntryStatus::Undecryptable
+        );
+        assert!(store.profile_needs_reimport("p1"));
+        assert!(store.vault_get("p1").is_err());
+        // Re-import overwrites the dead entry; restart keeps working.
+        store
+            .vault_put("p1", "[Interface]\nPrivateKey = new")
+            .unwrap();
+        drop(store);
+        let store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(
+            store.vault_get("p1").unwrap().as_deref(),
+            Some("[Interface]\nPrivateKey = new")
+        );
+        assert!(!store.profile_needs_reimport("p1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_encrypted_and_plain_entries_decode_independently() {
+        // Keychain appears/disappears between runs: writing one entry
+        // must never change how another entry decodes.
+        let dir = temp_dir();
+        let keychain = FakeKeyStore::working();
+        let unavailable = FakeKeyStore {
+            available: false,
+            ..Default::default()
+        };
+        {
+            let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+            store.vault_put("enc", "sealed-value").unwrap();
+        }
+        {
+            // Keychain gone: new entry falls back to plaintext, the
+            // encrypted one must stay encrypted (and unreadable now,
+            // not silently reinterpreted).
+            let mut store = Store::load_with_key_store(dir.clone(), &unavailable);
+            assert!(!store.encryption_available());
+            store.vault_put("plain", "plain-value").unwrap();
+            assert_eq!(
+                store.vault_get("plain").unwrap().as_deref(),
+                Some("plain-value")
+            );
+            assert_eq!(
+                store.vault_entry_status("enc"),
+                VaultEntryStatus::Undecryptable
+            );
+        }
+        {
+            // Keychain back: both decode.
+            let store = Store::load_with_key_store(dir.clone(), &keychain);
+            assert_eq!(
+                store.vault_get("enc").unwrap().as_deref(),
+                Some("sealed-value")
+            );
+            assert_eq!(
+                store.vault_get("plain").unwrap().as_deref(),
+                Some("plain-value")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_keychain_fallback_is_persistent_and_loud() {
+        let dir = temp_dir();
+        let unavailable = FakeKeyStore {
+            available: false,
+            ..Default::default()
+        };
+        {
+            let mut store = Store::load_with_key_store(dir.clone(), &unavailable);
+            assert!(!store.encryption_available());
+            assert!(store.warnings.iter().any(|w| w.contains("keychain")));
+            store.vault_put("p1", "conf-text").unwrap();
+        }
+        let store = Store::load_with_key_store(dir.clone(), &unavailable);
+        assert_eq!(store.vault_get("p1").unwrap().as_deref(), Some("conf-text"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_stored_key_is_replaced_unavailable_store_is_not() {
+        let dir = temp_dir();
+        let keychain = FakeKeyStore::working();
+        *keychain.value.borrow_mut() = Some("not-a-key".to_string());
+        let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert!(store.encryption_available());
+        store.vault_put("p1", "conf-text").unwrap();
+        drop(store);
+        let store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(store.vault_get("p1").unwrap().as_deref(), Some("conf-text"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_store_that_drops_writes_is_treated_as_unavailable() {
+        // The mock-store failure mode: writes appear to succeed but
+        // nothing persists. Read-back verification must catch it.
+        let dir = temp_dir();
+        let dropping = FakeKeyStore {
+            drop_writes: true,
+            ..FakeKeyStore::working()
+        };
+        let store = Store::load_with_key_store(dir.clone(), &dropping);
+        assert!(!store.encryption_available());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

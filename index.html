@@ -28,6 +28,7 @@
 
       <div id="route-actions" class="row-gap hidden">
         <button id="route-retry" class="btn btn-primary">Try again</button>
+        <button id="route-reimport" class="btn btn-primary hidden">Re-import .conf</button>
         <button id="route-direct" class="btn btn-secondary">Use Direct</button>
       </div>
 
@@ -59,6 +60,7 @@
           <input id="manual-user" type="text" autocomplete="off" spellcheck="false">
           <label class="field-label" for="manual-pass">Password (if any)</label>
           <input id="manual-pass" type="password" autocomplete="off" placeholder="Leave empty to keep the saved one">
+          <p id="manual-password-note" class="note note-warn hidden">The saved proxy password can no longer be decrypted (stored by an older version). Enter it again here and apply.</p>
           <button id="manual-apply" class="btn btn-primary btn-block">Use this proxy</button>
           <p class="note">Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.</p>
         </div>
@@ -96,6 +98,51 @@
         </label>
         <p class="note" id="iso-effective"></p>
         <p class="note">Note: each Muse account also has its own timezone stored on Muse's servers. Change that in the account's Muse settings too — this app cannot change it for you.</p>
+      </details>
+    </section>
+
+    <section class="card" aria-label="App settings">
+      <details id="app-box">
+        <summary>App, backup &amp; lock</summary>
+        <div class="row-gap">
+          <button id="leak-test" class="btn btn-secondary">Leak test</button>
+          <button id="check-update" class="btn btn-secondary">Check for updates</button>
+        </div>
+        <p id="update-note" class="note hidden"></p>
+        <label class="check-row" for="set-check-updates">
+          <input id="set-check-updates" type="checkbox" checked>
+          <span>Check for updates on startup</span>
+        </label>
+        <label class="check-row" for="set-close-tray">
+          <input id="set-close-tray" type="checkbox">
+          <span>Close button hides to tray (instead of quitting)</span>
+        </label>
+        <label class="field-label" for="set-hotkey">Global hotkey: toggle VPN</label>
+        <select id="set-hotkey">
+          <option value="ctrl+alt+v">Ctrl+Alt+V</option>
+          <option value="ctrl+shift+v">Ctrl+Shift+V</option>
+          <option value="alt+v">Alt+V</option>
+          <option value="off">Off</option>
+        </select>
+        <div class="row-gap">
+          <button id="backup-export" class="btn btn-secondary">Export backup…</button>
+          <button id="backup-import" class="btn btn-secondary">Import backup…</button>
+        </div>
+        <p class="note">Backups are encrypted with your password (accounts, VPN profiles, settings). Muse sign-in sessions are <strong>not</strong> included — after importing elsewhere you sign in again.</p>
+        <div class="row-gap">
+          <button id="lock-set" class="btn btn-secondary">Set app lock…</button>
+          <button id="lock-now" class="btn btn-ghost hidden">Lock now</button>
+        </div>
+        <label class="field-label" for="set-auto-lock">Auto-lock after idle</label>
+        <select id="set-auto-lock">
+          <option value="0">Never</option>
+          <option value="1">1 minute</option>
+          <option value="5">5 minutes</option>
+          <option value="15">15 minutes</option>
+          <option value="30">30 minutes</option>
+          <option value="60">60 minutes</option>
+        </select>
+        <p class="note" id="lock-note">App lock is off. While locked, account pages are hidden and account traffic is blocked until you unlock.</p>
       </details>
     </section>
 
@@ -154,6 +201,18 @@
       <button id="modal-cancel" class="btn btn-secondary">Cancel</button>
       <button id="modal-ok" class="btn btn-primary">OK</button>
     </div>
+  </div>
+</div>
+
+<div id="lock-screen" class="hidden" role="dialog" aria-modal="true" aria-labelledby="lock-title">
+  <div class="lock-card">
+    <h2 id="lock-title">Muse Deck is locked</h2>
+    <p class="note">Account pages are hidden and account traffic is blocked until you unlock.</p>
+    <label class="field-label" for="lock-password">Password / PIN</label>
+    <input id="lock-password" type="password" autocomplete="current-password">
+    <p id="lock-error" class="modal-error hidden"></p>
+    <button id="lock-unlock" class="btn btn-primary btn-block">Unlock</button>
+    <button id="lock-reset" class="btn btn-ghost btn-block">Forgot password? Reset app data…</button>
   </div>
 </div>
 

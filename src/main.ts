@@ -15,6 +15,7 @@ interface VpnProfileMeta {
   provider: string;
   endpointHost: string;
   endpointPort: number;
+  needsReimport: boolean;
 }
 
 type RoutePref =
@@ -48,6 +49,7 @@ const TIMEZONES = [
   "Asia/Jakarta", "Asia/Bangkok", "Asia/Manila", "Asia/Ho_Chi_Minh",
   "Asia/Kolkata", "Asia/Dubai", "Europe/London", "Europe/Dublin",
   "Europe/Paris", "Europe/Berlin", "Europe/Amsterdam", "Europe/Zurich",
+  "Europe/Bucharest", "Europe/Warsaw", "Europe/Oslo", "America/Mexico_City",
   "Europe/Stockholm", "Europe/Madrid", "Europe/Rome", "America/New_York",
   "America/Chicago", "America/Denver", "America/Los_Angeles",
   "America/Toronto", "America/Sao_Paulo", "Africa/Johannesburg",
@@ -57,7 +59,7 @@ const LANGUAGES = [
   "en-SG", "en-AU", "en-NZ", "en-GB", "en-US", "en-CA", "en-HK", "en-MY",
   "en-PH", "en-IN", "en-AE", "en-IE", "en-ZA", "id-ID", "ja-JP", "ko-KR",
   "zh-TW", "th-TH", "vi-VN", "fr-FR", "de-DE", "nl-NL", "de-CH", "sv-SE",
-  "es-ES", "it-IT", "pt-BR",
+  "ro-RO", "pl-PL", "nb-NO", "es-MX", "es-ES", "it-IT", "pt-BR",
 ];
 
 interface Snapshot {
@@ -71,12 +73,19 @@ interface Snapshot {
   directIp: string | null;
   message: string | null;
   encryptionAvailable: boolean;
+  manualPasswordNeedsReentry: boolean;
   warnings: string[];
   theme: string;
   version: string;
   isolation: IsolationSettings;
   effectiveIsolation: EffectiveIsolation;
   zoom: number;
+  checkUpdates: boolean;
+  closeToTray: boolean;
+  hotkey: string;
+  lockEnabled: boolean;
+  autoLockMinutes: number;
+  locked: boolean;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -89,10 +98,14 @@ let toastTimer: number | undefined;
 
 function toast(text: string) {
   const el = $("toast");
+  // Never stack the same message the route panel already shows, and
+  // never repeat a toast that is already on screen.
+  if (snapshot?.message && text === snapshot.message) return;
+  if (!el.classList.contains("hidden") && el.textContent === text) return;
   el.textContent = text;
   el.classList.remove("hidden");
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => el.classList.add("hidden"), 4200);
+  toastTimer = window.setTimeout(() => el.classList.add("hidden"), 3400);
 }
 
 function fail(error: unknown) {
@@ -104,7 +117,7 @@ function fail(error: unknown) {
 interface ModalOptions {
   title: string;
   bodyHtml?: string;
-  input?: { value: string; placeholder: string };
+  input?: { value: string; placeholder: string; password?: boolean };
   okLabel?: string;
   cancelLabel?: string | null;
   wide?: boolean;
@@ -151,6 +164,7 @@ function showModal(options: ModalOptions) {
     input.classList.remove("hidden");
     input.value = options.input.value;
     input.placeholder = options.input.placeholder;
+    input.type = options.input.password ? "password" : "text";
   } else {
     input.classList.add("hidden");
     input.value = "";
@@ -237,7 +251,7 @@ function showModal(options: ModalOptions) {
       errorEl.textContent = text;
       ok.disabled = wasDisabled;
       cancel.disabled = false;
-      fail(error);
+      // No toast here: the in-modal error is the single source.
     }
   };
   input.onkeydown = (event) => {
@@ -318,7 +332,14 @@ function render(snap: Snapshot) {
     placeholderText.textContent = "One moment.";
   } else if (snap.phase === "connecting") {
     dot.className = "dot dot-busy";
-    status.textContent = snap.route.kind === "manual" ? "Connecting proxy…" : "Connecting VPN…";
+    const reconnecting = snap.message?.startsWith("Reconnecting") ?? false;
+    status.textContent = snap.locked
+      ? "Locked"
+      : reconnecting
+        ? "Reconnecting…"
+      : snap.route.kind === "manual"
+        ? "Connecting proxy…"
+        : "Connecting VPN…";
     ipLine.textContent = "Account traffic is blocked until the new IP is verified.";
     placeholderTitle.textContent = "Connecting…";
     placeholderText.textContent =
@@ -344,15 +365,29 @@ function render(snap: Snapshot) {
     status.textContent = "Blocked — route failed";
     ipLine.textContent = "Account traffic stays blocked. Nothing leaked.";
     message.classList.add("fail");
-    banner.textContent =
-      snap.message ?? "The route failed. Account traffic is blocked (fail-closed).";
-    banner.classList.remove("hidden");
-    banner.classList.add("fail");
+    if (!snap.message) {
+      message.textContent = "The route failed. Account traffic is blocked (fail-closed).";
+    }
+    // One source for the error: the route panel message above. The
+    // top banner used to repeat the same text (field screenshot
+    // v0.1.4 showed it three times with the toast).
+    banner.classList.add("hidden");
     routeActions.classList.remove("hidden");
     placeholderTitle.textContent = "Traffic blocked";
     placeholderText.textContent =
-      "The VPN/proxy route could not be verified, so account pages stay closed instead of loading on your real IP. Try again, pick another profile, or switch to Direct.";
+      "The VPN/proxy route could not be verified, so account pages stay closed instead of loading on your real IP. Use the actions in the Internet route panel.";
   }
+
+  // A profile whose stored config cannot be decrypted can never
+  // connect by retrying: swap Try again for Re-import.
+  const selectedProfile = snap.profiles.find((p) => p.id === snap.selectedProfileId);
+  const needsReimport = Boolean(selectedProfile?.needsReimport);
+  $("route-reimport").classList.toggle("hidden", !needsReimport);
+  $("route-retry").classList.toggle("hidden", needsReimport && snap.route.kind === "vpn");
+  if (needsReimport && snap.phase !== "connected") {
+    routeActions.classList.remove("hidden");
+  }
+  $("manual-password-note").classList.toggle("hidden", !snap.manualPasswordNeedsReentry);
 
   // Any visible route error gets a working exit, whatever the phase.
   if (snap.message && snap.phase !== "connecting") {
@@ -378,7 +413,7 @@ function render(snap: Snapshot) {
   for (const profile of snap.profiles) {
     const option = document.createElement("option");
     option.value = profile.id;
-    option.textContent = `${profile.name} · ${providerById(profile.provider).name}`;
+    option.textContent = `${profile.name} · ${providerById(profile.provider).name}${profile.needsReimport ? " — needs re-import" : ""}`;
     option.selected = profile.id === snap.selectedProfileId;
     select.appendChild(option);
   }
@@ -390,8 +425,12 @@ function render(snap: Snapshot) {
     li.innerHTML = `
       <span class="p-name">${escapeHtml(profile.name)}</span>
       <span class="p-meta">${escapeHtml(profile.endpointHost)}:${profile.endpointPort}</span>
+      ${profile.needsReimport ? '<span class="badge badge-no">Needs re-import</span><button class="mini-btn" data-action="reimport">Re-import .conf</button>' : ""}
       <button class="mini-btn" data-action="rename">Rename</button>
       <button class="mini-btn danger" data-action="delete">Delete</button>`;
+    li.querySelector('[data-action="reimport"]')?.addEventListener("click", () => {
+      showImportFlow(profile);
+    });
     li.querySelector('[data-action="rename"]')?.addEventListener("click", () => {
       showModal({
         title: "Rename VPN profile",
@@ -491,6 +530,31 @@ function render(snap: Snapshot) {
     "Changing a setting reloads account pages.";
   $("zoom-reset").textContent = `${Math.round(snap.zoom * 100)}%`;
 
+  // App settings + lock screen.
+  const setChecked = (id: string, value: boolean) => {
+    const el = $<HTMLInputElement>(id);
+    if (document.activeElement !== el) el.checked = value;
+  };
+  setChecked("set-check-updates", snap.checkUpdates);
+  setChecked("set-close-tray", snap.closeToTray);
+  setSelect("set-hotkey", snap.hotkey);
+  setSelect("set-auto-lock", String(snap.autoLockMinutes));
+  $("lock-now").classList.toggle("hidden", !snap.lockEnabled);
+  $<HTMLButtonElement>("lock-set").textContent = snap.lockEnabled
+    ? "Change / turn off app lock…"
+    : "Set app lock…";
+  $("lock-note").textContent = snap.lockEnabled
+    ? "App lock is on. While locked, account pages are hidden and account traffic is blocked until you unlock (Ctrl+Alt+L locks). There is no password recovery."
+    : "App lock is off. While locked, account pages are hidden and account traffic is blocked until you unlock.";
+  const lockScreen = $("lock-screen");
+  const wasLocked = !lockScreen.classList.contains("hidden");
+  lockScreen.classList.toggle("hidden", !snap.locked);
+  if (snap.locked && !wasLocked) {
+    $<HTMLInputElement>("lock-password").value = "";
+    $("lock-error").classList.add("hidden");
+    $<HTMLInputElement>("lock-password").focus();
+  }
+
   // Prefill manual proxy form from saved route (never the password).
   if (snap.route.kind === "manual") {
     manualType = snap.route.proxyType === "http" ? "http" : "socks5";
@@ -546,20 +610,21 @@ function providerGuideHtml(providerId: string): string {
     </details>`;
 }
 
-function showImportFlow() {
+function showImportFlow(target?: VpnProfileMeta) {
   const options = PROVIDERS.map(
     (p) =>
-      `<option value="${p.id}">${escapeHtml(p.name)}${p.status === "wireguard" ? "" : " — not supported yet"}</option>`,
+      `<option value="${p.id}"${target && p.id === target.provider ? " selected" : ""}>${escapeHtml(p.name)}${p.status === "wireguard" ? "" : " — not supported yet"}</option>`,
   ).join("");
   showModal({
-    title: "Import a VPN profile",
+    title: target ? `Re-import “${target.name}”` : "Import a VPN profile",
     wide: true,
     bodyHtml: `
+      ${target ? '<p class="provider-note">This profile was stored by an older version and can no longer be decrypted. Pick the same .conf file once — it will be stored again with the fixed keychain and survive restarts. The profile name and settings stay.</p>' : ""}
       <label class="field-label" for="import-provider">Provider</label>
       <select id="import-provider">${options}</select>
       <div id="import-guide"></div>
       <label class="field-label" for="import-name">Profile name</label>
-      <input id="import-name" type="text" placeholder="e.g. Australia — Sydney" autocomplete="off">
+      <input id="import-name" type="text" placeholder="e.g. Australia — Sydney" autocomplete="off" value="${target ? escapeHtml(target.name) : ""}">
       <details id="import-paste-box">
         <summary>File picker not working? Paste the config instead</summary>
         <label class="field-label" for="import-paste">Paste the whole .conf contents</label>
@@ -579,8 +644,13 @@ function showImportFlow() {
         $<HTMLInputElement>("import-name").value.trim() || `${provider.name} profile`;
       const pasted = $<HTMLTextAreaElement>("import-paste").value.trim();
       if (pasted) {
-        await invoke("import_profile_text", { provider: providerId, name, text: pasted });
-        toast("VPN profile imported. Flip the VPN switch to connect.");
+        await invoke("import_profile_text", {
+          provider: providerId,
+          name,
+          text: pasted,
+          profileId: target?.id ?? null,
+        });
+        toast(target ? "Profile re-imported. It will survive restarts now." : "VPN profile imported. Flip the VPN switch to connect.");
         return;
       }
       const path = await invoke<string | null>("pick_conf_file");
@@ -588,8 +658,13 @@ function showImportFlow() {
         toast("No file chosen — import cancelled.");
         return false;
       }
-      await invoke("import_profile", { provider: providerId, name, path });
-      toast("VPN profile imported. Flip the VPN switch to connect.");
+      await invoke("import_profile", {
+        provider: providerId,
+        name,
+        path,
+        profileId: target?.id ?? null,
+      });
+      toast(target ? "Profile re-imported. It will survive restarts now." : "VPN profile imported. Flip the VPN switch to connect.");
     },
   });
   const select = $<HTMLSelectElement>("import-provider");
@@ -629,6 +704,8 @@ function showDiagnostics() {
     `Route: ${snap?.route.kind ?? "?"} · phase: ${snap?.phase ?? "?"}`,
     `Accounts: ${snap?.accounts.length ?? 0} · VPN profiles: ${snap?.profiles.length ?? 0}`,
     `Encryption available: ${snap?.encryptionAvailable ? "yes" : "no"}`,
+    `Profiles needing re-import: ${snap?.profiles.filter((p) => p.needsReimport).length ?? 0}`,
+    `Manual password needs re-entry: ${snap?.manualPasswordNeedsReentry ? "yes" : "no"}`,
     `Shell viewport: ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x`,
     `Isolation: tz=${snap?.effectiveIsolation.timezone ?? "system"} lang=${snap?.effectiveIsolation.language ?? "system"} geo=${snap?.effectiveIsolation.geolocation ?? "?"} webrtcBlocked=${snap?.effectiveIsolation.blockWebrtc ?? "?"} (${snap?.effectiveIsolation.source ?? "?"})`,
     `Zoom: ${snap ? Math.round(snap.zoom * 100) : "?"}%`,
@@ -659,6 +736,11 @@ function wireEvents() {
         showImportFlow();
         return;
       }
+      const selected = snapshot.profiles.find((p) => p.id === snapshot?.selectedProfileId);
+      if (selected?.needsReimport) {
+        showImportFlow(selected);
+        return;
+      }
       await setRoute({ kind: "vpn" });
     }
   });
@@ -679,8 +761,8 @@ function wireEvents() {
   $("version-note").addEventListener("click", showDiagnostics);
   $("version-note").title = "Click for diagnostics (safe to share)";
   $("version-note").style.cursor = "pointer";
-  $("import-profile").addEventListener("click", showImportFlow);
-  $("profile-help").addEventListener("click", showImportFlow);
+  $("import-profile").addEventListener("click", () => showImportFlow());
+  $("profile-help").addEventListener("click", () => showImportFlow());
   $("route-retry").addEventListener("click", async () => {
     try {
       await invoke("retry_route");
@@ -689,6 +771,10 @@ function wireEvents() {
     }
   });
   $("route-direct").addEventListener("click", () => setRoute({ kind: "direct" }));
+  $("route-reimport").addEventListener("click", () => {
+    const selected = snapshot?.profiles.find((p) => p.id === snapshot?.selectedProfileId);
+    if (selected) showImportFlow(selected);
+  });
 
   $("manual-type-socks5").addEventListener("click", () => {
     manualType = "socks5";
@@ -850,6 +936,200 @@ function wireEvents() {
     .addEventListener("change", () => {
       if (snapshot) applyTheme(snapshot.theme);
     });
+
+
+  // App settings, backup, lock, leak test, updates.
+  const applyAppSettings = async () => {
+    try {
+      await invoke("set_app_settings", {
+        checkUpdates: $<HTMLInputElement>("set-check-updates").checked,
+        closeToTray: $<HTMLInputElement>("set-close-tray").checked,
+        hotkey: $<HTMLSelectElement>("set-hotkey").value,
+        autoLockMinutes: Number($<HTMLSelectElement>("set-auto-lock").value),
+      });
+    } catch (error) {
+      fail(error);
+      if (snapshot) render(snapshot);
+    }
+  };
+  for (const id of ["set-check-updates", "set-close-tray", "set-hotkey", "set-auto-lock"]) {
+    $(id).addEventListener("change", applyAppSettings);
+  }
+
+  $("leak-test").addEventListener("click", async () => {
+    try {
+      await invoke("open_leak_test");
+    } catch (error) {
+      fail(error);
+    }
+  });
+
+  const showUpdate = (info: { latestVersion: string; releaseUrl: string } | null, manual: boolean) => {
+    const note = $("update-note");
+    if (info) {
+      note.innerHTML = `Muse Deck v${escapeHtml(info.latestVersion)} is available. <a href="#" id="update-open">Open the release page</a> — nothing is downloaded automatically.`;
+      note.classList.remove("hidden");
+      document.getElementById("update-open")?.addEventListener("click", async (event) => {
+        event.preventDefault();
+        try {
+          await invoke("open_external", { url: info.releaseUrl });
+        } catch (error) {
+          fail(error);
+        }
+      });
+    } else if (manual) {
+      note.textContent = "You are on the latest version.";
+      note.classList.remove("hidden");
+    }
+  };
+  $("check-update").addEventListener("click", async () => {
+    try {
+      const info = await invoke<{ latestVersion: string; releaseUrl: string } | null>(
+        "check_update",
+        { manual: true },
+      );
+      showUpdate(info, true);
+    } catch (error) {
+      fail(error);
+    }
+  });
+  // Startup update check (silent unless a newer release exists).
+  void invoke<{ latestVersion: string; releaseUrl: string } | null>("check_update", {
+    manual: false,
+  })
+    .then((info) => showUpdate(info, false))
+    .catch(() => {});
+
+  const passwordModal = (
+    title: string,
+    bodyHtml: string,
+    okLabel: string,
+    onPassword: (password: string) => Promise<void>,
+  ) => {
+    showModal({
+      title,
+      bodyHtml,
+      input: { value: "", placeholder: "Password", password: true },
+      okLabel,
+      onOk: async (value) => {
+        await onPassword(value);
+      },
+    });
+  };
+
+  $("backup-export").addEventListener("click", () => {
+    passwordModal(
+      "Export encrypted backup",
+      "<p>Choose a password for the backup file (at least 8 characters). Accounts, VPN profiles and settings are encrypted with it. <strong>Muse sign-in sessions are not included.</strong> If you forget this password, the backup cannot be opened.</p>",
+      "Choose file & export",
+      async (password) => {
+        await invoke("export_backup", { password });
+      },
+    );
+  });
+  $("backup-import").addEventListener("click", () => {
+    passwordModal(
+      "Import encrypted backup",
+      "<p>This replaces current accounts, VPN profiles and settings with the backup's. <strong>Muse sign-in sessions are not restored</strong> — you will sign in again on each account.</p>",
+      "Choose file & import",
+      async (password) => {
+        await invoke("import_backup", { password });
+      },
+    );
+  });
+
+  $("lock-set").addEventListener("click", () => {
+    const enabled = snapshot?.lockEnabled ?? false;
+    const askNew = (currentPassword: string | null) => {
+      passwordModal(
+        enabled ? "Change app lock password" : "Set app lock",
+        "<p>While locked, account pages are hidden and account traffic is blocked. <strong>There is no password recovery:</strong> if you forget it, the only way back is resetting app data, which deletes VPN profiles (re-import needed) and accounts. A short numeric PIN is weak — a longer password is strongly recommended.</p>",
+        "Save lock password",
+        async (password) => {
+          if (password.length < 10 || /^\d+$/.test(password)) {
+            const sure = window.confirm(
+              "That is a short/numeric secret and is much easier to guess. Use it anyway?",
+            );
+            if (!sure) return;
+          }
+          await invoke("set_lock_password", {
+            newPassword: password,
+            currentPassword,
+          });
+          toast("App lock saved. Ctrl+Alt+L locks now.");
+        },
+      );
+    };
+    if (!enabled) {
+      askNew(null);
+      return;
+    }
+    passwordModal(
+      "App lock",
+      "<p>Enter the current lock password to change it, or leave the next step empty to turn the lock off.</p>",
+      "Continue",
+      async (current) => {
+        const turnOff = window.confirm(
+          "Turn the app lock OFF? Cancel keeps it on and lets you set a new password.",
+        );
+        if (turnOff) {
+          await invoke("set_lock_password", {
+            newPassword: null,
+            currentPassword: current,
+          });
+          toast("App lock turned off.");
+        } else {
+          askNew(current);
+        }
+      },
+    );
+  });
+  $("lock-now").addEventListener("click", async () => {
+    try {
+      await invoke("lock_now");
+    } catch (error) {
+      fail(error);
+    }
+  });
+
+  const tryUnlock = async () => {
+    const password = $<HTMLInputElement>("lock-password").value;
+    try {
+      await invoke("unlock_app", { password });
+      $<HTMLInputElement>("lock-password").value = "";
+      $("lock-error").classList.add("hidden");
+    } catch (error) {
+      const el = $("lock-error");
+      el.textContent = typeof error === "string" ? error : "Wrong password.";
+      el.classList.remove("hidden");
+      $<HTMLInputElement>("lock-password").select();
+    }
+  };
+  $("lock-unlock").addEventListener("click", tryUnlock);
+  $<HTMLInputElement>("lock-password").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") void tryUnlock();
+  });
+  $("lock-reset").addEventListener("click", () => {
+    const sure = window.confirm(
+      "Reset app data? This deletes accounts, VPN profiles and settings from Muse Deck. There is no undo. You will need to re-import your .conf files and sign in again.",
+    );
+    if (!sure) return;
+    const really = window.confirm("Really reset everything?");
+    if (!really) return;
+    void invoke("reset_app_data").catch(fail);
+  });
+
+  // Idle activity for auto-lock (throttled).
+  let lastActivitySent = 0;
+  const noteActivity = () => {
+    const now = Date.now();
+    if (now - lastActivitySent < 20000) return;
+    lastActivitySent = now;
+    void invoke("note_activity").catch(() => {});
+  };
+  document.addEventListener("mousemove", noteActivity);
+  document.addEventListener("keydown", noteActivity);
+  document.addEventListener("click", noteActivity);
 
   // Keep the native account webview glued to the placeholder pane.
   const host = $("view-host");

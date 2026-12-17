@@ -179,6 +179,59 @@ guides) starts collapsed in `<details>` so it never decides the
 dialog height. Smoke tests must click the real dialog and prove the
 footer buttons are inside the viewport, not just that the UI renders.
 
+## Vault persistence (the mock-keychain lesson)
+
+v0.1.4 shipped `keyring = "3"` with no platform store features. The
+keyring crate then silently uses an in-memory **mock** store: the
+vault key was generated fresh on every launch, so profiles imported
+in one session were undecryptable in the next ("Could not decrypt
+the stored profile", route Blocked). Smoke tests never restarted
+the app after importing, so nothing caught it.
+
+Rules now:
+
+- `keyring` must keep `apple-native` + `windows-native` +
+  `sync-secret-service` features. Verify in `Cargo.lock` that the
+  platform backends are present (e.g. `windows-sys` via
+  `keyring`'s dependency list, `security-framework`,
+  `secret-service`/`zbus`).
+- A newly created vault key is read back from the store and compared
+  before use; a store that drops writes is treated as unavailable
+  (loud plaintext fallback) instead of orphaning sealed entries.
+- Vault entries are prefixed per entry (`enc1:` / `plain1:`);
+  unprefixed entries are legacy and follow the file-level flag.
+  Writing one entry never changes how another decodes.
+- Undecryptable/missing profile configs surface as **Needs
+  re-import** with a working recovery action; never a Try again
+  loop that cannot succeed. Importing the same config as a
+  needs-re-import profile heals it in place.
+- **Release gate:** no release without an import → full app restart
+  → use-again smoke (twice), plus the unit tests in `store.rs`
+  that simulate restarts against a persistent fake keychain.
+
+## Tunnel health (the ICMP lesson)
+
+wireproxy `/readyz` reports whether an ICMP pong from the
+CheckAlive target (1.1.1.1) arrived within
+CheckAliveInterval+2 s. It is *not* proof the tunnel lives or dies:
+providers may drop/rate-limit ICMP while TCP flows fine. v0.1.4
+declared "tunnel dropped" after 3 stale checks (~6 s) and looped
+~1 minute after every connect in the field.
+
+Monitor rules (`route.rs` HealthTracker/ReverifyTracker, unit
+tested): wireproxy process exit = drop immediately; stale pong =
+tolerate ~40 s, then cross-check with a quick TCP exit-IP probe
+through the tunnel (probe OK with changed IP = stay connected);
+CheckAliveInterval is 15 s with a single target (readiness fails if
+*any* target is stale, so more targets = more false alarms).
+Periodic exit-IP reverify tolerates failed probes (3 → cross-check
+tunnel health) and requires two consecutive direct-IP results
+before dropping. A confirmed drop blocks traffic first, then
+auto-reconnects up to 3 times with backoff (2 s/4 s/8 s), staying
+fail-closed throughout; a manual route action or 5 stable minutes
+resets the budget. PersistentKeepalive (default 25) and MTU from
+the provider config are always forwarded to wireproxy.
+
 ## Security notes
 
 - Private keys exist only in: the user's `.conf`, the encrypted vault,
