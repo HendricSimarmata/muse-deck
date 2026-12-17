@@ -16,7 +16,6 @@ use route::{
     RoutePref,
 };
 use serde::Serialize;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use store::{Account, Store, VpnProfileMeta, MANUAL_PASSWORD_KEY};
@@ -2724,6 +2723,3 @@ mod tests {
     }
 }
 
-// Keep HashMap import used by snapshot helpers on all platforms.
-#[allow(dead_code)]
-fn _unused(_: HashMap<String, String>) {}
