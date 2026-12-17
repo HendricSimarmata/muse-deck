@@ -168,7 +168,7 @@ function render(snap: Snapshot) {
     status.textContent = "Direct";
     ipLine.innerHTML = snap.publicIp
       ? `Public IP <strong>${escapeHtml(snap.publicIp)}</strong>`
-      : "Checking public IP…";
+      : "Public IP check unavailable right now. Tap the IP chip to retry.";
     placeholderTitle.textContent = "Preparing your account…";
     placeholderText.textContent = "One moment.";
   } else if (snap.phase === "connecting") {

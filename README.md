@@ -13,6 +13,10 @@
 
 It is a native Rust app (Tauri 2 + your OS webview), so the installer is a few megabytes instead of the hundreds an Electron build ships.
 
+<p align="center">
+  <img src="assets/screenshot.png" alt="Muse Deck window: account sidebar with the global VPN toggle on the left, account page on the right" width="900">
+</p>
+
 ## Features
 
 - **Multi-account, truly isolated** — add as many accounts as you like; cookies, storage, and cache never mix between them (WebView2 named profiles on Windows, `WKWebsiteDataStore` on macOS, per-account data directories on Linux). Switching is instant and background accounts stay signed in.
