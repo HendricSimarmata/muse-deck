@@ -74,6 +74,18 @@ interface ModalOptions {
 let modalOpen = false;
 
 /**
+ * Clamp the modal to the *measured* viewport in JS. CSS vh/dvh units
+ * proved unreliable for this in the Windows webview (footer rendered
+ * below the window), so the cap that matters is computed from
+ * window.innerHeight and re-applied on every resize while open.
+ */
+function fitModal() {
+  const modal = $("modal");
+  modal.style.maxHeight = `${Math.max(240, window.innerHeight - 32)}px`;
+  modal.style.maxWidth = `${Math.max(280, window.innerWidth - 32)}px`;
+}
+
+/**
  * The account page is a native child webview layered above this shell, so
  * anything drawn in the shell over the account pane (modal, toast) would
  * be covered and unclickable. While a modal is open the native account
@@ -116,8 +128,25 @@ function showModal(options: ModalOptions) {
     cancel.classList.remove("hidden");
     cancel.textContent = options.cancelLabel ?? "Cancel";
   }
+  // Explicit <summary> toggling inside dialogs: native details
+  // toggling proved unreliable in the Linux webview smoke test
+  // (sidebar details toggled, modal summaries did not), so do not
+  // depend on the native behaviour for the guide/paste expanders.
+  // Delegated, because some dialog content (the provider guide) is
+  // rendered after showModal returns.
+  $("modal-body").onclick = (event) => {
+    const summary = (event.target as HTMLElement).closest("summary");
+    if (!summary) return;
+    event.preventDefault();
+    const details = summary.parentElement as HTMLDetailsElement | null;
+    if (details) details.open = !details.open;
+  };
   modalOpen = true;
   backdrop.classList.remove("hidden");
+  fitModal();
+  window.addEventListener("resize", fitModal);
+  $("modal-body").scrollTop = 0;
+  backdrop.scrollTop = 0;
   void setNativeViewsHiddenForModal(true);
   if (options.input) input.focus();
 
@@ -125,6 +154,7 @@ function showModal(options: ModalOptions) {
     if (!modalOpen) return;
     modalOpen = false;
     backdrop.classList.add("hidden");
+    window.removeEventListener("resize", fitModal);
     ok.onclick = null;
     cancel.onclick = null;
     backdrop.onclick = null;
@@ -439,8 +469,15 @@ function providerGuideHtml(providerId: string): string {
   const link = provider.guideUrl
     ? `<p><a href="#" id="provider-guide-link">Open the official ${escapeHtml(provider.name)} guide</a></p>`
     : "";
-  return `<p>${badge}</p>${steps}${note}${link}
-    <p class="provider-note">A .conf file contains your private key — treat it like a password. Muse Deck stores it encrypted with your OS keychain and never sends it anywhere except your VPN server.</p>`;
+  // The step-by-step guide lives in a closed <details>: it is long, and
+  // it must never decide the modal's height or push the footer buttons
+  // off-screen. Only the status badge shows up front.
+  return `<p>${badge}</p>
+    <details id="import-guide-details">
+      <summary>How to get the .conf</summary>
+      ${steps}${note}${link}
+      <p class="provider-note">A .conf file contains your private key — treat it like a password. Muse Deck stores it encrypted with your OS keychain and never sends it anywhere except your VPN server.</p>
+    </details>`;
 }
 
 function showImportFlow() {
@@ -452,10 +489,9 @@ function showImportFlow() {
     title: "Import a VPN profile",
     wide: true,
     bodyHtml: `
-      <p>Pick your provider. WireGuard configs use one standard format, so the same importer works for all of them.</p>
       <label class="field-label" for="import-provider">Provider</label>
       <select id="import-provider">${options}</select>
-      <div id="import-guide" style="margin-top:12px"></div>
+      <div id="import-guide"></div>
       <label class="field-label" for="import-name">Profile name</label>
       <input id="import-name" type="text" placeholder="e.g. Australia — Sydney" autocomplete="off">
       <details id="import-paste-box">
@@ -527,6 +563,7 @@ function showDiagnostics() {
     `Route: ${snap?.route.kind ?? "?"} · phase: ${snap?.phase ?? "?"}`,
     `Accounts: ${snap?.accounts.length ?? 0} · VPN profiles: ${snap?.profiles.length ?? 0}`,
     `Encryption available: ${snap?.encryptionAvailable ? "yes" : "no"}`,
+    `Shell viewport: ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x`,
     `Public IP shown: ${snap?.publicIp ?? "unknown"}`,
     `Last message: ${snap?.message ?? "none"}`,
     ...(snap?.warnings.map((w) => `Warning: ${w}`) ?? []),

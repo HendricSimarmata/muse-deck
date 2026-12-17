@@ -223,17 +223,29 @@ summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--accen
 #placeholder-text { color: var(--ink-2); max-width: 46ch; }
 
 /* ---------- modal & toast ---------- */
+/* The backdrop is a scrollable flex box and the modal centers with
+   margin:auto. The previous grid + place-items:center layout clipped
+   the footer off-screen on Windows when the modal was taller than the
+   visible window: grid centering pushes the overflow past both edges
+   and the top/bottom become unreachable. margin:auto centers when the
+   modal fits and lets the backdrop scroll when it does not. */
 #modal-backdrop {
   position: fixed; inset: 0; background: rgba(0,0,0,0.4);
-  display: grid; place-items: center; z-index: 50;
+  display: flex; z-index: 50;
   padding: 16px;
+  overflow-y: auto; overscroll-behavior: contain;
 }
-/* The modal is a flex column capped at the viewport height: the body
-   scrolls on its own and the action footer is always visible, even in
-   a small window with a long provider guide. */
+/* Hard height cap with a vh fallback BEFORE dvh: a webview without dvh
+   support drops the dvh declaration entirely, which left the modal
+   uncapped (content height) and the footer below the window on
+   Windows. showModal() additionally clamps max-height in JS from
+   window.innerHeight, so no unit support is load-bearing. */
 #modal {
-  width: min(440px, 92vw);
+  margin: auto;
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
   max-height: calc(100dvh - 32px);
+  min-height: 0;
   display: flex; flex-direction: column;
   background: var(--surface); border-radius: 24px; padding: 24px;
   box-shadow: var(--shadow-float);
@@ -242,9 +254,19 @@ summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--accen
 #modal-body {
   font-size: 15px; color: var(--ink-2);
   display: flex; flex-direction: column; gap: 8px;
+  flex: 1 1 auto;
   overflow-y: auto; min-height: 0; overscroll-behavior: contain;
   scrollbar-width: thin; padding-right: 4px;
 }
+/* Body children never compress: the body scrolls instead of squashing
+   fields (flex items default to min-height:auto and refuse to shrink
+   below their content, which fights the height cap). */
+#modal-body > * { flex: none; }
+#modal-body details summary {
+  cursor: pointer; font-weight: 600; color: var(--accent-link);
+  padding: 4px 0;
+}
+#modal-body details > *:not(summary) { margin-top: 8px; }
 #modal-body ol { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
 #modal-body a { color: var(--accent-link); }
 #modal-input { margin-top: 14px; flex: none; }
@@ -281,7 +303,7 @@ summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--accen
 }
 
 /* ---------- provider guide ---------- */
-#modal.wide { width: min(560px, 92vw); }
+#modal.wide { width: min(560px, calc(100vw - 32px)); }
 .provider-note { font-size: 13px; color: var(--ink-2); }
 .badge {
   display: inline-block; padding: 2px 8px; border-radius: 980px;

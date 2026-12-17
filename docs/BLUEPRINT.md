@@ -101,6 +101,31 @@ forwarder also aborts connections whose dial raced a mode switch.
   webview only. Account webviews match no capability and cannot call
   Tauri commands.
 
+## Dialogs (the clipped-modal lesson)
+
+Shell dialogs live in the shell webview; account webviews are native
+views layered above it, so they hide while a dialog is open. Two field
+bugs shaped the current layout:
+
+- v0.1.0: the account webview covered the dialog — buttons unclickable.
+- v0.1.2: the import dialog still extended below the Windows window
+  with its footer unreachable. The cap was `max-height: calc(100dvh -
+  32px)` inside a grid-centered backdrop. If the webview's viewport
+  does not match the visible window (shell child webview not refit on
+  resize, or no `dvh` support dropping the declaration), the modal is
+  sized against a taller viewport than the user can see, and grid
+  centering pushes the overflow past both edges.
+
+Current rules: the shell webview is explicitly refit to the window
+client size on every resize/DPI change (`fit_shell` in `lib.rs`, not
+just `auto_resize`); the backdrop is a scrollable flex box and the
+modal centers with `margin: auto`; the height cap has a `vh` fallback
+before `dvh` and is additionally clamped in JS from
+`window.innerHeight` on open and resize; long content (provider
+guides) starts collapsed in `<details>` so it never decides the
+dialog height. Smoke tests must click the real dialog and prove the
+footer buttons are inside the viewport, not just that the UI renders.
+
 ## Security notes
 
 - Private keys exist only in: the user's `.conf`, the encrypted vault,

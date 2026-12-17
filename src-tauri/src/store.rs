@@ -90,7 +90,20 @@ fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, path)
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            // Some Windows/filesystem combinations refuse to rename
+            // over an existing file. Remove the destination and retry
+            // once instead of silently keeping the old state.
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                std::fs::rename(&tmp, path)
+            } else {
+                Err(first)
+            }
+        }
+    }
 }
 
 fn backup_corrupt(path: &Path) {
@@ -115,7 +128,18 @@ fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path, warnings: &m
                 T::default()
             }
         },
-        Err(_) => T::default(),
+        // A missing file is a fresh install. Any other read error must
+        // be loud: silently starting from defaults would let the next
+        // save overwrite the user's real profiles/accounts.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => T::default(),
+        Err(e) => {
+            warnings.push(format!(
+                "{} could not be read ({e}); starting from defaults. \
+                 Your previous data was left untouched on disk.",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            T::default()
+        }
     }
 }
 
@@ -272,6 +296,54 @@ mod tests {
         assert!(state.accounts.is_empty());
         assert_eq!(warnings.len(), 1);
         assert!(!dir.join("state.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_state_with_profile_still_loads() {
+        // Exact state.json shape written by v0.1.0-v0.1.2: an update
+        // must never lose the imported VPN profile.
+        let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            r#"{
+              "accounts": [{"id":"a1","name":"Account 1","profileId":"11111111-1111-4111-8111-111111111111","lastUrl":"https://muse.ai/"}],
+              "activeAccountId": "a1",
+              "profiles": [{"id":"p1","name":"SG","provider":"windscribe","endpointHost":"example.invalid","endpointPort":443}],
+              "selectedProfileId": "p1",
+              "route": {"kind":"vpn"},
+              "theme": "auto"
+            }"#,
+        )
+        .unwrap();
+        let store = Store::load(dir.clone());
+        assert_eq!(store.state.profiles.len(), 1);
+        assert_eq!(store.state.profiles[0].name, "SG");
+        assert_eq!(store.state.selected_profile_id.as_deref(), Some("p1"));
+        assert_eq!(store.state.accounts.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_state_survives_reload() {
+        let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
+        let mut store = Store::load(dir.clone());
+        store.state.profiles.push(VpnProfileMeta {
+            id: "p1".into(),
+            name: "SG".into(),
+            provider: "windscribe".into(),
+            endpoint_host: "example.invalid".into(),
+            endpoint_port: 443,
+        });
+        store.state.selected_profile_id = Some("p1".into());
+        store.save_state().unwrap();
+        // Save again over the existing file (the Windows rename path).
+        store.state.theme = "dark".into();
+        store.save_state().unwrap();
+        let reloaded = Store::load(dir.clone());
+        assert_eq!(reloaded.state.profiles.len(), 1);
+        assert_eq!(reloaded.state.theme, "dark");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -29,6 +29,14 @@ Everything in this repo is English: UI, docs, code comments, commits.
   yet" until a real OpenVPN engine exists — no fake importers.
 - Account webviews must keep zero Tauri IPC capability
   (`src-tauri/capabilities/default.json` is shell-only).
+- Dialogs: never size/center a modal with grid `place-items: center`
+  or a lone `dvh` cap — that clipped the import dialog footer
+  off-screen on Windows twice (v0.1.0 covered, v0.1.2 below the
+  window). Keep the scrollable flex backdrop + `margin: auto`, the
+  `vh`→`dvh` fallback, the JS `innerHeight` clamp in `fitModal()`,
+  the explicit `fit_shell` refit on resize, and long guide content
+  collapsed in `<details>`. Smoke tests must click dialogs and prove
+  footer buttons are inside the viewport.
 
 ## Verify before calling anything done
 

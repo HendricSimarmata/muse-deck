@@ -1281,8 +1281,36 @@ fn monitor_loop(app: AppHandle) {
     });
 }
 
+/// Keep the shell webview exactly the window's client size. Do not rely
+/// on auto_resize alone: if the shell viewport stays at its initial
+/// 1280x800 while the window is smaller, CSS viewport units and fixed
+/// overlays are computed against a taller viewport than the one
+/// visible, and modal footers render below the window (field bug,
+/// Windows v0.1.2). Explicitly refit on every resize/scale change.
+fn fit_shell(app: &AppHandle, window: &tauri::window::Window) {
+    // Physical pixels, no scale-factor arithmetic: converting through
+    // LogicalSize shrank the shell below the window on Linux when the
+    // reported scale factor disagreed with the webview's.
+    if let Ok(size) = window.inner_size() {
+        if let Some(shell) = app.get_webview("shell") {
+            let _ = shell.set_position(tauri::PhysicalPosition::new(0, 0));
+            let _ = shell.set_size(size);
+        }
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
+        // Single instance: a second launch focuses the running app
+        // instead of opening a rival copy that would clobber
+        // state.json/vault.json on its next save.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -1339,8 +1367,11 @@ pub fn run() {
             // route the local shell page itself through the proxy — so
             // the shell stays proxy-free off Windows.
             #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-            let mut shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()))
-                .auto_resize();
+            // No auto_resize: it scales the shell by the window resize
+            // ratio, which fights the explicit fit_shell below and can
+            // leave the shell viewport smaller than the window (modal
+            // backdrop ending mid-window). fit_shell owns the size.
+            let mut shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()));
             #[cfg(target_os = "windows")]
             {
                 if let Ok(proxy_url) = Url::parse(&forwarder.proxy_url()) {
@@ -1353,6 +1384,23 @@ pub fn run() {
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(1280.0, 800.0),
             )?;
+            // The shell viewport must always equal the visible window:
+            // refit explicitly on resize and DPI change instead of
+            // trusting auto_resize proportions (see fit_shell).
+            fit_shell(app.handle(), &window);
+            {
+                let app_handle = app.handle().clone();
+                let window_clone = window.clone();
+                window.on_window_event(move |event| {
+                    if matches!(
+                        event,
+                        tauri::WindowEvent::Resized(_)
+                            | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    ) {
+                        fit_shell(&app_handle, &window_clone);
+                    }
+                });
+            }
 
             // Create the permanent account webviews once, hidden behind
             // the blocked forwarder. They load only after the restored
