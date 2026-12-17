@@ -7,13 +7,14 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
     rename_all_fields = "camelCase",
     tag = "kind"
 )]
 pub enum RoutePref {
+    #[default]
     Direct,
     Vpn,
     Manual {
@@ -22,12 +23,6 @@ pub enum RoutePref {
         port: u16,
         username: String,
     },
-}
-
-impl Default for RoutePref {
-    fn default() -> Self {
-        RoutePref::Direct
-    }
 }
 
 impl RoutePref {

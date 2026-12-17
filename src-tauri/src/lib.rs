@@ -422,7 +422,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .last_url
         .as_deref()
         .and_then(|u| Url::parse(u).ok())
-        .filter(|u| navigation_allowed(u))
+        .filter(navigation_allowed)
         .unwrap_or_else(|| Url::parse(&home_url()).unwrap());
 
     let account_id = account.id.clone();
@@ -1575,15 +1575,13 @@ async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
             // do nothing (field report, Windows v0.1.3) — and the
             // toast makes the action visible even when the SPA
             // restores the same-looking page.
-            if webview.reload().is_err() {
-                if webview.eval("location.reload()").is_err() {
-                    let url = webview
-                        .url()
-                        .unwrap_or_else(|_| Url::parse(&home_url()).unwrap());
-                    webview
-                        .navigate(url)
-                        .map_err(|e| format!("Could not reload the account page: {e}"))?;
-                }
+            if webview.reload().is_err() && webview.eval("location.reload()").is_err() {
+                let url = webview
+                    .url()
+                    .unwrap_or_else(|_| Url::parse(&home_url()).unwrap());
+                webview
+                    .navigate(url)
+                    .map_err(|e| format!("Could not reload the account page: {e}"))?;
             }
             toast(&app, "Reloading the account page…");
         }
@@ -2317,7 +2315,7 @@ fn monitor_loop(app: AppHandle) {
                 // rate-limit and time out. A direct-IP result must
                 // be confirmed by a second probe. Three failed
                 // probes cross-check tunnel health first.
-                if tick % 30 == 0 {
+                if tick.is_multiple_of(30) {
                     let proxy = state.forwarder.proxy_url();
                     let direct_ip = state.direct_ip.lock().unwrap().clone();
                     let outcome = match ip::probe_public_ip_quick(Some(proxy.as_str())) {
@@ -2396,7 +2394,7 @@ fn monitor_loop(app: AppHandle) {
             }
 
             // Keep the URL pill and last_url fresh for SPA navigations.
-            if tick % 2 == 0 && state.machine.lock().unwrap().traffic_allowed() {
+            if tick.is_multiple_of(2) && state.machine.lock().unwrap().traffic_allowed() {
                 let active_id = {
                     let store = state.store.lock().unwrap();
                     store.state.active_account_id.clone()
@@ -2692,7 +2690,7 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod bounds_tests {
+mod tests {
     use super::*;
 
     #[test]

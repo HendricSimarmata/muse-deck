@@ -858,12 +858,14 @@ mod tests {
 
     #[test]
     fn custom_and_system_modes_and_fake_geo() {
-        let mut settings = IsolationSettings::default();
-        settings.timezone_mode = "custom".into();
-        settings.custom_timezone = "Australia/Sydney".into();
-        settings.language_mode = "custom".into();
-        settings.custom_language = "en-AU".into();
-        settings.geolocation = "fake".into();
+        let mut settings = IsolationSettings {
+            timezone_mode: "custom".into(),
+            custom_timezone: "Australia/Sydney".into(),
+            language_mode: "custom".into(),
+            custom_language: "en-AU".into(),
+            geolocation: "fake".into(),
+            ..IsolationSettings::default()
+        };
         let eff = effective(&settings, &RoutePref::Direct, None);
         assert_eq!(eff.timezone.as_deref(), Some("Australia/Sydney"));
         assert_eq!(eff.geolocation, "fake");
@@ -879,11 +881,13 @@ mod tests {
 
     #[test]
     fn sanitizes_bad_settings() {
-        let mut settings = IsolationSettings::default();
-        settings.timezone_mode = "bogus".into();
-        settings.custom_timezone = "Mars/Olympus".into();
-        settings.custom_language = "not a language!".into();
-        settings.geolocation = "leak".into();
+        let settings = IsolationSettings {
+            timezone_mode: "bogus".into(),
+            custom_timezone: "Mars/Olympus".into(),
+            custom_language: "not a language!".into(),
+            geolocation: "leak".into(),
+            ..IsolationSettings::default()
+        };
         let clean = settings.sanitized();
         assert_eq!(clean.timezone_mode, "auto");
         assert_eq!(clean.custom_timezone, "Asia/Singapore");
