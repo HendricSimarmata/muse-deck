@@ -82,6 +82,9 @@ jobs:
       - name: Checksums
         working-directory: artifacts
         run: |
+          # Artifacts keep their bundle-type subdirectories; flatten first.
+          find . -mindepth 2 -type f -exec mv -t . {} +
+          find . -mindepth 1 -type d -empty -delete
           ls -la
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
