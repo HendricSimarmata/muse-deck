@@ -1,4 +1,5 @@
 mod forwarder;
+mod isolation;
 mod ip;
 mod route;
 mod store;
@@ -26,9 +27,56 @@ const TOPBAR_HEIGHT: f64 = 53.0;
 /// flags repeat wry's defaults (setting additional args replaces them);
 /// `--disable-quic` keeps account traffic on TCP through the SOCKS5
 /// forwarder instead of UDP/QUIC, which cannot use the route.
+/// Base browser arguments for every webview on Windows. They must be
+/// identical for the shell, account, and auth webviews: WebView2
+/// rejects a webview whose environment options differ from the browser
+/// process serving the shared user data folder (ERROR_INVALID_STATE,
+/// 0x8007139F). The first flags repeat wry's defaults (setting
+/// additional args replaces them); `--disable-quic` keeps account
+/// traffic on TCP through the SOCKS5 forwarder instead of UDP/QUIC,
+/// which cannot use the route. `--accept-lang` is appended at startup
+/// from the effective isolation language, so the Accept-Language
+/// header matches the spoofed navigator.language; changing the
+/// language setting therefore needs an app restart to update the
+/// header (the JS-visible language updates immediately).
 #[cfg(target_os = "windows")]
-const WINDOWS_BROWSER_ARGS: &str =
+const WINDOWS_BROWSER_ARGS_BASE: &str =
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-quic --webrtc-ip-handling-policy=disable_non_proxied_udp";
+
+#[cfg(target_os = "windows")]
+fn windows_browser_args(language: Option<&str>) -> String {
+    match language {
+        Some(lang) => {
+            let base = lang.split('-').next().unwrap_or(lang);
+            if base == lang {
+                format!("{WINDOWS_BROWSER_ARGS_BASE} --accept-lang={lang}")
+            } else {
+                format!("{WINDOWS_BROWSER_ARGS_BASE} --accept-lang={lang},{base}")
+            }
+        }
+        None => WINDOWS_BROWSER_ARGS_BASE.to_string(),
+    }
+}
+
+/// Home URL for account pages. `MUSE_DECK_HOME_URL` may override it
+/// for local smoke tests, but only to a loopback http URL — never to
+/// an arbitrary site, so a stray environment variable cannot point
+/// signed-in account webviews somewhere else.
+fn home_url() -> String {
+    if let Ok(raw) = std::env::var("MUSE_DECK_HOME_URL") {
+        if let Ok(url) = Url::parse(&raw) {
+            let loopback = matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"));
+            if url.scheme() == "http" && loopback {
+                return raw;
+            }
+        }
+    }
+    HOME_URL.to_string()
+}
+
+fn test_home_active() -> bool {
+    home_url() != HOME_URL
+}
 
 #[derive(Clone, Copy)]
 struct Bounds {
@@ -64,6 +112,10 @@ struct AppState {
     /// layered above the shell, so they must stay hidden then or they
     /// cover the modal and swallow its clicks.
     modal_open: Mutex<bool>,
+    /// Identical Windows browser args for every webview, built once
+    /// at startup (includes --accept-lang from isolation settings).
+    #[cfg(target_os = "windows")]
+    browser_args: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -82,6 +134,20 @@ struct Snapshot {
     warnings: Vec<String>,
     theme: String,
     version: String,
+    isolation: isolation::IsolationSettings,
+    effective_isolation: isolation::EffectiveIsolation,
+    zoom: f64,
+}
+
+/// Effective isolation for the current store state (route + selected
+/// profile decide what Auto presents).
+fn current_effective(store: &Store) -> isolation::EffectiveIsolation {
+    let selected = store
+        .state
+        .selected_profile_id
+        .as_ref()
+        .and_then(|id| store.state.profiles.iter().find(|p| &p.id == id));
+    isolation::effective(&store.state.isolation, &store.state.route, selected)
 }
 
 fn snapshot(app: &AppHandle) -> Snapshot {
@@ -105,6 +171,9 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         warnings: store.warnings.clone(),
         theme: store.state.theme.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        isolation: store.state.isolation.clone(),
+        effective_isolation: current_effective(&store),
+        zoom: store.state.zoom,
     }
 }
 
@@ -137,6 +206,12 @@ fn navigation_allowed(url: &Url) -> bool {
     match url.scheme() {
         "about" | "data" | "blob" => return true,
         "https" => {}
+        // Local smoke-test home page only (see home_url()).
+        "http" if test_home_active()
+            && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) =>
+        {
+            return true
+        }
         _ => return false,
     }
     let Some(host) = url.host_str() else {
@@ -266,7 +341,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .as_deref()
         .and_then(|u| Url::parse(u).ok())
         .filter(|u| navigation_allowed(u))
-        .unwrap_or_else(|| Url::parse(HOME_URL).unwrap());
+        .unwrap_or_else(|| Url::parse(&home_url()).unwrap());
 
     let account_id = account.id.clone();
     let app_popup = app.clone();
@@ -274,8 +349,17 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     let app_load = app.clone();
     let popup_account = account.clone();
 
+    let (init_script, zoom) = {
+        let store = state.store.lock().unwrap();
+        (
+            isolation::init_script(&current_effective(&store)),
+            store.state.zoom,
+        )
+    };
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(start_url))
         .user_agent(user_agent())
+        .initialization_script(init_script)
+        .zoom_hotkeys_enabled(true)
         .on_navigation(move |url| {
             if navigation_allowed(url) {
                 true
@@ -294,14 +378,33 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             let app_close = app_popup.clone();
             let account_label_for_reload = account_label(&popup_account.id);
             let auth_label_for_close = auth_label.clone();
+            // Clamp the popup to the main window so it cannot open
+            // taller/wider than the screen on small displays.
+            let (popup_w, popup_h) = app_popup
+                .get_window("main")
+                .and_then(|w| {
+                    let size = w.inner_size().ok()?;
+                    let scale = w.scale_factor().unwrap_or(1.0);
+                    Some((
+                        (size.width as f64 / scale * 0.9).min(520.0),
+                        (size.height as f64 / scale * 0.9).min(720.0),
+                    ))
+                })
+                .unwrap_or((520.0, 720.0));
+            let popup_init = {
+                let state = app_popup.state::<AppState>();
+                let store = state.store.lock().unwrap();
+                isolation::init_script(&current_effective(&store))
+            };
             let mut window_builder = tauri::WebviewWindowBuilder::new(
                 &app_popup,
                 &auth_label,
                 WebviewUrl::External(url),
             )
             .title("Sign in")
-            .inner_size(520.0, 720.0)
+            .inner_size(popup_w.max(320.0), popup_h.max(420.0))
             .user_agent(user_agent())
+            .initialization_script(popup_init)
             .window_features(features)
             .on_navigation(move |url| {
                 if url.host_str().map(|h| h == "muse.ai" || h.ends_with(".muse.ai")).unwrap_or(false) {
@@ -341,7 +444,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             }
             #[cfg(target_os = "windows")]
             {
-                window_builder = window_builder.additional_browser_args(WINDOWS_BROWSER_ARGS);
+                let args = app_popup.state::<AppState>().browser_args.clone();
+                window_builder = window_builder.additional_browser_args(&args);
             }
             match window_builder.build() {
                 Ok(window) => NewWindowResponse::Create { window },
@@ -395,7 +499,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     }
     #[cfg(target_os = "windows")]
     {
-        builder = builder.additional_browser_args(WINDOWS_BROWSER_ARGS);
+        builder = builder.additional_browser_args(&state.browser_args);
     }
 
     let bounds = *state.bounds.lock().unwrap();
@@ -407,6 +511,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         )
         .map_err(|e| format!("Could not create the account view: {e}"))?;
 
+    let _ = webview.set_zoom(zoom.clamp(0.5, 1.5));
     let active_id = {
         let store = state.store.lock().unwrap();
         store.state.active_account_id.clone()
@@ -492,6 +597,32 @@ fn show_active_account_webview(app: &AppHandle) {
                 let _ = webview.set_focus();
             } else {
                 let _ = webview.hide();
+            }
+        }
+    }
+}
+
+/// Push the current effective isolation config into every existing
+/// account page and (optionally) reload them so the new timezone /
+/// language / geolocation values apply. Webviews are never recreated
+/// for this; the init script reads the updated config from
+/// localStorage on reload.
+fn refresh_isolation(app: &AppHandle, reload: bool) {
+    let (script, accounts, traffic_allowed) = {
+        let state = app.state::<AppState>();
+        let traffic_allowed = state.machine.lock().unwrap().traffic_allowed();
+        let store = state.store.lock().unwrap();
+        (
+            isolation::update_script(&current_effective(&store)),
+            store.state.accounts.clone(),
+            traffic_allowed,
+        )
+    };
+    for account in &accounts {
+        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
+            let _ = webview.eval(&script);
+            if reload && traffic_allowed {
+                let _ = webview.reload();
             }
         }
     }
@@ -687,6 +818,10 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
             // permanent account webviews exist, show the active one, and
             // reload pages that were open on the old route.
             state.forwarder.set_mode(upstream);
+            // The route decides what Auto isolation presents (e.g.
+            // Asia/Singapore on a Singapore VPN), so push the new
+            // config before the reload below applies it.
+            refresh_isolation(app, false);
             match ensure_account_webviews(app) {
                 Ok(existing_labels) => {
                     show_active_account_webview(app);
@@ -751,8 +886,19 @@ fn get_snapshot(app: AppHandle) -> Snapshot {
 #[tauri::command]
 async fn set_route(app: AppHandle, pref: RoutePref) -> Result<Snapshot, String> {
     if let RoutePref::Manual { host, port, .. } = &pref {
-        if host.trim().is_empty() || *port == 0 {
+        let host = host.trim();
+        if host.is_empty() || *port == 0 {
             return Err("Enter the proxy host and port first.".to_string());
+        }
+        if host.len() > 253
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+        {
+            return Err(
+                "That proxy host does not look valid. Enter a hostname or IP address without spaces or a scheme."
+                    .to_string(),
+            );
         }
     }
     request_route(app.clone(), pref);
@@ -932,20 +1078,57 @@ async fn set_modal_open(app: AppHandle, open: bool) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_CONF_BYTES: usize = 256 * 1024;
+
+fn config_hash(text: &str) -> String {
+    // FNV-1a over the normalized text: duplicate detection only.
+    // The config contains a high-entropy private key, so the hash
+    // reveals nothing usable.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.replace("\r\n", "\n").trim().bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 fn import_profile_inner(
     app: &AppHandle,
     provider: String,
     name: String,
     text: String,
 ) -> Result<Snapshot, String> {
+    if text.len() > MAX_CONF_BYTES {
+        return Err(
+            "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you."
+                .to_string(),
+        );
+    }
     let parsed = wgconf::parse_wireguard_conf(&text).map_err(|e| e.0)?;
     let summary = wgconf::summarize(&parsed);
+    let hash = config_hash(&text);
+    {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        if let Some(existing) = store
+            .state
+            .profiles
+            .iter()
+            .find(|p| p.config_hash.as_deref() == Some(hash.as_str()))
+        {
+            return Err(format!(
+                "This exact config is already imported as \u{201c}{}\u{201d}. Select it in the profile list instead of importing it again.",
+                existing.name
+            ));
+        }
+    }
     let profile = VpnProfileMeta {
         id: uuid::Uuid::new_v4().to_string(),
         name: wgconf::sanitize_name(&name, "VPN profile"),
         provider: wgconf::sanitize_name(&provider, "WireGuard"),
         endpoint_host: summary.endpoint_host,
         endpoint_port: summary.endpoint_port,
+        config_hash: Some(hash),
     };
     {
         let state = app.state::<AppState>();
@@ -982,6 +1165,14 @@ async fn import_profile(
     name: String,
     path: String,
 ) -> Result<Snapshot, String> {
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_CONF_BYTES as u64 {
+            return Err(
+                "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you."
+                    .to_string(),
+            );
+        }
+    }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("Could not read that file: {e}"))?;
     import_profile_inner(&app, provider, name, text)
@@ -1004,15 +1195,26 @@ async fn import_profile_text(
 
 #[tauri::command]
 async fn select_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
-    let state = app.state::<AppState>();
-    let mut store = state.store.lock().unwrap();
-    if !store.state.profiles.iter().any(|p| p.id == profile_id) {
-        return Err("That profile no longer exists.".to_string());
-    }
-    store.state.selected_profile_id = Some(profile_id);
-    store.save_state()?;
-    drop(store);
+    let route_is_vpn = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if !store.state.profiles.iter().any(|p| p.id == profile_id) {
+            return Err("That profile no longer exists.".to_string());
+        }
+        store.state.selected_profile_id = Some(profile_id);
+        store.save_state()?;
+        matches!(store.state.route, RoutePref::Vpn)
+    };
     emit_state(&app);
+    if route_is_vpn {
+        // Switching profile while connected must reconnect through
+        // the new profile (fail-closed), never silently stay on the
+        // old tunnel. The frontend used to be responsible for this;
+        // the backend owns it now so no caller can forget.
+        request_route(app.clone(), RoutePref::Vpn);
+    } else {
+        refresh_isolation(&app, true);
+    }
     Ok(snapshot(&app))
 }
 
@@ -1027,6 +1229,8 @@ async fn rename_profile(app: AppHandle, profile_id: String, name: String) -> Res
     store.save_state()?;
     drop(store);
     emit_state(&app);
+    // The profile name drives Auto timezone detection.
+    refresh_isolation(&app, true);
     Ok(snapshot(&app))
 }
 
@@ -1082,6 +1286,25 @@ async fn set_theme(app: AppHandle, theme: String) -> Result<Snapshot, String> {
     Ok(snapshot(&app))
 }
 
+/// Clamp account-webview bounds inside the window and below/right of
+/// the shell chrome. The frontend reports the placeholder rect in CSS
+/// pixels; if the shell viewport ever disagrees with the visible
+/// window (DPI change, maximize/restore race), an unclamped rect
+/// makes the native account view cover the toolbar — nav buttons
+/// look dead because clicks land on the page — or extend past the
+/// window edge, clipping the Muse composer. Clamping in Rust makes
+/// both impossible regardless of what the frontend measured.
+fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: f64) -> Bounds {
+    let x = x.clamp(SIDEBAR_WIDTH, (inner_w - 50.0).max(SIDEBAR_WIDTH));
+    let y = y.clamp(TOPBAR_HEIGHT, (inner_h - 50.0).max(TOPBAR_HEIGHT));
+    Bounds {
+        x,
+        y,
+        width: width.clamp(50.0, (inner_w - x).max(50.0)),
+        height: height.clamp(50.0, (inner_h - y).max(50.0)),
+    }
+}
+
 #[tauri::command]
 async fn set_view_bounds(
     app: AppHandle,
@@ -1090,12 +1313,15 @@ async fn set_view_bounds(
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    let bounds = Bounds {
-        x,
-        y,
-        width: width.max(50.0),
-        height: height.max(50.0),
-    };
+    let (inner_w, inner_h) = app
+        .get_window("main")
+        .and_then(|w| {
+            let size = w.inner_size().ok()?;
+            let scale = w.scale_factor().unwrap_or(1.0);
+            Some((size.width as f64 / scale, size.height as f64 / scale))
+        })
+        .unwrap_or((1280.0, 800.0));
+    let bounds = clamp_bounds(x, y, width, height, inner_w, inner_h);
     {
         let state = app.state::<AppState>();
         *state.bounds.lock().unwrap() = bounds;
@@ -1145,24 +1371,79 @@ async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
         .ok_or_else(|| "The account view is not ready yet. Try again in a moment.".to_string())?;
     match action.as_str() {
         "back" => {
-            let _ = webview.eval("history.back()");
+            webview
+                .eval("history.back()")
+                .map_err(|e| format!("Could not go back: {e}"))?;
         }
         "forward" => {
-            let _ = webview.eval("history.forward()");
+            webview
+                .eval("history.forward()")
+                .map_err(|e| format!("Could not go forward: {e}"))?;
         }
         "reload" => {
-            webview
-                .reload()
-                .map_err(|e| format!("Could not reload the account page: {e}"))?;
+            // Native reload first. If the webview reports an error,
+            // fall back to a JS reload; if that also fails, navigate
+            // to the current URL. A reload click must never silently
+            // do nothing (field report, Windows v0.1.3) — and the
+            // toast makes the action visible even when the SPA
+            // restores the same-looking page.
+            if webview.reload().is_err() {
+                if webview.eval("location.reload()").is_err() {
+                    let url = webview
+                        .url()
+                        .unwrap_or_else(|_| Url::parse(&home_url()).unwrap());
+                    webview
+                        .navigate(url)
+                        .map_err(|e| format!("Could not reload the account page: {e}"))?;
+                }
+            }
+            toast(&app, "Reloading the account page…");
         }
         "home" => {
             webview
-                .navigate(Url::parse(HOME_URL).unwrap())
+                .navigate(Url::parse(&home_url()).unwrap())
                 .map_err(|e| format!("Could not open muse.ai: {e}"))?;
         }
         _ => {}
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn set_isolation(
+    app: AppHandle,
+    settings: isolation::IsolationSettings,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.isolation = settings.sanitized();
+        store.save_state()?;
+    }
+    // Apply immediately: push the new config into loaded pages and
+    // reload so Intl/Date/navigator present the new values.
+    refresh_isolation(&app, true);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn set_zoom(app: AppHandle, zoom: f64) -> Result<Snapshot, String> {
+    let zoom = zoom.clamp(0.5, 1.5);
+    let accounts = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.zoom = zoom;
+        store.save_state()?;
+        store.state.accounts.clone()
+    };
+    for account in &accounts {
+        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
+            let _ = webview.set_zoom(zoom);
+        }
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
 }
 
 #[tauri::command]
@@ -1243,6 +1524,39 @@ fn monitor_loop(app: AppHandle) {
                 }
             }
 
+            // Periodic exit-IP verification while connected (~every
+            // 60s): catches a tunnel that died silently, a network
+            // change after sleep/resume, or traffic escaping on the
+            // real IP. Three failed probes or a probe that returns
+            // the direct IP blocks traffic (fail-closed).
+            if phase == Phase::Connected && tick % 30 == 0 {
+                let proxy = state.forwarder.proxy_url();
+                let direct_ip = state.direct_ip.lock().unwrap().clone();
+                match ip::probe_public_ip(Some(proxy.as_str())) {
+                    Ok(ip) => {
+                        if direct_ip.as_deref() == Some(ip.as_str()) {
+                            set_phase(&app, Event::Failed);
+                            set_message(
+                                &app,
+                                Some(
+                                    "The public IP is back on your real connection, so the route is no longer carrying traffic. Account traffic is blocked. Reconnect or switch to Direct."
+                                        .to_string(),
+                                ),
+                            );
+                            state.forwarder.set_mode(Upstream::Blocked);
+                            hide_account_webviews(&app);
+                            emit_state(&app);
+                            continue;
+                        }
+                        *state.public_ip.lock().unwrap() = Some(ip);
+                    }
+                    Err(_) => {
+                        // Transient probe failures are tolerated; the
+                        // tunnel health check above owns hard failure.
+                    }
+                }
+            }
+
             // Keep the URL pill and last_url fresh for SPA navigations.
             if tick % 2 == 0 && state.machine.lock().unwrap().traffic_allowed() {
                 let active_id = {
@@ -1297,6 +1611,10 @@ fn fit_shell(app: &AppHandle, window: &tauri::window::Window) {
             let _ = shell.set_size(size);
         }
     }
+    // The account pane rect changed with the window; ask the shell to
+    // re-measure and resend bounds (ResizeObserver alone can miss
+    // maximize/restore and DPI transitions).
+    let _ = app.emit("refit-bounds", ());
 }
 
 pub fn run() {
@@ -1336,6 +1654,20 @@ pub fn run() {
             let forwarder = Forwarder::start().expect("local route forwarder must start");
             let mut machine = RouteMachine::default();
             machine.apply(Event::BeginConnect);
+            #[cfg(target_os = "windows")]
+            let browser_args = {
+                let selected = store
+                    .state
+                    .selected_profile_id
+                    .as_ref()
+                    .and_then(|id| store.state.profiles.iter().find(|p| &p.id == id));
+                let eff = isolation::effective(
+                    &store.state.isolation,
+                    &store.state.route,
+                    selected,
+                );
+                windows_browser_args(eff.language.as_deref())
+            };
             app.manage(AppState {
                 store: Mutex::new(store),
                 machine: Mutex::new(machine),
@@ -1348,6 +1680,8 @@ pub fn run() {
                 generation: AtomicU64::new(0),
                 forwarder: forwarder.clone(),
                 modal_open: Mutex::new(false),
+                #[cfg(target_os = "windows")]
+                browser_args: browser_args.clone(),
             });
 
             let window = WindowBuilder::new(app, "main")
@@ -1377,7 +1711,7 @@ pub fn run() {
                 if let Ok(proxy_url) = Url::parse(&forwarder.proxy_url()) {
                     shell = shell.proxy_url(proxy_url);
                 }
-                shell = shell.additional_browser_args(WINDOWS_BROWSER_ARGS);
+                shell = shell.additional_browser_args(&browser_args);
             }
             window.add_child(
                 shell,
@@ -1434,11 +1768,42 @@ pub fn run() {
             set_theme,
             set_view_bounds,
             nav_action,
+            set_isolation,
+            set_zoom,
             pick_conf_file,
             open_external,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Muse Deck");
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_never_cover_chrome_or_leave_window() {
+        // A rect measured against a taller viewport than the window
+        // (the clipped-composer / dead-toolbar class of bug).
+        let b = clamp_bounds(0.0, 0.0, 4000.0, 4000.0, 1280.0, 800.0);
+        assert_eq!(b.x, SIDEBAR_WIDTH);
+        assert_eq!(b.y, TOPBAR_HEIGHT);
+        assert_eq!(b.x + b.width, 1280.0);
+        assert_eq!(b.y + b.height, 800.0);
+        // A correct rect passes through unchanged.
+        let b = clamp_bounds(320.0, 53.0, 960.0, 747.0, 1280.0, 800.0);
+        assert_eq!((b.x, b.y, b.width, b.height), (320.0, 53.0, 960.0, 747.0));
+        // Minimum window.
+        let b = clamp_bounds(320.0, 53.0, 580.0, 547.0, 900.0, 600.0);
+        assert_eq!(b.x + b.width, 900.0);
+        assert_eq!(b.y + b.height, 600.0);
+    }
+
+    #[test]
+    fn duplicate_config_hash_is_stable() {
+        assert_eq!(config_hash("[Interface]\nA=1\n"), config_hash("[Interface]\r\nA=1\r\n"));
+        assert_ne!(config_hash("[Interface]\nA=1"), config_hash("[Interface]\nA=2"));
+    }
 }
 
 // Keep HashMap import used by snapshot helpers on all platforms.

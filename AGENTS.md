@@ -29,6 +29,18 @@ Everything in this repo is English: UI, docs, code comments, commits.
   yet" until a real OpenVPN engine exists — no fake importers.
 - Account webviews must keep zero Tauri IPC capability
   (`src-tauri/capabilities/default.json` is shell-only).
+- Privacy isolation (`src-tauri/src/isolation.rs`): account pages
+  present the effective timezone/language/geolocation/WebRTC values
+  via initialization script. Never recreate webviews to apply
+  isolation or route changes — push the config + reload. Geolocation
+  default is Block; never present real coordinates unless the user
+  explicitly picked System. Do not spoof hardware/screen fingerprint
+  signals. Windows `--accept-lang` is part of the identical browser
+  args built once at startup.
+- Account-view bounds are clamped in Rust (`clamp_bounds`) inside the
+  window and below the toolbar. Never apply a frontend-reported rect
+  unclamped: that is how the account view covered the toolbar (dead
+  reload) and clipped the composer.
 - Dialogs: never size/center a modal with grid `place-items: center`
   or a lone `dvh` cap — that clipped the import dialog footer
   off-screen on Windows twice (v0.1.0 covered, v0.1.2 below the

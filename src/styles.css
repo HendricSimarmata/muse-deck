@@ -319,3 +319,44 @@ html[data-theme="dark"] .badge-no { color: var(--warning); }
   animation: spin 800ms linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- v0.1.4: compact sidebar, privacy, zoom ---------- */
+/* Denser sidebar so route + privacy + accounts fit a 900x600 window
+   without awkward scrolling; the sidebar still scrolls when a
+   details section is expanded. */
+#sidebar { gap: 12px; padding: 16px 14px 14px; }
+.brand h1 { font-size: 18px; }
+.brand p { font-size: 12px; }
+.card, .accounts { padding: 14px; border-radius: 16px; }
+.route-status { font-size: 18px; }
+.switch-row { padding: 10px 0 2px; margin-top: 8px; }
+.field-label { margin: 10px 0 5px; }
+select, input[type="text"], input[type="number"], input[type="password"] { height: 40px; }
+.btn { min-height: 38px; }
+.profile-list li { padding: 6px 0; }
+.account-list li { min-height: 46px; padding: 6px 8px; }
+.avatar { width: 32px; height: 32px; }
+details { margin-top: 10px; padding-top: 10px; }
+.privacy details { margin-top: 0; border-top: none; padding-top: 0; }
+.privacy-summary { color: var(--ink-2); font-weight: 500; font-size: 13px; }
+.privacy select + select { margin-top: 8px; }
+.check-row {
+  display: flex; gap: 10px; align-items: flex-start;
+  margin-top: 14px; font-size: 14px; cursor: pointer;
+}
+.check-row input { width: 18px; height: 18px; margin-top: 1px; flex: none; accent-color: var(--accent); }
+.zoom-ctl { display: flex; align-items: center; gap: 2px; flex: none; }
+.zoom-ctl .icon-btn { font-size: 18px; font-weight: 600; }
+.zoom-label {
+  border: none; background: transparent; color: var(--ink-2);
+  font-size: 13px; font-weight: 600; padding: 6px 4px; min-width: 48px;
+  font-variant-numeric: tabular-nums; cursor: pointer; border-radius: 8px;
+}
+.zoom-label:hover { background: var(--fill); }
+@media (max-height: 700px) {
+  .brand p { display: none; }
+  .accounts .note { display: none; }
+}
+
+.row-gap { flex-wrap: nowrap; }
+.row-gap .btn { padding: 8px 12px; white-space: nowrap; }

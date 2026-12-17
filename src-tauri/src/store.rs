@@ -11,6 +11,7 @@
 //! `*.corrupt-<timestamp>` and the app starts from defaults instead of
 //! crashing.
 
+use crate::isolation::IsolationSettings;
 use crate::route::RoutePref;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,10 @@ pub struct VpnProfileMeta {
     pub provider: String,
     pub endpoint_host: String,
     pub endpoint_port: u16,
+    /// Hash of the imported config text, for duplicate detection.
+    /// Absent in state written by v0.1.3 and earlier.
+    #[serde(default)]
+    pub config_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +52,17 @@ pub struct State {
     pub selected_profile_id: Option<String>,
     pub route: RoutePref,
     pub theme: String, // "auto" | "light" | "dark"
+    /// Privacy isolation (timezone/language/geolocation/WebRTC).
+    /// Absent in older state files: defaults apply.
+    #[serde(default)]
+    pub isolation: IsolationSettings,
+    /// Account page zoom factor (0.5..=1.5).
+    #[serde(default = "default_zoom")]
+    pub zoom: f64,
+}
+
+fn default_zoom() -> f64 {
+    1.0
 }
 
 impl Default for State {
@@ -58,6 +74,8 @@ impl Default for State {
             selected_profile_id: None,
             route: RoutePref::Direct,
             theme: "auto".to_string(),
+            isolation: IsolationSettings::default(),
+            zoom: 1.0,
         }
     }
 }
@@ -335,6 +353,7 @@ mod tests {
             provider: "windscribe".into(),
             endpoint_host: "example.invalid".into(),
             endpoint_port: 443,
+            config_hash: None,
         });
         store.state.selected_profile_id = Some("p1".into());
         store.save_state().unwrap();

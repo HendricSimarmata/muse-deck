@@ -39,6 +39,9 @@ Key modules (`src-tauri/src/`):
   upstream modes (no local DNS leak); UDP ASSOCIATE is refused.
 - `lib.rs` — window/webview management, commands, route application,
   tunnel monitor, navigation/download/permission policy.
+- `isolation.rs` — privacy isolation: effective timezone/language/
+  geolocation/WebRTC presentation per route + selected profile, and
+  the initialization script that applies it in account pages.
 
 ## Why a local forwarder (the 0x8007139F lesson)
 
@@ -86,6 +89,56 @@ otherwise route the local shell page itself through the forwarder.
 Rapid toggles are serialized on a lock and generation-checked: a
 superseded attempt stops its tunnel and never unblocks traffic. The
 forwarder also aborts connections whose dial raced a mode switch.
+
+## Privacy isolation
+
+Account pages must not contradict the exit IP: a Singapore VPN with
+an Asia/Jakarta browser timezone tells the site where the user really
+is. `isolation.rs` computes the effective presentation from settings
+(Auto/Custom/System per signal), the route, and the selected profile
+(place detected from profile name/endpoint tokens on word
+boundaries; unknown → UTC, Direct + Auto → system values). It is
+applied by an initialization script on account/auth webviews that
+wraps `Intl.DateTimeFormat` (including `resolvedOptions().timeZone`),
+`Date` local getters/`getTimezoneOffset`/`toString`/`toLocale*`,
+`navigator.language(s)`, `navigator.geolocation` (block default,
+fake = VPN city coordinates, system = real), `permissions.query`
+(geolocation/camera/mic/notifications denied, matching the native
+deny-by-default policy), `getUserMedia` (rejected), and
+`RTCPeerConnection` (blocked by default; Windows additionally
+disables non-proxied UDP via browser args). The script also handles
+Ctrl+R/F5/Alt+arrows inside the account page, where the shell never
+sees keystrokes.
+
+Settings/profile/route changes push the new config into loaded pages
+(`localStorage` + live object) and reload — webviews are never
+recreated for isolation either. On Windows the effective language
+also becomes `--accept-lang` in the identical browser args built at
+startup, so the Accept-Language header matches; changing language
+needs a restart to update the header. macOS/Linux have no such
+header control. Limits: the Muse account's server-side timezone is
+the user's to change in Muse settings; hardware/screen fingerprint
+signals are deliberately not spoofed.
+
+## Bounds, reload, and the clipped-composer lesson
+
+The frontend reports the account-pane rect; Rust clamps it inside
+the window and below/right of the shell chrome (`clamp_bounds`)
+before applying, and asks the shell to re-measure on every window
+resize/DPI/maximize (`refit-bounds` event). An unclamped rect from a
+viewport that disagrees with the visible window makes the native
+account view cover the toolbar (nav clicks land on the page —
+"reload does nothing", field report v0.1.3) or extend past the
+window edge (composer clipped). Toolbar reload falls back native →
+JS → navigate and toasts, so it can never silently no-op. Page zoom
+(0.5–1.5, persisted) is applied with `set_zoom` on account webviews.
+
+The exit IP is re-probed through the forwarder every ~60s while
+connected; a probe returning the direct IP blocks traffic
+(fail-closed), covering sleep/resume and silent tunnel death.
+
+`MUSE_DECK_HOME_URL` may point account pages at a loopback http URL
+for local smoke tests only; any other value is ignored.
 
 ## Webview policy
 

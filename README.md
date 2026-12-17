@@ -25,6 +25,15 @@ It is a native Rust app (Tauri 2 + your OS webview), so the installer is a few m
 - **Bring your own VPN** — works with any provider that offers manual WireGuard configs (see the table below). Your config is stored encrypted with your OS keychain and never leaves your machine except to your VPN server.
 - **Manual proxy too** — SOCKS5/HTTP proxy route, or plain Direct, with the same fail-closed verification.
 - **Lightweight** — Rust core, system webview, no bundled Chromium. Dark/light/auto themes, plain-language UI.
+- **Privacy isolation** — account pages present the VPN location's timezone and language (Auto), or your custom choice, instead of your system values. Geolocation is blocked by default (or faked to the VPN city), and WebRTC is blocked so no IP can leak around the route.
+
+## What's new in 0.1.4
+
+- **Privacy isolation (new sidebar section).** A Singapore exit IP no longer sits next to an Asia/Jakarta browser timezone: with **Auto** (the default), account pages present the selected VPN profile's timezone and language — detected from the profile name/endpoint, falling back to UTC when unknown. **Custom** lets you pick any listed timezone/language; **System** turns the spoof off. Geolocation is **blocked by default**, can be faked to the VPN city, or set to System. WebRTC is blocked by default. Changing a setting reloads account pages with the new values.
+  - Honest limits: this covers the browser-visible signals (Intl/Date timezone, `navigator.language`, geolocation, WebRTC; on Windows the Accept-Language header too, applied at app start). It cannot change the **timezone stored on your Muse account itself** — change that in each account's Muse settings. Hardware/screen fingerprint signals are deliberately not spoofed: inconsistent values are easier to detect than honest ones.
+- **Fixed: reload that silently did nothing.** The toolbar reload now falls back through native reload → JS reload → navigate, and shows a "Reloading…" toast. Ctrl+R / F5 and Alt+←/→ now also work while the account page has focus.
+- **Fixed: account page could cover the toolbar or clip the composer.** Account-view bounds are now clamped in Rust inside the window and below the toolbar, and re-measured after resize/maximize/DPI changes, so nav buttons always receive clicks and the page bottom is never cut off. A page-zoom control (− / % / + in the toolbar, Ctrl+±/0) helps the Muse composer fit narrow windows, and the sidebar is denser so it fits a 900×600 window.
+- **Audit fixes:** importing the same `.conf` twice is now refused with a clear message; oversized/wrong files are rejected up front; switching VPN profile while connected reconnects in the backend (no caller can forget); the exit IP is re-verified every minute while connected (sleep/resume, silent tunnel death → blocked, never leaked); manual proxy hosts are validated; sign-in popups are clamped to the window.
 
 ## What's new in 0.1.3
 
@@ -165,6 +174,9 @@ Account traffic is blocked immediately (fail-closed) with a banner explaining wh
 
 **My network blocks UDP. Will it work?**
 WireGuard runs over UDP. If your network blocks UDP entirely, the tunnel will fail to connect and the app will say so while keeping traffic blocked. Try a config on port 443 (Windscribe offers this), another network, or the manual proxy route.
+
+**Why does Muse still guess my real city?**
+Two signals can give you away, and Muse Deck handles one of them. The browser signals (timezone, language, geolocation, WebRTC) are covered by Privacy isolation above. The other is the timezone/locale stored on your Muse account on Muse's servers — no app can change that for you. Open each account's Muse settings and set its timezone to match your VPN location (or wherever you want to appear). Also note: anything you told Muse in chat is in its memory regardless of IP or timezone.
 
 **Google sign-in inside the app?**
 Sign-in popups open in the same isolated profile as the account. If a provider ever refuses sign-in inside a webview, use Muse's email sign-in instead.

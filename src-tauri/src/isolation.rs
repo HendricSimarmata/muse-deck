@@ -1,0 +1,624 @@
+//! Privacy isolation for account pages: timezone, language, geolocation
+//! and WebRTC signals presented to muse.ai.
+//!
+//! The route (VPN/manual/direct) decides the IP. This module decides
+//! what the *browser* claims about where the user is, so a Singapore
+//! exit IP is not contradicted by an Asia/Jakarta browser timezone.
+//!
+//! Honest limits (also in the README): this is an initialization
+//! script, so it covers the JS-visible signals (Intl, Date,
+//! navigator.language, geolocation, RTCPeerConnection). It cannot
+//! change the timezone stored server-side on the Muse account itself,
+//! the Accept-Language header on macOS/Linux (Windows gets
+//! --accept-lang at startup), or hardware/screen fingerprint signals,
+//! which we deliberately do not spoof: inconsistent values are easier
+//! to detect than honest ones and can break sign-in.
+
+use crate::route::RoutePref;
+use crate::store::VpnProfileMeta;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IsolationSettings {
+    /// "auto" | "custom" | "system"
+    pub timezone_mode: String,
+    pub custom_timezone: String,
+    /// "auto" | "custom" | "system"
+    pub language_mode: String,
+    pub custom_language: String,
+    /// "block" | "fake" | "system"
+    pub geolocation: String,
+    pub block_webrtc: bool,
+}
+
+impl Default for IsolationSettings {
+    fn default() -> Self {
+        IsolationSettings {
+            timezone_mode: "auto".to_string(),
+            custom_timezone: "Asia/Singapore".to_string(),
+            language_mode: "auto".to_string(),
+            custom_language: "en-SG".to_string(),
+            geolocation: "block".to_string(),
+            block_webrtc: true,
+        }
+    }
+}
+
+impl IsolationSettings {
+    pub fn sanitized(mut self) -> Self {
+        if !["auto", "custom", "system"].contains(&self.timezone_mode.as_str()) {
+            self.timezone_mode = "auto".to_string();
+        }
+        if !["auto", "custom", "system"].contains(&self.language_mode.as_str()) {
+            self.language_mode = "auto".to_string();
+        }
+        if !["block", "fake", "system"].contains(&self.geolocation.as_str()) {
+            self.geolocation = "block".to_string();
+        }
+        if timezone_info(&self.custom_timezone).is_none() {
+            self.custom_timezone = "Asia/Singapore".to_string();
+        }
+        if !valid_language(&self.custom_language) {
+            self.custom_language = "en-SG".to_string();
+        }
+        self
+    }
+}
+
+pub fn valid_language(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let lang = parts.next().unwrap_or("");
+    let region = parts.next();
+    parts.next().is_none()
+        && (2..=3).contains(&lang.len())
+        && lang.chars().all(|c| c.is_ascii_lowercase())
+        && region
+            .map(|r| r.len() == 2 && r.chars().all(|c| c.is_ascii_uppercase()))
+            .unwrap_or(true)
+}
+
+/// One known place: IANA timezone, default locale, city coordinates
+/// (used only for the opt-in fake geolocation), and the tokens that
+/// identify it in a profile name or endpoint host.
+pub struct Place {
+    pub timezone: &'static str,
+    pub language: &'static str,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub tokens: &'static [&'static str],
+}
+
+pub const PLACES: &[Place] = &[
+    Place { timezone: "Asia/Singapore", language: "en-SG", latitude: 1.3521, longitude: 103.8198, tokens: &["singapore", "sg", "sin"] },
+    Place { timezone: "Australia/Sydney", language: "en-AU", latitude: -33.8688, longitude: 151.2093, tokens: &["sydney", "syd", "australia", "au"] },
+    Place { timezone: "Australia/Melbourne", language: "en-AU", latitude: -37.8136, longitude: 144.9631, tokens: &["melbourne", "mel"] },
+    Place { timezone: "Australia/Perth", language: "en-AU", latitude: -31.9505, longitude: 115.8605, tokens: &["perth", "per"] },
+    Place { timezone: "Australia/Brisbane", language: "en-AU", latitude: -27.4698, longitude: 153.0251, tokens: &["brisbane", "bne"] },
+    Place { timezone: "Pacific/Auckland", language: "en-NZ", latitude: -36.8485, longitude: 174.7633, tokens: &["auckland", "new zealand", "nz"] },
+    Place { timezone: "Asia/Tokyo", language: "ja-JP", latitude: 35.6762, longitude: 139.6503, tokens: &["tokyo", "japan", "jp", "nrt", "hnd"] },
+    Place { timezone: "Asia/Seoul", language: "ko-KR", latitude: 37.5665, longitude: 126.9780, tokens: &["seoul", "korea", "kr", "icn"] },
+    Place { timezone: "Asia/Hong_Kong", language: "en-HK", latitude: 22.3193, longitude: 114.1694, tokens: &["hong kong", "hk", "hkg"] },
+    Place { timezone: "Asia/Taipei", language: "zh-TW", latitude: 25.0330, longitude: 121.5654, tokens: &["taipei", "taiwan", "tw", "tpe"] },
+    Place { timezone: "Asia/Kuala_Lumpur", language: "en-MY", latitude: 3.1390, longitude: 101.6869, tokens: &["kuala lumpur", "malaysia", "my", "kul"] },
+    Place { timezone: "Asia/Jakarta", language: "id-ID", latitude: -6.2088, longitude: 106.8456, tokens: &["jakarta", "indonesia", "id", "cgk"] },
+    Place { timezone: "Asia/Bangkok", language: "th-TH", latitude: 13.7563, longitude: 100.5018, tokens: &["bangkok", "thailand", "th", "bkk"] },
+    Place { timezone: "Asia/Manila", language: "en-PH", latitude: 14.5995, longitude: 120.9842, tokens: &["manila", "philippines", "ph", "mnl"] },
+    Place { timezone: "Asia/Ho_Chi_Minh", language: "vi-VN", latitude: 10.8231, longitude: 106.6297, tokens: &["ho chi minh", "saigon", "vietnam", "vn", "sgn"] },
+    Place { timezone: "Asia/Kolkata", language: "en-IN", latitude: 19.0760, longitude: 72.8777, tokens: &["mumbai", "india", "in", "bom", "delhi", "del"] },
+    Place { timezone: "Asia/Dubai", language: "en-AE", latitude: 25.2048, longitude: 55.2708, tokens: &["dubai", "uae", "ae", "dxb"] },
+    Place { timezone: "Europe/London", language: "en-GB", latitude: 51.5074, longitude: -0.1278, tokens: &["london", "united kingdom", "uk", "gb", "lhr"] },
+    Place { timezone: "Europe/Dublin", language: "en-IE", latitude: 53.3498, longitude: -6.2603, tokens: &["dublin", "ireland", "ie", "dub"] },
+    Place { timezone: "Europe/Paris", language: "fr-FR", latitude: 48.8566, longitude: 2.3522, tokens: &["paris", "france", "fr", "cdg"] },
+    Place { timezone: "Europe/Berlin", language: "de-DE", latitude: 52.5200, longitude: 13.4050, tokens: &["berlin", "frankfurt", "germany", "de", "fra", "ber"] },
+    Place { timezone: "Europe/Amsterdam", language: "nl-NL", latitude: 52.3676, longitude: 4.9041, tokens: &["amsterdam", "netherlands", "nl", "ams"] },
+    Place { timezone: "Europe/Zurich", language: "de-CH", latitude: 47.3769, longitude: 8.5417, tokens: &["zurich", "switzerland", "ch", "zrh"] },
+    Place { timezone: "Europe/Stockholm", language: "sv-SE", latitude: 59.3293, longitude: 18.0686, tokens: &["stockholm", "sweden", "se", "arn"] },
+    Place { timezone: "Europe/Madrid", language: "es-ES", latitude: 40.4168, longitude: -3.7038, tokens: &["madrid", "spain", "es", "mad"] },
+    Place { timezone: "Europe/Rome", language: "it-IT", latitude: 41.9028, longitude: 12.4964, tokens: &["rome", "milan", "italy", "it", "mxp"] },
+    Place { timezone: "America/New_York", language: "en-US", latitude: 40.7128, longitude: -74.0060, tokens: &["new york", "nyc", "jfk", "ewr", "ashburn", "iad"] },
+    Place { timezone: "America/Chicago", language: "en-US", latitude: 41.8781, longitude: -87.6298, tokens: &["chicago", "ord", "dallas", "dal", "dfw"] },
+    Place { timezone: "America/Denver", language: "en-US", latitude: 39.7392, longitude: -104.9903, tokens: &["denver", "den", "phoenix", "phx"] },
+    Place { timezone: "America/Los_Angeles", language: "en-US", latitude: 34.0522, longitude: -118.2437, tokens: &["los angeles", "lax", "san jose", "sjc", "seattle", "sea", "san francisco", "sfo"] },
+    Place { timezone: "America/Toronto", language: "en-CA", latitude: 43.6532, longitude: -79.3832, tokens: &["toronto", "canada", "ca", "yyz", "vancouver", "yvr"] },
+    Place { timezone: "America/Sao_Paulo", language: "pt-BR", latitude: -23.5505, longitude: -46.6333, tokens: &["sao paulo", "brazil", "br", "gru"] },
+    Place { timezone: "Africa/Johannesburg", language: "en-ZA", latitude: -26.2041, longitude: 28.0473, tokens: &["johannesburg", "south africa", "za", "jnb"] },
+    Place { timezone: "UTC", language: "en-US", latitude: 0.0, longitude: 0.0, tokens: &["utc"] },
+];
+
+pub fn timezone_info(timezone: &str) -> Option<&'static Place> {
+    PLACES.iter().find(|p| p.timezone == timezone)
+}
+
+/// Detect the place a VPN profile points at, from its name and endpoint
+/// host. Tokens match on word boundaries so "SG - Laksa" and
+/// "sin-17.example" hit Singapore but "single" does not.
+pub fn detect_place(profile: &VpnProfileMeta) -> Option<&'static Place> {
+    let haystack = format!("{} {}", profile.name, profile.endpoint_host).to_lowercase();
+    let words: Vec<&str> = haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for place in PLACES {
+        for token in place.tokens {
+            if token.contains(' ') {
+                if haystack.contains(token) {
+                    return Some(place);
+                }
+            } else if words.iter().any(|w| w == token) {
+                return Some(place);
+            }
+        }
+    }
+    None
+}
+
+/// What account pages will actually present right now.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveIsolation {
+    /// None = system timezone (no spoof).
+    pub timezone: Option<String>,
+    pub language: Option<String>,
+    /// "block" | "fake" | "system"
+    pub geolocation: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub block_webrtc: bool,
+    /// Human-readable source, e.g. "Auto · SG - Laksa".
+    pub source: String,
+}
+
+pub fn effective(
+    settings: &IsolationSettings,
+    route: &RoutePref,
+    selected_profile: Option<&VpnProfileMeta>,
+) -> EffectiveIsolation {
+    let settings = settings.clone().sanitized();
+    // Auto follows the VPN exit. On Direct there is no exit country to
+    // match, so Auto presents the system values instead of inventing a
+    // mismatch with the real IP; a manual proxy has an unknown country,
+    // so Auto falls back to UTC/en-US rather than leaking the system.
+    let (auto_place, auto_source): (Option<&Place>, String) = match route {
+        RoutePref::Vpn => match selected_profile.and_then(detect_place) {
+            Some(place) => (
+                Some(place),
+                format!(
+                    "Auto · {}",
+                    selected_profile.map(|p| p.name.as_str()).unwrap_or("VPN")
+                ),
+            ),
+            None => (timezone_info("UTC"), "Auto · location unknown, using UTC".to_string()),
+        },
+        RoutePref::Manual { .. } => (
+            timezone_info("UTC"),
+            "Auto · proxy location unknown, using UTC".to_string(),
+        ),
+        RoutePref::Direct => (None, "Auto · Direct route, system values".to_string()),
+    };
+
+    let timezone = match settings.timezone_mode.as_str() {
+        "system" => None,
+        "custom" => Some(settings.custom_timezone.clone()),
+        _ => auto_place.map(|p| p.timezone.to_string()),
+    };
+    let language = match settings.language_mode.as_str() {
+        "system" => None,
+        "custom" => Some(settings.custom_language.clone()),
+        _ => auto_place.map(|p| p.language.to_string()),
+    };
+    let source = if settings.timezone_mode == "custom" || settings.language_mode == "custom" {
+        "Custom".to_string()
+    } else if settings.timezone_mode == "system" && settings.language_mode == "system" {
+        "System values".to_string()
+    } else {
+        auto_source
+    };
+
+    // Fake coordinates follow the effective timezone's known city; if
+    // we do not know coordinates for it, block instead of guessing.
+    let (geolocation, latitude, longitude) = match settings.geolocation.as_str() {
+        "system" => ("system".to_string(), None, None),
+        "fake" => match timezone.as_deref().and_then(timezone_info) {
+            Some(place) if place.timezone != "UTC" => (
+                "fake".to_string(),
+                Some(place.latitude),
+                Some(place.longitude),
+            ),
+            _ => ("block".to_string(), None, None),
+        },
+        _ => ("block".to_string(), None, None),
+    };
+
+    EffectiveIsolation {
+        timezone,
+        language,
+        geolocation,
+        latitude,
+        longitude,
+        block_webrtc: settings.block_webrtc,
+        source,
+    }
+}
+
+fn config_json(eff: &EffectiveIsolation) -> String {
+    serde_json::json!({
+        "timezone": eff.timezone,
+        "language": eff.language,
+        "geolocation": eff.geolocation,
+        "latitude": eff.latitude,
+        "longitude": eff.longitude,
+        "blockWebrtc": eff.block_webrtc,
+    })
+    .to_string()
+}
+
+/// Script evaluated on an already-loaded page to update the isolation
+/// config in place. The initialization script reads the same value
+/// from localStorage on the next load, so a settings change survives
+/// the reload that applies it — account webviews are never recreated
+/// for this (see AGENTS.md, the 0x8007139F lesson).
+pub fn update_script(eff: &EffectiveIsolation) -> String {
+    format!(
+        "try{{localStorage.setItem('__museDeckIsolation',{});window.__museDeckIsolation={};}}catch(e){{}}",
+        serde_json::to_string(&config_json(eff)).unwrap_or_else(|_| "\"{}\"".to_string()),
+        config_json(eff),
+    )
+}
+
+/// Initialization script installed on every account/auth webview. Runs
+/// before page scripts; hooks read the live config object so an
+/// update + reload applies new values without recreating the webview.
+pub fn init_script(eff: &EffectiveIsolation) -> String {
+    format!(
+        r#"(function(){{
+  var embedded = {config};
+  var cfg = embedded;
+  try {{
+    var stored = localStorage.getItem('__museDeckIsolation');
+    if (stored) cfg = JSON.parse(stored);
+  }} catch (e) {{}}
+  window.__museDeckIsolation = cfg;
+  function conf() {{ return window.__museDeckIsolation || embedded; }}
+
+  // --- Keyboard navigation that must work inside the account page.
+  // WebView2 accelerator keys are not guaranteed for child webviews,
+  // and the shell never sees keys typed into the account page, so
+  // reload/back/forward are handled here as well as in the toolbar.
+  try {{
+    window.addEventListener('keydown', function (event) {{
+      var mod = event.ctrlKey || event.metaKey;
+      if ((mod && (event.key === 'r' || event.key === 'R')) || event.key === 'F5') {{
+        event.preventDefault();
+        location.reload();
+      }} else if (event.altKey && event.key === 'ArrowLeft') {{
+        event.preventDefault();
+        history.back();
+      }} else if (event.altKey && event.key === 'ArrowRight') {{
+        event.preventDefault();
+        history.forward();
+      }}
+    }}, true);
+  }} catch (e) {{}}
+
+  // --- Timezone / locale (Intl + Date).
+  try {{
+    var OrigDTF = Intl.DateTimeFormat;
+    var explicit = new WeakMap();
+    function DTF(locales, options) {{
+      var c = conf();
+      var opts = options ? Object.assign({{}}, options) : {{}};
+      var hadTz = !!opts.timeZone;
+      if (c.timezone && !hadTz) opts.timeZone = c.timezone;
+      var loc = locales;
+      if (c.language && (loc === undefined || loc === null)) loc = c.language;
+      var instance = new OrigDTF(loc, opts);
+      explicit.set(instance, hadTz);
+      return instance;
+    }}
+    DTF.prototype = OrigDTF.prototype;
+    DTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
+    var origResolved = OrigDTF.prototype.resolvedOptions;
+    OrigDTF.prototype.resolvedOptions = function () {{
+      var result = origResolved.call(this);
+      var c = conf();
+      if (c.timezone && !explicit.get(this)) result.timeZone = c.timezone;
+      if (c.language) result.locale = c.language;
+      return result;
+    }};
+    Intl.DateTimeFormat = DTF;
+
+    var partsFmt = {{}};
+    function zonedParts(date, tz) {{
+      var fmt = partsFmt[tz];
+      if (!fmt) {{
+        fmt = new OrigDTF('en-US', {{
+          timeZone: tz, hourCycle: 'h23', weekday: 'short',
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit'
+        }});
+        partsFmt[tz] = fmt;
+      }}
+      var out = {{}};
+      var parts = fmt.formatToParts(date);
+      for (var i = 0; i < parts.length; i++) out[parts[i].type] = parts[i].value;
+      return out;
+    }}
+    function offsetMinutes(date, tz) {{
+      var p = zonedParts(date, tz);
+      var asUtc = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second);
+      return Math.round((asUtc - Math.floor(date.getTime() / 1000) * 1000) / 60000);
+    }}
+    var D = Date.prototype;
+    var origGetTimezoneOffset = D.getTimezoneOffset;
+    D.getTimezoneOffset = function () {{
+      var c = conf();
+      if (!c.timezone || isNaN(this.getTime())) return origGetTimezoneOffset.call(this);
+      return -offsetMinutes(this, c.timezone);
+    }};
+    var getters = {{
+      getFullYear: function (p) {{ return +p.year; }},
+      getMonth: function (p) {{ return +p.month - 1; }},
+      getDate: function (p) {{ return +p.day; }},
+      getDay: function (p) {{ return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].indexOf(p.weekday); }},
+      getHours: function (p) {{ return +p.hour % 24; }},
+      getMinutes: function (p) {{ return +p.minute; }},
+      getSeconds: function (p) {{ return +p.second; }}
+    }};
+    Object.keys(getters).forEach(function (name) {{
+      var orig = D[name];
+      D[name] = function () {{
+        var c = conf();
+        if (!c.timezone || isNaN(this.getTime())) return orig.call(this);
+        return getters[name](zonedParts(this, c.timezone));
+      }};
+    }});
+    ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString'].forEach(function (name) {{
+      var orig = D[name];
+      D[name] = function (locales, options) {{
+        var c = conf();
+        var opts = options ? Object.assign({{}}, options) : {{}};
+        if (c.timezone && !opts.timeZone) opts.timeZone = c.timezone;
+        var loc = (locales === undefined || locales === null) && c.language ? c.language : locales;
+        return orig.call(this, loc, opts);
+      }};
+    }});
+    var origToString = D.toString;
+    D.toString = function () {{
+      var c = conf();
+      if (!c.timezone || isNaN(this.getTime())) return origToString.call(this);
+      var p = zonedParts(this, c.timezone);
+      var off = offsetMinutes(this, c.timezone);
+      var sign = off >= 0 ? '+' : '-';
+      var abs = Math.abs(off);
+      var gmt = 'GMT' + sign + String(Math.floor(abs / 60)).padStart(2, '0') + String(abs % 60).padStart(2, '0');
+      var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      return p.weekday + ' ' + months[+p.month - 1] + ' ' + p.day + ' ' + p.year + ' ' +
+        String(+p.hour % 24).padStart(2, '0') + ':' + p.minute + ':' + p.second + ' ' + gmt +
+        ' (' + c.timezone.replace(/_/g, ' ') + ')';
+    }};
+  }} catch (e) {{}}
+
+  // --- Language.
+  try {{
+    var origLanguage = Object.getOwnPropertyDescriptor(Navigator.prototype, 'language');
+    Object.defineProperty(Navigator.prototype, 'language', {{
+      configurable: true,
+      get: function () {{
+        var c = conf();
+        return c.language || (origLanguage && origLanguage.get ? origLanguage.get.call(this) : 'en-US');
+      }}
+    }});
+    Object.defineProperty(Navigator.prototype, 'languages', {{
+      configurable: true,
+      get: function () {{
+        var c = conf();
+        if (!c.language) return [navigator.language];
+        var base = c.language.split('-')[0];
+        return base === c.language ? [c.language] : [c.language, base];
+      }}
+    }});
+  }} catch (e) {{}}
+
+  // --- Geolocation: never the real position unless the user picked
+  // System. Block is the default; Fake reports the VPN city's
+  // coordinates. Native permission requests are also denied in Rust.
+  try {{
+    function geoError() {{
+      return {{ code: 1, message: 'User denied Geolocation',
+        PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 }};
+    }}
+    function fakePosition(c) {{
+      return {{
+        coords: {{
+          latitude: c.latitude, longitude: c.longitude, accuracy: 1000,
+          altitude: null, altitudeAccuracy: null, heading: null, speed: null
+        }},
+        timestamp: Date.now()
+      }};
+    }}
+    var origGeo = navigator.geolocation;
+    var geo = {{
+      getCurrentPosition: function (success, error) {{
+        var c = conf();
+        if (c.geolocation === 'system' && origGeo) return origGeo.getCurrentPosition(success, error);
+        if (c.geolocation === 'fake' && typeof c.latitude === 'number') {{
+          setTimeout(function () {{ success(fakePosition(c)); }}, 0);
+          return;
+        }}
+        if (error) setTimeout(function () {{ error(geoError()); }}, 0);
+      }},
+      watchPosition: function (success, error) {{
+        var c = conf();
+        if (c.geolocation === 'system' && origGeo) return origGeo.watchPosition(success, error);
+        if (c.geolocation === 'fake' && typeof c.latitude === 'number') {{
+          setTimeout(function () {{ success(fakePosition(c)); }}, 0);
+          return 0;
+        }}
+        if (error) setTimeout(function () {{ error(geoError()); }}, 0);
+        return 0;
+      }},
+      clearWatch: function (id) {{ if (origGeo) origGeo.clearWatch(id); }}
+    }};
+    Object.defineProperty(Navigator.prototype, 'geolocation', {{
+      configurable: true, get: function () {{ return geo; }}
+    }});
+  }} catch (e) {{}}
+
+  // --- Permissions + media devices: match the native deny-by-default
+  // policy so pages cannot probe camera/mic/notification state.
+  try {{
+    if (navigator.permissions && navigator.permissions.query) {{
+      var origQuery = navigator.permissions.query.bind(navigator.permissions);
+      navigator.permissions.query = function (descriptor) {{
+        var name = descriptor && descriptor.name;
+        var c = conf();
+        if (name === 'geolocation' && c.geolocation !== 'system') {{
+          return Promise.resolve({{
+            state: c.geolocation === 'fake' ? 'granted' : 'denied',
+            onchange: null, addEventListener: function () {{}},
+            removeEventListener: function () {{}}, dispatchEvent: function () {{ return false; }}
+          }});
+        }}
+        if (name === 'notifications' || name === 'camera' || name === 'microphone') {{
+          return Promise.resolve({{
+            state: 'denied', onchange: null,
+            addEventListener: function () {{}}, removeEventListener: function () {{}},
+            dispatchEvent: function () {{ return false; }}
+          }});
+        }}
+        return origQuery(descriptor);
+      }};
+    }}
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {{
+      navigator.mediaDevices.getUserMedia = function () {{
+        return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+      }};
+    }}
+  }} catch (e) {{}}
+
+  // --- WebRTC: blocked by default so no local/public IP can leak
+  // around the route. Windows also disables non-proxied UDP at the
+  // browser-args level; this covers macOS/Linux and is defense in
+  // depth everywhere.
+  try {{
+    var OrigRTC = window.RTCPeerConnection;
+    function BlockedRTC() {{
+      if (conf().blockWebrtc) {{
+        throw new DOMException('WebRTC is blocked by Muse Deck privacy isolation', 'NotAllowedError');
+      }}
+      return new (Function.prototype.bind.apply(OrigRTC, [null].concat([].slice.call(arguments))))();
+    }}
+    if (OrigRTC) {{
+      BlockedRTC.prototype = OrigRTC.prototype;
+      window.RTCPeerConnection = BlockedRTC;
+      window.webkitRTCPeerConnection = BlockedRTC;
+    }}
+  }} catch (e) {{}}
+}})();"#,
+        config = config_json(eff)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(name: &str, host: &str) -> VpnProfileMeta {
+        VpnProfileMeta {
+            id: "p1".into(),
+            name: name.into(),
+            provider: "windscribe".into(),
+            endpoint_host: host.into(),
+            endpoint_port: 443,
+            config_hash: None,
+        }
+    }
+
+    #[test]
+    fn detects_singapore_from_name_and_endpoint() {
+        assert_eq!(
+            detect_place(&profile("SG - Laksa", "sin-17.example.invalid")).unwrap().timezone,
+            "Asia/Singapore"
+        );
+        assert_eq!(
+            detect_place(&profile("My profile", "sg.example.invalid")).unwrap().timezone,
+            "Asia/Singapore"
+        );
+        // Word boundaries: "single" must not match "sin"/"sg".
+        assert!(detect_place(&profile("Single malt", "example.invalid")).is_none());
+    }
+
+    #[test]
+    fn auto_follows_vpn_profile_and_falls_back_to_utc() {
+        let settings = IsolationSettings::default();
+        let sg = profile("SG - Laksa", "sin-17.example.invalid");
+        let eff = effective(&settings, &RoutePref::Vpn, Some(&sg));
+        assert_eq!(eff.timezone.as_deref(), Some("Asia/Singapore"));
+        assert_eq!(eff.language.as_deref(), Some("en-SG"));
+        assert_eq!(eff.geolocation, "block");
+
+        let unknown = profile("Mystery", "example.invalid");
+        let eff = effective(&settings, &RoutePref::Vpn, Some(&unknown));
+        assert_eq!(eff.timezone.as_deref(), Some("UTC"));
+
+        // Direct + Auto = system values, no invented mismatch.
+        let eff = effective(&settings, &RoutePref::Direct, Some(&sg));
+        assert_eq!(eff.timezone, None);
+        assert_eq!(eff.language, None);
+    }
+
+    #[test]
+    fn custom_and_system_modes_and_fake_geo() {
+        let mut settings = IsolationSettings::default();
+        settings.timezone_mode = "custom".into();
+        settings.custom_timezone = "Australia/Sydney".into();
+        settings.language_mode = "custom".into();
+        settings.custom_language = "en-AU".into();
+        settings.geolocation = "fake".into();
+        let eff = effective(&settings, &RoutePref::Direct, None);
+        assert_eq!(eff.timezone.as_deref(), Some("Australia/Sydney"));
+        assert_eq!(eff.geolocation, "fake");
+        assert!(eff.latitude.unwrap() < -33.0);
+
+        settings.timezone_mode = "system".into();
+        settings.language_mode = "system".into();
+        let eff = effective(&settings, &RoutePref::Vpn, None);
+        assert_eq!(eff.timezone, None);
+        // Fake geo with a system timezone has no known city: block.
+        assert_eq!(eff.geolocation, "block");
+    }
+
+    #[test]
+    fn sanitizes_bad_settings() {
+        let mut settings = IsolationSettings::default();
+        settings.timezone_mode = "bogus".into();
+        settings.custom_timezone = "Mars/Olympus".into();
+        settings.custom_language = "not a language!".into();
+        settings.geolocation = "leak".into();
+        let clean = settings.sanitized();
+        assert_eq!(clean.timezone_mode, "auto");
+        assert_eq!(clean.custom_timezone, "Asia/Singapore");
+        assert_eq!(clean.custom_language, "en-SG");
+        assert_eq!(clean.geolocation, "block");
+    }
+
+    #[test]
+    fn script_carries_config_and_hooks() {
+        let settings = IsolationSettings::default();
+        let sg = profile("SG - Laksa", "sin-17.example.invalid");
+        let eff = effective(&settings, &RoutePref::Vpn, Some(&sg));
+        let script = init_script(&eff);
+        assert!(script.contains("Asia/Singapore"));
+        assert!(script.contains("en-SG"));
+        assert!(script.contains("getTimezoneOffset"));
+        assert!(script.contains("RTCPeerConnection"));
+        assert!(script.contains("geolocation"));
+        assert!(script.contains("location.reload()"));
+        // No system timezone name is embedded when spoofing.
+        assert!(!script.contains("Asia/Jakarta"));
+        let update = update_script(&eff);
+        assert!(update.contains("__museDeckIsolation"));
+        assert!(update.contains("Asia/Singapore"));
+    }
+}

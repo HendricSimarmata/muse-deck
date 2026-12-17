@@ -22,6 +22,44 @@ type RoutePref =
   | { kind: "vpn" }
   | { kind: "manual"; proxyType: string; host: string; port: number; username: string };
 
+interface IsolationSettings {
+  timezoneMode: string;
+  customTimezone: string;
+  languageMode: string;
+  customLanguage: string;
+  geolocation: string;
+  blockWebrtc: boolean;
+}
+
+interface EffectiveIsolation {
+  timezone: string | null;
+  language: string | null;
+  geolocation: string;
+  latitude: number | null;
+  longitude: number | null;
+  blockWebrtc: boolean;
+  source: string;
+}
+
+const TIMEZONES = [
+  "UTC", "Asia/Singapore", "Australia/Sydney", "Australia/Melbourne",
+  "Australia/Perth", "Australia/Brisbane", "Pacific/Auckland", "Asia/Tokyo",
+  "Asia/Seoul", "Asia/Hong_Kong", "Asia/Taipei", "Asia/Kuala_Lumpur",
+  "Asia/Jakarta", "Asia/Bangkok", "Asia/Manila", "Asia/Ho_Chi_Minh",
+  "Asia/Kolkata", "Asia/Dubai", "Europe/London", "Europe/Dublin",
+  "Europe/Paris", "Europe/Berlin", "Europe/Amsterdam", "Europe/Zurich",
+  "Europe/Stockholm", "Europe/Madrid", "Europe/Rome", "America/New_York",
+  "America/Chicago", "America/Denver", "America/Los_Angeles",
+  "America/Toronto", "America/Sao_Paulo", "Africa/Johannesburg",
+];
+
+const LANGUAGES = [
+  "en-SG", "en-AU", "en-NZ", "en-GB", "en-US", "en-CA", "en-HK", "en-MY",
+  "en-PH", "en-IN", "en-AE", "en-IE", "en-ZA", "id-ID", "ja-JP", "ko-KR",
+  "zh-TW", "th-TH", "vi-VN", "fr-FR", "de-DE", "nl-NL", "de-CH", "sv-SE",
+  "es-ES", "it-IT", "pt-BR",
+];
+
 interface Snapshot {
   accounts: Account[];
   activeAccountId: string | null;
@@ -36,6 +74,9 @@ interface Snapshot {
   warnings: string[];
   theme: string;
   version: string;
+  isolation: IsolationSettings;
+  effectiveIsolation: EffectiveIsolation;
+  zoom: number;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -331,7 +372,7 @@ function render(snap: Snapshot) {
   if (snap.profiles.length === 0) {
     const option = document.createElement("option");
     option.value = "";
-    option.textContent = "No VPN profile yet — import a .conf";
+    option.textContent = "No VPN profile yet";
     select.appendChild(option);
   }
   for (const profile of snap.profiles) {
@@ -424,6 +465,31 @@ function render(snap: Snapshot) {
   const urlText = active?.lastUrl ?? "muse.ai";
   urlPill.textContent = urlText.replace(/^https:\/\//, "");
   urlPill.title = urlText;
+
+  // Privacy isolation controls (do not fight the user while editing).
+  const iso = snap.isolation;
+  const eff = snap.effectiveIsolation;
+  const setSelect = (id: string, value: string) => {
+    const el = $<HTMLSelectElement>(id);
+    if (document.activeElement !== el) el.value = value;
+  };
+  setSelect("iso-tz-mode", iso.timezoneMode);
+  setSelect("iso-tz-custom", iso.customTimezone);
+  setSelect("iso-lang-mode", iso.languageMode);
+  setSelect("iso-lang-custom", iso.customLanguage);
+  setSelect("iso-geo", iso.geolocation);
+  const webrtc = $<HTMLInputElement>("iso-webrtc");
+  if (document.activeElement !== webrtc) webrtc.checked = iso.blockWebrtc;
+  $("iso-tz-custom").classList.toggle("hidden", iso.timezoneMode !== "custom");
+  $("iso-lang-custom").classList.toggle("hidden", iso.languageMode !== "custom");
+  const effTz = eff.timezone ?? "system timezone";
+  const effLang = eff.language ?? "system language";
+  $("privacy-summary").textContent = `· ${effTz}`;
+  $("iso-effective").textContent =
+    `Pages currently see: ${effTz} · ${effLang} · location ${eff.geolocation}` +
+    `${eff.blockWebrtc ? " · WebRTC blocked" : ""} (${eff.source}). ` +
+    "Changing a setting reloads account pages.";
+  $("zoom-reset").textContent = `${Math.round(snap.zoom * 100)}%`;
 
   // Prefill manual proxy form from saved route (never the password).
   if (snap.route.kind === "manual") {
@@ -564,6 +630,8 @@ function showDiagnostics() {
     `Accounts: ${snap?.accounts.length ?? 0} · VPN profiles: ${snap?.profiles.length ?? 0}`,
     `Encryption available: ${snap?.encryptionAvailable ? "yes" : "no"}`,
     `Shell viewport: ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x`,
+    `Isolation: tz=${snap?.effectiveIsolation.timezone ?? "system"} lang=${snap?.effectiveIsolation.language ?? "system"} geo=${snap?.effectiveIsolation.geolocation ?? "?"} webrtcBlocked=${snap?.effectiveIsolation.blockWebrtc ?? "?"} (${snap?.effectiveIsolation.source ?? "?"})`,
+    `Zoom: ${snap ? Math.round(snap.zoom * 100) : "?"}%`,
     `Public IP shown: ${snap?.publicIp ?? "unknown"}`,
     `Last message: ${snap?.message ?? "none"}`,
     ...(snap?.warnings.map((w) => `Warning: ${w}`) ?? []),
@@ -697,6 +765,86 @@ function wireEvents() {
     }
   });
 
+  // Privacy isolation controls.
+  const tzCustom = $<HTMLSelectElement>("iso-tz-custom");
+  for (const tz of TIMEZONES) {
+    const option = document.createElement("option");
+    option.value = tz;
+    option.textContent = tz.replaceAll("_", " ");
+    tzCustom.appendChild(option);
+  }
+  const langCustom = $<HTMLSelectElement>("iso-lang-custom");
+  for (const lang of LANGUAGES) {
+    const option = document.createElement("option");
+    option.value = lang;
+    option.textContent = lang;
+    langCustom.appendChild(option);
+  }
+  const applyIsolation = async () => {
+    if (!snapshot) return;
+    const settings: IsolationSettings = {
+      timezoneMode: $<HTMLSelectElement>("iso-tz-mode").value,
+      customTimezone: tzCustom.value,
+      languageMode: $<HTMLSelectElement>("iso-lang-mode").value,
+      customLanguage: langCustom.value,
+      geolocation: $<HTMLSelectElement>("iso-geo").value,
+      blockWebrtc: $<HTMLInputElement>("iso-webrtc").checked,
+    };
+    // Show/hide custom pickers immediately, before the round-trip.
+    tzCustom.classList.toggle("hidden", settings.timezoneMode !== "custom");
+    langCustom.classList.toggle("hidden", settings.languageMode !== "custom");
+    try {
+      await invoke("set_isolation", { settings });
+      toast("Privacy isolation updated — account pages reloaded.");
+    } catch (error) {
+      fail(error);
+    }
+  };
+  for (const id of ["iso-tz-mode", "iso-tz-custom", "iso-lang-mode", "iso-lang-custom", "iso-geo", "iso-webrtc"]) {
+    $(id).addEventListener("change", applyIsolation);
+  }
+
+  // Page zoom: helps the Muse composer fit in narrow windows.
+  const applyZoom = async (zoom: number) => {
+    try {
+      await invoke("set_zoom", { zoom: Math.min(1.5, Math.max(0.5, zoom)) });
+    } catch (error) {
+      fail(error);
+    }
+  };
+  $("zoom-in").addEventListener("click", () => applyZoom((snapshot?.zoom ?? 1) + 0.1));
+  $("zoom-out").addEventListener("click", () => applyZoom((snapshot?.zoom ?? 1) - 0.1));
+  $("zoom-reset").addEventListener("click", () => applyZoom(1));
+
+  // Keyboard navigation in the shell. Keys typed into the account
+  // page are handled by the account init script (Ctrl+R / F5 /
+  // Alt+arrows); the shell never receives those.
+  document.addEventListener("keydown", async (event) => {
+    const mod = event.ctrlKey || event.metaKey;
+    const target = event.target as HTMLElement;
+    const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+    if (modalOpen) return;
+    if ((mod && (event.key === "r" || event.key === "R")) || event.key === "F5") {
+      event.preventDefault();
+      try { await invoke("nav_action", { action: "reload" }); } catch (error) { fail(error); }
+    } else if (event.altKey && event.key === "ArrowLeft") {
+      event.preventDefault();
+      try { await invoke("nav_action", { action: "back" }); } catch (error) { fail(error); }
+    } else if (event.altKey && event.key === "ArrowRight") {
+      event.preventDefault();
+      try { await invoke("nav_action", { action: "forward" }); } catch (error) { fail(error); }
+    } else if (mod && !typing && (event.key === "+" || event.key === "=")) {
+      event.preventDefault();
+      applyZoom((snapshot?.zoom ?? 1) + 0.1);
+    } else if (mod && !typing && event.key === "-") {
+      event.preventDefault();
+      applyZoom((snapshot?.zoom ?? 1) - 0.1);
+    } else if (mod && !typing && event.key === "0") {
+      event.preventDefault();
+      applyZoom(1);
+    }
+  });
+
   window
     .matchMedia("(prefers-color-scheme: dark)")
     .addEventListener("change", () => {
@@ -726,6 +874,11 @@ function wireEvents() {
   };
   new ResizeObserver(sendBounds).observe(host);
   window.addEventListener("resize", sendBounds);
+  window.addEventListener("focus", sendBounds);
+  document.addEventListener("visibilitychange", sendBounds);
+  // Rust asks for a re-measure after window resize/DPI/maximize,
+  // transitions ResizeObserver can miss.
+  void listen("refit-bounds", sendBounds);
   sendBounds();
 }
 

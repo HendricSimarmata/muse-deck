@@ -66,6 +66,39 @@
       <p id="crypto-warning" class="note note-warn hidden">OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.</p>
     </section>
 
+    <section class="card privacy" aria-label="Privacy isolation">
+      <details id="privacy-box">
+        <summary>Privacy isolation <span id="privacy-summary" class="privacy-summary"></span></summary>
+        <p class="note">What account pages see as your timezone, language and location. Auto follows the VPN location, so the browser never contradicts the exit IP.</p>
+        <label class="field-label" for="iso-tz-mode">Timezone</label>
+        <select id="iso-tz-mode">
+          <option value="auto">Auto — follow VPN location</option>
+          <option value="custom">Custom…</option>
+          <option value="system">System (no spoof)</option>
+        </select>
+        <select id="iso-tz-custom" class="hidden" aria-label="Custom timezone"></select>
+        <label class="field-label" for="iso-lang-mode">Language</label>
+        <select id="iso-lang-mode">
+          <option value="auto">Auto — follow VPN location</option>
+          <option value="custom">Custom…</option>
+          <option value="system">System (no spoof)</option>
+        </select>
+        <select id="iso-lang-custom" class="hidden" aria-label="Custom language"></select>
+        <label class="field-label" for="iso-geo">Location (geolocation)</label>
+        <select id="iso-geo">
+          <option value="block">Block — never share</option>
+          <option value="fake">Fake — VPN city</option>
+          <option value="system">System — real location</option>
+        </select>
+        <label class="check-row" for="iso-webrtc">
+          <input id="iso-webrtc" type="checkbox" checked>
+          <span>Block WebRTC (stops IP leaks around the route)</span>
+        </label>
+        <p class="note" id="iso-effective"></p>
+        <p class="note">Note: each Muse account also has its own timezone stored on Muse's servers. Change that in the account's Muse settings too — this app cannot change it for you.</p>
+      </details>
+    </section>
+
     <section class="accounts" aria-label="Muse accounts">
       <div class="card-head">
         <h2>Accounts</h2>
@@ -95,6 +128,11 @@
         <button id="nav-home" class="icon-btn" aria-label="Go to muse.ai" title="Go to muse.ai"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg></button>
       </div>
       <div id="url-pill" title="">muse.ai</div>
+      <div class="zoom-ctl" aria-label="Page zoom">
+        <button id="zoom-out" class="icon-btn" aria-label="Zoom out" title="Zoom out (Ctrl+-)">−</button>
+        <button id="zoom-reset" class="zoom-label" title="Reset zoom (Ctrl+0)">100%</button>
+        <button id="zoom-in" class="icon-btn" aria-label="Zoom in" title="Zoom in (Ctrl++)">+</button>
+      </div>
       <button id="ip-chip" class="ip-chip" title="Click to re-check the public IP">IP: …</button>
     </div>
     <div id="banner" class="hidden" role="alert"></div>
