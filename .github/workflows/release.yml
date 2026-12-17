@@ -85,6 +85,9 @@ jobs:
           # Artifacts keep their bundle-type subdirectories; flatten first.
           find . -mindepth 2 -type f -exec mv -t . {} +
           find . -mindepth 1 -type d -empty -delete
+          # GitHub turns spaces in asset names into dots; rename first so
+          # SHA256SUMS.txt matches the published file names.
+          for f in *" "*; do [ -e "$f" ] && mv "$f" "${f// /.}"; done
           ls -la
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt

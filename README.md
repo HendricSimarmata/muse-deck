@@ -32,9 +32,9 @@ Grab the installer for your OS from the [latest release](https://github.com/mocc
 
 | OS | File |
 | --- | --- |
-| Windows 10/11 x64 | `MuseDeck_<version>_x64-setup.exe` (or the `.msi`) |
-| macOS 14+ (Apple Silicon & Intel) | `MuseDeck_<version>_aarch64.dmg` / `MuseDeck_<version>_x64.dmg` |
-| Linux x64 | `MuseDeck_<version>_amd64.AppImage` or `.deb` |
+| Windows 10/11 x64 | `Muse.Deck_<version>_x64-setup.exe` (~5 MB, or the `.msi`) |
+| macOS 14+ (Apple Silicon & Intel) | `Muse.Deck_<version>_aarch64.dmg` / `Muse.Deck_<version>_x64.dmg` (~6 MB) |
+| Linux x64 | `Muse.Deck_<version>_amd64.deb` (~7 MB) or `.AppImage` (~90 MB, bundles WebKitGTK) |
 
 Verify your download against `SHA256SUMS.txt` in the same release:
 
