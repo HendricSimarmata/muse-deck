@@ -249,7 +249,6 @@ fn create_account_webview(
         .unwrap_or_else(|| Url::parse(HOME_URL).unwrap());
 
     let account_id = account.id.clone();
-    let app_nav = app.clone();
     let app_popup = app.clone();
     let app_download = app.clone();
     let app_load = app.clone();
