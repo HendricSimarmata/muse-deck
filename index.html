@@ -26,6 +26,11 @@
       <p id="route-ip" class="route-ip"></p>
       <p id="route-message" class="route-message"></p>
 
+      <div id="route-actions" class="row-gap hidden">
+        <button id="route-retry" class="btn btn-primary">Try again</button>
+        <button id="route-direct" class="btn btn-secondary">Use Direct</button>
+      </div>
+
       <div class="switch-row">
         <label for="vpn-switch"><strong>VPN</strong><small>One click. Every account's IP changes.</small></label>
         <button id="vpn-switch" class="switch" role="switch" aria-checked="false" aria-label="Turn VPN on or off"><span class="thumb"></span></button>
@@ -38,11 +43,6 @@
         <button id="profile-help" class="btn btn-ghost">How to get a .conf</button>
       </div>
       <ul id="profile-list" class="profile-list"></ul>
-
-      <div id="route-actions" class="row-gap hidden">
-        <button id="route-retry" class="btn btn-primary">Try again</button>
-        <button id="route-direct" class="btn btn-secondary">Use Direct</button>
-      </div>
 
       <details id="manual-box">
         <summary>Or use a manual proxy</summary>

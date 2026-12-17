@@ -7,7 +7,10 @@
 │  Shell webview (local UI: sidebar + route card) — only IPC-capable view │
 │  Account child webviews (muse.ai) — no Tauri IPC capability at all   │
 │    isolation: profile_identifier (Windows/macOS) / data_directory (Linux)│
-│    proxy: WebviewBuilder::proxy_url, set at creation time               │
+│    proxy: one fixed local SOCKS5 forwarder (accounts + auth popups;    │
+│           shell too on Windows), set once at creation                   │
+│  Forwarder (forwarder.rs): Blocked / Direct / SOCKS5 upstream /         │
+│           HTTP CONNECT upstream; switching aborts live connections      │
 │  Store: state.json (metadata) + vault.json (AES-256-GCM, key in OS      │
 │         keychain via `keyring`; plaintext fallback is flagged loudly)   │
 │  Route state machine (route.rs) + serialized, generation-checked apply  │
@@ -31,35 +34,58 @@ Key modules (`src-tauri/src/`):
 - `tunnel.rs` — sidecar lifecycle; runtime config written 0600 and deleted
   on stop; waits for `/readyz` (real pong through the tunnel).
 - `ip.rs` — public-IP probing direct or through a proxy (ureq).
+- `forwarder.rs` — local SOCKS5 server with a switchable upstream
+  (Blocked/Direct/SOCKS5/HTTP). Domains are forwarded unresolved in
+  upstream modes (no local DNS leak); UDP ASSOCIATE is refused.
 - `lib.rs` — window/webview management, commands, route application,
   tunnel monitor, navigation/download/permission policy.
 
-## Why recreating webviews on toggle
+## Why a local forwarder (the 0x8007139F lesson)
 
 Tauri/wry sets a webview's proxy at creation time; there is no supported
-dynamic proxy switch. So a route change destroys account webviews and
-recreates them with the new proxy. Profiles are persistent, so logins
-survive; the last URL per account is restored. This also gives a clean
-fail-closed block: while no account webview exists, no account traffic
-can flow on any route.
+dynamic proxy switch. The first design destroyed account webviews on
+every toggle and recreated them with the new proxy. On Windows that
+failed in the field: WebView2 rejects a webview whose environment
+options differ from the browser process already serving the shared user
+data folder (`ERROR_INVALID_STATE`, 0x8007139F), and `--proxy-server`
+is a browser argument. The shell webview (no proxy) kept the shared
+folder alive, so the first VPN account webview (with proxy) could not
+be created — "VPN connected" but the account page never appeared.
+
+Fix: account and auth-popup webviews are created exactly once with
+the same fixed proxy — a local SOCKS5 forwarder on 127.0.0.1 — and on
+Windows the shell webview uses that same proxy plus identical
+additional browser args
+(including `--disable-quic` and
+`--webrtc-ip-handling-policy=disable_non_proxied_udp`, so UDP cannot
+bypass the route). Route changes only flip the forwarder's upstream.
+Webviews are never recreated for a route change, so the mismatched-
+options state cannot occur. Chromium implicitly bypasses the proxy for
+`*.localhost`, so Tauri IPC (`http://ipc.localhost`) is unaffected.
+Off Windows the shell stays proxy-free: account data stores are
+separate (no shared-environment conflict) and WebKitGTK would
+otherwise route the local shell page itself through the forwarder.
 
 ## Route change sequence (fail-closed)
 
 1. Persist the desired route (startup must restore and block on it).
-2. Phase → Connecting; destroy account webviews (block).
+2. Phase → Connecting; forwarder → Blocked (all connections refused,
+   live ones aborted); account pages hidden.
 3. VPN: probe direct IP baseline → start wireproxy → wait `/readyz` →
-   probe public IP through the SOCKS5 → IP must differ from direct.
-   Manual proxy: probe through the proxy, same proof.
+   probe public IP through the tunnel SOCKS5 → IP must differ from
+   direct. Manual proxy: probe through the proxy, same proof.
    Direct: stop tunnel, probe direct IP.
-4. Success → phase Connected/Off, recreate account webviews behind the
-   verified proxy. Failure → phase Failed, webviews stay destroyed,
+4. Success → phase Connected/Off, forwarder upstream flips to the
+   verified route, active account page shows, open pages reload.
+   Failure → phase Failed, forwarder stays Blocked, pages stay hidden,
    plain-language reason, Retry / Use Direct actions.
 5. Monitor thread checks tunnel health every 2s; 3 consecutive failures
-   → destroy webviews, phase Failed, banner. Drafts in pages are lost on
-   tunnel death by design — leaking would be worse; the banner says why.
+   → forwarder Blocked, pages hidden, phase Failed, banner. Nothing
+   silently falls back to the real IP.
 
 Rapid toggles are serialized on a lock and generation-checked: a
-superseded attempt stops its tunnel and never unblocks traffic.
+superseded attempt stops its tunnel and never unblocks traffic. The
+forwarder also aborts connections whose dial raced a mode switch.
 
 ## Webview policy
 
@@ -80,7 +106,10 @@ superseded attempt stops its tunnel and never unblocks traffic.
 - Private keys exist only in: the user's `.conf`, the encrypted vault,
   the wireproxy runtime config (0600, deleted on stop), and Rust memory.
   Never in the frontend, logs, or git.
-- SOCKS5 and health endpoints bind `127.0.0.1` on random ports.
+- SOCKS5 (forwarder, wireproxy) and health endpoints bind `127.0.0.1`
+  on random ports. The forwarder accepts no-auth SOCKS5 from localhost
+  only; other local processes could use it while a route is active,
+  which is the same trust boundary as any local proxy.
 - wireproxy is pinned (v1.1.3) and SHA-256-verified in
   `scripts/fetch-wireproxy.mjs`; the binary is gitignored and bundled as
   a Tauri sidecar (`externalBin`).
@@ -98,8 +127,8 @@ superseded attempt stops its tunnel and never unblocks traffic.
 
 ## Known limits
 
-- Manual proxy authentication may be ignored by some system webviews
-  (WebView2/WKWebView proxy auth support is limited); the UI warns.
+- Manual proxy authentication is handled by the forwarder (SOCKS5
+  user/pass and HTTP Basic), not the webview, so it works uniformly.
 - Google sign-in inside webviews is not guaranteed by Google; email
   sign-in is the fallback.
 - Installers are unsigned in v0.1.

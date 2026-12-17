@@ -226,18 +226,33 @@ summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--accen
 #modal-backdrop {
   position: fixed; inset: 0; background: rgba(0,0,0,0.4);
   display: grid; place-items: center; z-index: 50;
+  padding: 16px;
 }
+/* The modal is a flex column capped at the viewport height: the body
+   scrolls on its own and the action footer is always visible, even in
+   a small window with a long provider guide. */
 #modal {
-  width: min(440px, calc(100vw - 48px));
+  width: min(440px, 92vw);
+  max-height: calc(100dvh - 32px);
+  display: flex; flex-direction: column;
   background: var(--surface); border-radius: 24px; padding: 24px;
   box-shadow: var(--shadow-float);
 }
-#modal h3 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin-bottom: 10px; }
-#modal-body { font-size: 15px; color: var(--ink-2); display: flex; flex-direction: column; gap: 8px; }
+#modal h3 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin-bottom: 10px; flex: none; }
+#modal-body {
+  font-size: 15px; color: var(--ink-2);
+  display: flex; flex-direction: column; gap: 8px;
+  overflow-y: auto; min-height: 0; overscroll-behavior: contain;
+  scrollbar-width: thin; padding-right: 4px;
+}
 #modal-body ol { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
 #modal-body a { color: var(--accent-link); }
-#modal-input { margin-top: 14px; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+#modal-input { margin-top: 14px; flex: none; }
+.modal-actions {
+  display: flex; justify-content: flex-end; gap: 8px;
+  margin-top: 16px; padding-top: 16px; flex: none;
+  border-top: 1px solid var(--hairline);
+}
 /* Toast lives over the sidebar: the native account webview covers the
    right pane and would hide a centered toast. */
 #toast {
@@ -266,7 +281,7 @@ summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--accen
 }
 
 /* ---------- provider guide ---------- */
-#modal.wide { width: min(560px, calc(100vw - 48px)); max-height: calc(100vh - 64px); overflow-y: auto; }
+#modal.wide { width: min(560px, 92vw); }
 .provider-note { font-size: 13px; color: var(--ink-2); }
 .badge {
   display: inline-block; padding: 2px 8px; border-radius: 980px;

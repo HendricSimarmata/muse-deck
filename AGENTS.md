@@ -8,8 +8,16 @@ Everything in this repo is English: UI, docs, code comments, commits.
 - The VPN route is **global** for the whole app, never per account.
   Do not change this without the owner's decision.
 - Fail-closed must not be weakened: while a VPN/manual route is desired
-  but its public IP is not proven changed, account webviews must not
-  exist/load. "Connected" only after tunnel health + IP proof.
+  but its public IP is not proven changed, the local forwarder
+  (`src-tauri/src/forwarder.rs`) must stay in Blocked mode and account
+  pages hidden. "Connected" only after tunnel health + IP proof.
+- Never recreate account webviews to change the route. On Windows,
+  never give any webview (shell, account, auth popup) a different proxy
+  or browser args than the others: WebView2 rejects mismatched
+  environment options in the shared user data folder with 0x8007139F.
+  Route changes flip the forwarder upstream only. (Off Windows the
+  shell stays proxy-free: data stores are separate and WebKitGTK would
+  proxy the local shell page itself.)
 - Private keys / `.conf` contents / proxy passwords never reach the
   frontend, logs, or git. `src-tauri/src/wgconf.rs` is the only config
   entry point; do not loosen its whitelist.

@@ -41,6 +41,8 @@ interface Snapshot {
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 let snapshot: Snapshot | null = null;
+let connectingSince: number | null = null;
+let connectingTimer: number | undefined;
 let manualType = "socks5";
 let toastTimer: number | undefined;
 
@@ -213,6 +215,25 @@ function render(snap: Snapshot) {
   banner.classList.add("hidden");
   banner.classList.remove("fail");
   routeActions.classList.add("hidden");
+
+  // Never leave "Connecting…" without an exit: if it runs long, surface
+  // Try again / Use Direct even before the backend gives up.
+  if (snap.phase === "connecting") {
+    if (connectingSince === null) {
+      connectingSince = Date.now();
+      window.clearTimeout(connectingTimer);
+      connectingTimer = window.setTimeout(() => {
+        if (snapshot) render(snapshot);
+      }, 46000);
+    }
+  } else {
+    connectingSince = null;
+    window.clearTimeout(connectingTimer);
+  }
+  const connectingTooLong =
+    snap.phase === "connecting" &&
+    connectingSince !== null &&
+    Date.now() - connectingSince > 45000;
   message.classList.remove("fail");
   message.textContent = snap.message ?? "";
 
@@ -231,6 +252,11 @@ function render(snap: Snapshot) {
     placeholderTitle.textContent = "Connecting…";
     placeholderText.textContent =
       "Account pages are paused so nothing can leak on your real IP. They reload automatically once the new IP is proven.";
+    if (connectingTooLong) {
+      routeActions.classList.remove("hidden");
+      message.textContent =
+        "This is taking longer than usual. You can keep waiting, try again, or switch to Direct.";
+    }
   } else if (snap.phase === "connected") {
     dot.className = "dot dot-on";
     status.textContent = snap.route.kind === "manual" ? "Proxy connected" : "VPN connected";
@@ -255,6 +281,11 @@ function render(snap: Snapshot) {
     placeholderTitle.textContent = "Traffic blocked";
     placeholderText.textContent =
       "The VPN/proxy route could not be verified, so account pages stay closed instead of loading on your real IP. Try again, pick another profile, or switch to Direct.";
+  }
+
+  // Any visible route error gets a working exit, whatever the phase.
+  if (snap.message && snap.phase !== "connecting") {
+    routeActions.classList.remove("hidden");
   }
 
   $("ip-chip").textContent = snap.publicIp ? `IP: ${snap.publicIp}` : "IP: …";

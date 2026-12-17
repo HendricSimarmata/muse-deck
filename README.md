@@ -26,6 +26,13 @@ It is a native Rust app (Tauri 2 + your OS webview), so the installer is a few m
 - **Manual proxy too** — SOCKS5/HTTP proxy route, or plain Direct, with the same fail-closed verification.
 - **Lightweight** — Rust core, system webview, no bundled Chromium. Dark/light/auto themes, plain-language UI.
 
+## What's new in 0.1.2
+
+- **Fixed: turning the VPN on could leave the account page stuck on "Preparing your account…" forever** (Windows error `0x8007139F`). Account webviews are no longer recreated when the route changes — account pages now use one fixed local forwarder, and toggling the VPN just flips where that forwarder sends traffic. Pages reload in place; logins survive.
+- **Fixed: the import dialog could be cut off** in small windows. Dialogs now cap at the viewport height, scroll their body, and always keep their buttons visible.
+- Route errors always come with a working **Try again / Use Direct** exit, and a long "Connecting…" surfaces those actions instead of freezing.
+- QUIC/WebRTC UDP is disabled on Windows so account traffic cannot bypass the route.
+
 ## What's new in 0.1.1
 
 - **Fixed: dialogs could be covered by the account page** (import, add/rename/delete account) and their buttons were unclickable on Windows. Account views now hide while a dialog is open and come back when it closes.
@@ -97,15 +104,16 @@ OpenVPN (`.ovpn`) is a different format and a different engine; Muse Deck does n
 ┌──────────────────────── Muse Deck (Rust / Tauri) ───────────────────────┐
 │  Shell webview (sidebar, VPN card) — the only webview with IPC access    │
 │  Account webviews (muse.ai) — isolated profiles, zero IPC access     │
-│      all account webviews share one global route:                       │
-│        Direct ────────────────► your normal connection                  │
-│        VPN ─► SOCKS5 127.0.0.1 ─► wireproxy (userspace WireGuard) ─► 🌐 │
-│        Manual proxy ──────────► your SOCKS5/HTTP proxy                  │
+│      account pages use one fixed local SOCKS5 forwarder; the route     │
+│      switch flips its upstream, webviews are never recreated:           │
+│        Direct ─► forwarder ─────────────► your normal connection       │
+│        VPN ────► forwarder ─► wireproxy (userspace WireGuard) ─► 🌐     │
+│        Manual ─► forwarder ─────────────► your SOCKS5/HTTP proxy       │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
 - The tunnel engine is [wireproxy](https://github.com/windtf/wireproxy) (ISC-licensed, userspace WireGuard), pinned to a specific version and SHA-256-verified at build time, bundled as a sidecar. It binds SOCKS5 to `127.0.0.1` on a random port — nothing is exposed to your network.
-- Toggling the route destroys account webviews first (traffic blocked), brings the tunnel up, waits for its health check, probes the public IP **through** the tunnel, and only then recreates account webviews behind the proxy. If anything fails, pages stay blocked with a plain-language reason.
+- Toggling the route first sets the forwarder to **Blocked** (every connection refused, live connections aborted, pages hidden), brings the tunnel up, waits for its health check, and probes the public IP **through** the tunnel. Only after the IP is proven changed does the forwarder switch upstream and pages reload. If anything fails, pages stay blocked with a plain-language reason and a Try again / Use Direct exit. Domain names are forwarded unresolved through the VPN/manual proxy, so DNS does not leak locally; UDP/QUIC is refused/disabled so it cannot bypass the route.
 - Imported configs are parsed strictly (attribute whitelist; script/routing keys like `PostUp` are rejected) and stored AES-256-GCM-encrypted with a key in your OS keychain. The private key never reaches the frontend, logs, or this repo.
 - Public-IP checks go to small echo services (api.ipify.org and fallbacks), never to muse.ai.
 
@@ -146,7 +154,7 @@ No. Only Muse Deck's own traffic goes through the tunnel. Browsers and other app
 No — one global switch for the whole app, by design. Every account shares the exit IP; switching accounts never changes it.
 
 **What happens if the VPN drops mid-session?**
-Account pages are blocked immediately (fail-closed) with a banner explaining why. Reconnect or switch to Direct; nothing silently falls back to your real IP.
+Account traffic is blocked immediately (fail-closed) with a banner explaining why. Reconnect or switch to Direct; nothing silently falls back to your real IP.
 
 **My network blocks UDP. Will it work?**
 WireGuard runs over UDP. If your network blocks UDP entirely, the tunnel will fail to connect and the app will say so while keeping traffic blocked. Try a config on port 443 (Windscribe offers this), another network, or the manual proxy route.

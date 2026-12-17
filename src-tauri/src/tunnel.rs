@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 pub struct Tunnel {
     child: Child,
+    #[allow(dead_code)] // kept for diagnostics
     pub socks_port: u16,
     pub health_port: u16,
     config_path: PathBuf,

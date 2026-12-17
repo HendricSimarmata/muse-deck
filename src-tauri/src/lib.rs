@@ -1,9 +1,11 @@
+mod forwarder;
 mod ip;
 mod route;
 mod store;
 mod tunnel;
 mod wgconf;
 
+use forwarder::{Forwarder, Upstream};
 use route::{Event, Phase, RouteMachine, RoutePref};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -17,6 +19,16 @@ use tauri_plugin_dialog::DialogExt;
 const HOME_URL: &str = "https://muse.ai/";
 const SIDEBAR_WIDTH: f64 = 320.0;
 const TOPBAR_HEIGHT: f64 = 53.0;
+/// Browser arguments for every webview on Windows. They must be identical
+/// for the shell, account, and auth webviews: WebView2 rejects a webview
+/// whose environment options differ from the browser process serving the
+/// shared user data folder (ERROR_INVALID_STATE, 0x8007139F). The first
+/// flags repeat wry's defaults (setting additional args replaces them);
+/// `--disable-quic` keeps account traffic on TCP through the SOCKS5
+/// forwarder instead of UDP/QUIC, which cannot use the route.
+#[cfg(target_os = "windows")]
+const WINDOWS_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-quic --webrtc-ip-handling-policy=disable_non_proxied_udp";
 
 #[derive(Clone, Copy)]
 struct Bounds {
@@ -47,7 +59,7 @@ struct AppState {
     message: Mutex<Option<String>>,
     route_lock: Arc<Mutex<()>>,
     generation: AtomicU64,
-    current_proxy: Mutex<Option<Url>>,
+    forwarder: Arc<Forwarder>,
     /// True while a shell modal is open. Account webviews are native and
     /// layered above the shell, so they must stay hidden then or they
     /// cover the modal and swallow its clicks.
@@ -149,6 +161,7 @@ fn account_label(account_id: &str) -> String {
     format!("account-{account_id}")
 }
 
+#[allow(dead_code)] // used on Windows/macOS profile removal
 fn profile_bytes(account: &Account) -> [u8; 16] {
     uuid::Uuid::parse_str(&account.profile_id)
         .map(|u| *u.as_bytes())
@@ -235,12 +248,11 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Build one account webview with the given proxy (None = direct).
-fn create_account_webview(
-    app: &AppHandle,
-    account: &Account,
-    proxy: Option<Url>,
-) -> Result<(), String> {
+/// Build one account webview. Created exactly once per account with the
+/// fixed local forwarder as its proxy; route changes flip the
+/// forwarder's upstream instead of recreating webviews (recreating with
+/// a different proxy is what made WebView2 fail with 0x8007139F).
+fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
     let state = app.state::<AppState>();
     let window = app
         .get_window("main")
@@ -261,7 +273,6 @@ fn create_account_webview(
     let app_download = app.clone();
     let app_load = app.clone();
     let popup_account = account.clone();
-    let popup_proxy = proxy.clone();
 
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(start_url))
         .user_agent(user_agent())
@@ -319,8 +330,18 @@ fn create_account_webview(
                 let store = state.store.lock().unwrap();
                 window_builder = window_builder.data_directory(store.account_data_dir(&popup_account.id));
             }
-            if let Some(proxy_url) = &popup_proxy {
-                window_builder = window_builder.proxy_url(proxy_url.clone());
+            // Same fixed forwarder proxy + browser args as every other
+            // webview, so WebView2 environment options always match.
+            let forwarder_url = app_popup
+                .state::<AppState>()
+                .forwarder
+                .proxy_url();
+            if let Ok(proxy_url) = Url::parse(&forwarder_url) {
+                window_builder = window_builder.proxy_url(proxy_url);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                window_builder = window_builder.additional_browser_args(WINDOWS_BROWSER_ARGS);
             }
             match window_builder.build() {
                 Ok(window) => NewWindowResponse::Create { window },
@@ -368,8 +389,13 @@ fn create_account_webview(
         let store = state.store.lock().unwrap();
         builder = apply_profile(builder, &store, account);
     }
-    if let Some(proxy_url) = proxy {
+    let forwarder_url = state.forwarder.proxy_url();
+    if let Ok(proxy_url) = Url::parse(&forwarder_url) {
         builder = builder.proxy_url(proxy_url);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(WINDOWS_BROWSER_ARGS);
     }
 
     let bounds = *state.bounds.lock().unwrap();
@@ -386,7 +412,8 @@ fn create_account_webview(
         store.state.active_account_id.clone()
     };
     let modal_open = *state.modal_open.lock().unwrap();
-    if modal_open || active_id.as_deref() != Some(account.id.as_str()) {
+    let traffic_allowed = state.machine.lock().unwrap().traffic_allowed();
+    if modal_open || !traffic_allowed || active_id.as_deref() != Some(account.id.as_str()) {
         let _ = webview.hide();
     } else {
         let _ = webview.set_focus();
@@ -394,21 +421,29 @@ fn create_account_webview(
     Ok(())
 }
 
-fn create_all_account_webviews(app: &AppHandle, proxy: Option<Url>) -> Result<(), String> {
+/// Make sure every account has its (single, permanent) webview.
+/// Returns the labels that already existed, so callers can reload those
+/// after a route change without double-loading fresh ones.
+fn ensure_account_webviews(app: &AppHandle) -> Result<Vec<String>, String> {
     let accounts = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         store.state.accounts.clone()
     };
+    let mut existing = Vec::new();
     for account in &accounts {
-        create_account_webview(app, account, proxy.clone())?;
+        if app.get_webview(&account_label(&account.id)).is_some() {
+            existing.push(account_label(&account.id));
+        } else {
+            create_account_webview(app, account)?;
+        }
     }
-    Ok(())
+    Ok(existing)
 }
 
-/// Close every account webview. This is the fail-closed block: while no
-/// account webview exists, no account traffic can leak on any route.
-fn destroy_account_webviews(app: &AppHandle) {
+/// Hide every account webview. Combined with the forwarder in Blocked
+/// mode this is the fail-closed state: pages neither show nor load.
+fn hide_account_webviews(app: &AppHandle) {
     let accounts = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -420,13 +455,44 @@ fn destroy_account_webviews(app: &AppHandle) {
                 if navigation_allowed(&url) {
                     let state = app.state::<AppState>();
                     let mut store = state.store.lock().unwrap();
-                    if let Some(stored) = store.state.accounts.iter_mut().find(|a| a.id == account.id) {
+                    if let Some(stored) =
+                        store.state.accounts.iter_mut().find(|a| a.id == account.id)
+                    {
                         stored.last_url = Some(url.to_string());
                     }
                     let _ = store.save_state();
                 }
             }
-            let _ = webview.close();
+            let _ = webview.hide();
+        }
+    }
+}
+
+/// Show the active account webview if traffic is allowed and no modal is
+/// open; hide all others.
+fn show_active_account_webview(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let modal_open = *state.modal_open.lock().unwrap();
+    let traffic_allowed = state.machine.lock().unwrap().traffic_allowed();
+    let bounds = *state.bounds.lock().unwrap();
+    let (accounts, active_id) = {
+        let store = state.store.lock().unwrap();
+        (
+            store.state.accounts.clone(),
+            store.state.active_account_id.clone(),
+        )
+    };
+    for account in &accounts {
+        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
+            if traffic_allowed && !modal_open && active_id.as_deref() == Some(account.id.as_str())
+            {
+                let _ = webview.set_position(LogicalPosition::new(bounds.x, bounds.y));
+                let _ = webview.set_size(LogicalSize::new(bounds.width, bounds.height));
+                let _ = webview.show();
+                let _ = webview.set_focus();
+            } else {
+                let _ = webview.hide();
+            }
         }
     }
 }
@@ -465,10 +531,13 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
     set_message(app, None);
     emit_state(app);
 
-    // Block first: no account webview may load on the old route.
-    destroy_account_webviews(app);
+    // Block first: the forwarder rejects everything and aborts live
+    // connections, and account pages hide. Webviews themselves are
+    // never destroyed for a route change.
+    state.forwarder.set_mode(Upstream::Blocked);
+    hide_account_webviews(app);
 
-    let result: Result<(Option<Url>, Option<String>), String> = (|| {
+    let result: Result<(Upstream, Option<String>), String> = (|| {
         match &pref {
             RoutePref::Direct => {
                 if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
@@ -478,7 +547,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 if let Some(ip) = &direct {
                     *state.direct_ip.lock().unwrap() = Some(ip.clone());
                 }
-                Ok((None, direct))
+                Ok((Upstream::Direct, direct))
             }
             RoutePref::Vpn => {
                 let (profile_id, conf_text) = {
@@ -533,8 +602,15 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                     ));
                 }
                 *state.tunnel.lock().unwrap() = Some(tunnel);
-                let url = Url::parse(&proxy_url).map_err(|e| e.to_string())?;
-                Ok((Some(url), Some(route_ip)))
+                Ok((
+                    Upstream::Socks5 {
+                        host: "127.0.0.1".to_string(),
+                        port: socks_port,
+                        username: String::new(),
+                        password: String::new(),
+                    },
+                    Some(route_ip),
+                ))
             }
             RoutePref::Manual {
                 proxy_type,
@@ -573,8 +649,22 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                         "The public IP did not change ({route_ip}) through this proxy. Account traffic stays blocked."
                     ));
                 }
-                let url = Url::parse(&proxy_url).map_err(|e| e.to_string())?;
-                Ok((Some(url), Some(route_ip)))
+                let upstream = if proxy_type == "http" {
+                    Upstream::Http {
+                        host: host.clone(),
+                        port: *port,
+                        username: username.clone(),
+                        password: password.clone(),
+                    }
+                } else {
+                    Upstream::Socks5 {
+                        host: host.clone(),
+                        port: *port,
+                        username: username.clone(),
+                        password: password.clone(),
+                    }
+                };
+                Ok((upstream, Some(route_ip)))
             }
         }
     })();
@@ -585,8 +675,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
     }
 
     match result {
-        Ok((proxy, public_ip)) => {
-            *state.current_proxy.lock().unwrap() = proxy.clone();
+        Ok((upstream, public_ip)) => {
             *state.public_ip.lock().unwrap() = public_ip;
             if pref.is_direct() {
                 set_phase(app, Event::DirectReady);
@@ -594,14 +683,34 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 set_phase(app, Event::Verified);
             }
             set_message(app, None);
-            emit_state(app);
-            if let Err(e) = create_all_account_webviews(app, proxy) {
-                set_message(app, Some(e));
+            // Flip the forwarder to the verified upstream, make sure the
+            // permanent account webviews exist, show the active one, and
+            // reload pages that were open on the old route.
+            state.forwarder.set_mode(upstream);
+            match ensure_account_webviews(app) {
+                Ok(existing_labels) => {
+                    show_active_account_webview(app);
+                    for label in existing_labels {
+                        if let Some(webview) = app.get_webview(&label) {
+                            let _ = webview.reload();
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Never leave a half-open state: block again and
+                    // surface Retry / Use Direct in the UI.
+                    state.forwarder.set_mode(Upstream::Blocked);
+                    hide_account_webviews(app);
+                    set_phase(app, Event::Failed);
+                    set_message(app, Some(e));
+                }
             }
             emit_state(app);
         }
         Err(message) if message == "__superseded__" => {}
         Err(message) => {
+            state.forwarder.set_mode(Upstream::Blocked);
+            hide_account_webviews(app);
             set_phase(app, Event::Failed);
             set_message(app, Some(message));
             emit_state(app);
@@ -666,7 +775,7 @@ async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
     let (phase, proxy) = {
         let state = app.state::<AppState>();
         let phase = state.machine.lock().unwrap().phase;
-        let proxy = state.current_proxy.lock().unwrap().clone();
+        let proxy = state.forwarder.proxy_url();
         (phase, proxy)
     };
     let app_clone = app.clone();
@@ -674,10 +783,8 @@ async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
         let state = app_clone.state::<AppState>();
         match phase {
             Phase::Connected => {
-                if let Some(proxy) = proxy {
-                    if let Ok(ip) = ip::probe_public_ip(Some(proxy.as_str())) {
-                        *state.public_ip.lock().unwrap() = Some(ip);
-                    }
+                if let Ok(ip) = ip::probe_public_ip(Some(proxy.as_str())) {
+                    *state.public_ip.lock().unwrap() = Some(ip);
                 }
             }
             Phase::Off => {
@@ -709,14 +816,10 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
         store.save_state()?;
         account
     };
-    let (allowed, proxy) = {
-        let state = app.state::<AppState>();
-        let allowed = state.machine.lock().unwrap().traffic_allowed();
-        let proxy = state.current_proxy.lock().unwrap().clone();
-        (allowed, proxy)
-    };
-    if allowed {
-        // Hide others, create the new one visible.
+    // Create the permanent webview now; it stays hidden while the route
+    // is blocked/connecting or a modal is open, and loads through the
+    // forwarder once traffic is allowed.
+    {
         let accounts = {
             let state = app.state::<AppState>();
             let store = state.store.lock().unwrap();
@@ -729,8 +832,9 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
                 }
             }
         }
-        create_account_webview(&app, &account, proxy)?;
     }
+    create_account_webview(&app, &account)?;
+    show_active_account_webview(&app);
     emit_state(&app);
     Ok(snapshot(&app))
 }
@@ -747,20 +851,12 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         store.save_state()?;
         store.state.accounts.clone()
     };
-    let modal_open = *app.state::<AppState>().modal_open.lock().unwrap();
-    for account in &accounts {
-        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
-            if account.id == account_id && !modal_open {
-                let bounds = *app.state::<AppState>().bounds.lock().unwrap();
-                let _ = webview.set_position(LogicalPosition::new(bounds.x, bounds.y));
-                let _ = webview.set_size(LogicalSize::new(bounds.width, bounds.height));
-                let _ = webview.show();
-                let _ = webview.set_focus();
-            } else {
-                let _ = webview.hide();
-            }
-        }
+    // The permanent webview should already exist; create it if an
+    // earlier attempt failed, so switching doubles as a retry.
+    if let Some(account) = accounts.iter().find(|a| a.id == account_id) {
+        create_account_webview(&app, account)?;
     }
+    show_active_account_webview(&app);
     emit_state(&app);
     Ok(snapshot(&app))
 }
@@ -799,6 +895,8 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
     if let Some(webview) = app.get_webview(&account_label(&account_id)) {
         let _ = webview.close();
     }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = &removed;
     // Delete the isolated browser profile data.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
@@ -825,28 +923,12 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
 /// active account when it closes.
 #[tauri::command]
 async fn set_modal_open(app: AppHandle, open: bool) -> Result<(), String> {
-    let (accounts, active_id, bounds) = {
+    {
         let state = app.state::<AppState>();
         *state.modal_open.lock().unwrap() = open;
-        let bounds = *state.bounds.lock().unwrap();
-        let store = state.store.lock().unwrap();
-        (
-            store.state.accounts.clone(),
-            store.state.active_account_id.clone(),
-            bounds,
-        )
-    };
-    for account in &accounts {
-        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
-            if !open && active_id.as_deref() == Some(account.id.as_str()) {
-                let _ = webview.set_position(LogicalPosition::new(bounds.x, bounds.y));
-                let _ = webview.set_size(LogicalSize::new(bounds.width, bounds.height));
-                let _ = webview.show();
-            } else {
-                let _ = webview.hide();
-            }
-        }
     }
+    // show_active respects both modal state and route phase.
+    show_active_account_webview(&app);
     Ok(())
 }
 
@@ -880,6 +962,16 @@ fn import_profile_inner(
         );
     }
     emit_state(app);
+    let route_is_vpn = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        matches!(store.state.route, RoutePref::Vpn)
+    };
+    if route_is_vpn {
+        // The imported profile is now selected; reconnect through it
+        // instead of silently staying on the previous tunnel.
+        request_route(app.clone(), RoutePref::Vpn);
+    }
     Ok(snapshot(app))
 }
 
@@ -940,18 +1032,26 @@ async fn rename_profile(app: AppHandle, profile_id: String, name: String) -> Res
 
 #[tauri::command]
 async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
-    {
+    let reapply_vpn = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
+        let was_selected =
+            store.state.selected_profile_id.as_deref() == Some(profile_id.as_str());
+        let route_is_vpn = matches!(store.state.route, RoutePref::Vpn);
         store.state.profiles.retain(|p| p.id != profile_id);
-        if store.state.selected_profile_id.as_deref() == Some(profile_id.as_str()) {
+        if was_selected {
             store.state.selected_profile_id =
                 store.state.profiles.first().map(|p| p.id.clone());
         }
         store.vault_remove(&profile_id)?;
         store.save_state()?;
-    }
+        was_selected && route_is_vpn
+    };
     emit_state(&app);
+    if reapply_vpn {
+        // Never keep a tunnel running on a deleted profile.
+        request_route(app.clone(), RoutePref::Vpn);
+    }
     Ok(snapshot(&app))
 }
 
@@ -1016,17 +1116,33 @@ async fn set_view_bounds(
 
 #[tauri::command]
 async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
-    let active_id = {
+    let (active_account, traffic_allowed) = {
         let state = app.state::<AppState>();
+        let traffic_allowed = state.machine.lock().unwrap().traffic_allowed();
         let store = state.store.lock().unwrap();
-        store.state.active_account_id.clone()
+        let active = store
+            .state
+            .active_account_id
+            .as_ref()
+            .and_then(|id| store.state.accounts.iter().find(|a| &a.id == id).cloned());
+        (active, traffic_allowed)
     };
-    let Some(active_id) = active_id else {
-        return Ok(());
+    let Some(account) = active_account else {
+        return Err("No account is selected yet.".to_string());
     };
-    let Some(webview) = app.get_webview(&account_label(&active_id)) else {
-        return Ok(());
-    };
+    if !traffic_allowed {
+        return Err(
+            "Account pages are blocked until the route is verified. Use Try again or Use Direct."
+                .to_string(),
+        );
+    }
+    // Retry creation if the permanent webview is missing, and surface
+    // the real error instead of silently doing nothing.
+    create_account_webview(&app, &account)?;
+    show_active_account_webview(&app);
+    let webview = app
+        .get_webview(&account_label(&account.id))
+        .ok_or_else(|| "The account view is not ready yet. Try again in a moment.".to_string())?;
     match action.as_str() {
         "back" => {
             let _ = webview.eval("history.back()");
@@ -1035,10 +1151,14 @@ async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
             let _ = webview.eval("history.forward()");
         }
         "reload" => {
-            let _ = webview.reload();
+            webview
+                .reload()
+                .map_err(|e| format!("Could not reload the account page: {e}"))?;
         }
         "home" => {
-            let _ = webview.navigate(Url::parse(HOME_URL).unwrap());
+            webview
+                .navigate(Url::parse(HOME_URL).unwrap())
+                .map_err(|e| format!("Could not open muse.ai: {e}"))?;
         }
         _ => {}
     }
@@ -1115,7 +1235,8 @@ fn monitor_loop(app: AppHandle) {
                                     .to_string(),
                             ),
                         );
-                        destroy_account_webviews(&app);
+                        state.forwarder.set_mode(Upstream::Blocked);
+                        hide_account_webviews(&app);
                         emit_state(&app);
                         continue;
                     }
@@ -1182,9 +1303,14 @@ pub fn run() {
                 let _ = store.save_state();
             }
             let initial_route = store.state.route.clone();
+            // The forwarder starts Blocked; the restored route must be
+            // verified before any account traffic flows.
+            let forwarder = Forwarder::start().expect("local route forwarder must start");
+            let mut machine = RouteMachine::default();
+            machine.apply(Event::BeginConnect);
             app.manage(AppState {
                 store: Mutex::new(store),
-                machine: Mutex::new(RouteMachine::default()),
+                machine: Mutex::new(machine),
                 tunnel: Mutex::new(None),
                 bounds: Mutex::new(Bounds::default()),
                 public_ip: Mutex::new(None),
@@ -1192,7 +1318,7 @@ pub fn run() {
                 message: Mutex::new(None),
                 route_lock: Arc::new(Mutex::new(())),
                 generation: AtomicU64::new(0),
-                current_proxy: Mutex::new(None),
+                forwarder: forwarder.clone(),
                 modal_open: Mutex::new(false),
             });
 
@@ -1201,18 +1327,43 @@ pub fn run() {
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0)
                 .build()?;
-            let shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()))
+            // On Windows the shell must use the exact same proxy +
+            // browser args as the account webviews: WebView2 rejects
+            // webviews whose environment options differ within the
+            // shared user data folder (0x8007139F) — that mismatch was
+            // the v0.1.1 "VPN connected but account page never appears"
+            // bug. Chromium bypasses the proxy for *.localhost, so the
+            // local shell UI and Tauri IPC are unaffected there.
+            // On macOS/Linux each account has its own data store, there
+            // is no shared-environment conflict, and WebKitGTK would
+            // route the local shell page itself through the proxy — so
+            // the shell stays proxy-free off Windows.
+            #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+            let mut shell = WebviewBuilder::new("shell", WebviewUrl::App("index.html".into()))
                 .auto_resize();
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(proxy_url) = Url::parse(&forwarder.proxy_url()) {
+                    shell = shell.proxy_url(proxy_url);
+                }
+                shell = shell.additional_browser_args(WINDOWS_BROWSER_ARGS);
+            }
             window.add_child(
                 shell,
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(1280.0, 800.0),
             )?;
 
+            // Create the permanent account webviews once, hidden behind
+            // the blocked forwarder. They load only after the restored
+            // route is verified (fail-closed startup), and are never
+            // recreated for route changes again.
+            if let Err(e) = ensure_account_webviews(app.handle()) {
+                set_message(app.handle(), Some(e));
+            }
+            hide_account_webviews(app.handle());
+
             monitor_loop(app.handle().clone());
-            // Restore the last route before any account page loads. If it
-            // was VPN/manual, account webviews only appear after the route
-            // is verified (fail-closed startup).
             request_route(app.handle().clone(), initial_route);
             Ok(())
         })
