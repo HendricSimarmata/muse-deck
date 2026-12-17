@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Muse Deck</title>
+<link rel="stylesheet" href="/src/styles.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <header class="brand">
+      <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+      <div>
+        <h1>Muse Deck</h1>
+        <p>Many Muse accounts, one window.</p>
+      </div>
+    </header>
+
+    <section class="card" aria-label="Internet route">
+      <div class="card-head">
+        <h2>Internet route</h2>
+        <span id="route-dot" class="dot dot-off" aria-hidden="true"></span>
+      </div>
+      <p id="route-status" class="route-status">Loading…</p>
+      <p id="route-ip" class="route-ip"></p>
+      <p id="route-message" class="route-message"></p>
+
+      <div class="switch-row">
+        <label for="vpn-switch"><strong>VPN</strong><small>One click. Every account's IP changes.</small></label>
+        <button id="vpn-switch" class="switch" role="switch" aria-checked="false" aria-label="Turn VPN on or off"><span class="thumb"></span></button>
+      </div>
+
+      <label class="field-label" for="profile-select">VPN location / profile</label>
+      <select id="profile-select"></select>
+      <div class="row-gap">
+        <button id="import-profile" class="btn btn-secondary">Import .conf</button>
+        <button id="profile-help" class="btn btn-ghost">How to get a .conf</button>
+      </div>
+      <ul id="profile-list" class="profile-list"></ul>
+
+      <div id="route-actions" class="row-gap hidden">
+        <button id="route-retry" class="btn btn-primary">Try again</button>
+        <button id="route-direct" class="btn btn-secondary">Use Direct</button>
+      </div>
+
+      <details id="manual-box">
+        <summary>Or use a manual proxy</summary>
+        <div class="manual-form">
+          <div class="segmented" role="tablist" aria-label="Proxy type">
+            <button id="manual-type-socks5" class="seg active" type="button">SOCKS5</button>
+            <button id="manual-type-http" class="seg" type="button">HTTP</button>
+          </div>
+          <label class="field-label" for="manual-host">Host</label>
+          <input id="manual-host" type="text" placeholder="e.g. 203.0.113.10" autocomplete="off" spellcheck="false">
+          <label class="field-label" for="manual-port">Port</label>
+          <input id="manual-port" type="number" min="1" max="65535" placeholder="1080">
+          <label class="field-label" for="manual-user">Username (if any)</label>
+          <input id="manual-user" type="text" autocomplete="off" spellcheck="false">
+          <label class="field-label" for="manual-pass">Password (if any)</label>
+          <input id="manual-pass" type="password" autocomplete="off" placeholder="Leave empty to keep the saved one">
+          <button id="manual-apply" class="btn btn-primary btn-block">Use this proxy</button>
+          <p class="note">Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.</p>
+        </div>
+      </details>
+      <p id="crypto-warning" class="note note-warn hidden">OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.</p>
+    </section>
+
+    <section class="accounts" aria-label="Muse accounts">
+      <div class="card-head">
+        <h2>Accounts</h2>
+        <button id="add-account" class="btn btn-ghost">+ Add account</button>
+      </div>
+      <ul id="account-list" class="account-list"></ul>
+      <p class="note">Each account has a fully separate login. Switching accounts never changes the IP — the route above decides that.</p>
+    </section>
+
+    <footer class="sidebar-foot">
+      <div class="segmented" aria-label="Theme">
+        <button class="seg theme-seg" data-theme="auto" type="button">Auto</button>
+        <button class="seg theme-seg" data-theme="light" type="button">Light</button>
+        <button class="seg theme-seg" data-theme="dark" type="button">Dark</button>
+      </div>
+      <div id="warnings"></div>
+      <p class="note" id="version-note"></p>
+    </footer>
+  </aside>
+
+  <main id="main">
+    <div id="topbar">
+      <div class="nav-btns">
+        <button id="nav-back" class="icon-btn" aria-label="Back" title="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+        <button id="nav-forward" class="icon-btn" aria-label="Forward" title="Forward"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+        <button id="nav-reload" class="icon-btn" aria-label="Reload" title="Reload"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button>
+        <button id="nav-home" class="icon-btn" aria-label="Go to muse.ai" title="Go to muse.ai"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg></button>
+      </div>
+      <div id="url-pill" title="">muse.ai</div>
+      <button id="ip-chip" class="ip-chip" title="Click to re-check the public IP">IP: …</button>
+    </div>
+    <div id="banner" class="hidden" role="alert"></div>
+    <div id="view-host">
+      <div id="view-placeholder">
+        <p id="placeholder-title">Preparing your account…</p>
+        <p id="placeholder-text">One moment.</p>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div id="modal-backdrop" class="hidden">
+  <div id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h3 id="modal-title"></h3>
+    <div id="modal-body"></div>
+    <input id="modal-input" class="hidden" type="text" autocomplete="off">
+    <div class="modal-actions">
+      <button id="modal-cancel" class="btn btn-secondary">Cancel</button>
+      <button id="modal-ok" class="btn btn-primary">OK</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden" role="status"></div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
