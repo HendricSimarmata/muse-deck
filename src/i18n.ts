@@ -502,8 +502,6 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   emailSaved: { en: "E-mail saved for this account.", id: "Email tersimpan untuk akun ini." },
   emailRemoved: { en: "E-mail removed from this account.", id: "Email dihapus dari akun ini." },
   removeEmail: { en: "Remove e-mail", id: "Hapus email" },
-  viewList: { en: "List", id: "Daftar" },
-  viewGrid: { en: "Grid", id: "Grid" },
   tidyAccounts: { en: "Tidy up", id: "Rapikan" },
   tidyTitle: { en: "Tidy up accounts", id: "Rapikan akun" },
   tidyNote: {
@@ -551,6 +549,17 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "Di dalam kartu Jalur internet, “Pilihan jalur lain” berisi tambahan opsional: link VLESS/VMess atau tunnel SSH ke VPS kamu. WireGuard tetap jalur utama — lewati ini kecuali kamu memang sudah memakainya.",
   },
   sleepAccount: { en: "Sleep", id: "Tidurkan" },
+  accountOn: { en: "On", id: "On" },
+  accountOff: { en: "Off", id: "Off" },
+  accountOnHint: {
+    en: "Account is awake. Turn Off to sleep it and save RAM; the login stays saved.",
+    id: "Akun bangun. Matikan (Off) untuk menidurkannya dan hemat RAM; login tetap tersimpan.",
+  },
+  accountOffHint: {
+    en: "Account is sleeping to save RAM. Turn On to wake it; no sign-in again.",
+    id: "Akun tidur untuk hemat RAM. Nyalakan (On) untuk membangunkannya; tanpa login ulang.",
+  },
+  accountMenu: { en: "Account actions", id: "Aksi akun" },
   wakeAccount: { en: "Wake", id: "Bangunkan" },
   sleepingNow: { en: "Sleeping — click to wake", id: "Tidur — klik untuk membangunkan" },
   accountSlept: { en: "Account put to sleep. Its login stays saved; click it to wake.", id: "Akun ditidurkan. Login-nya tetap tersimpan; klik untuk membangunkan." },

@@ -205,7 +205,6 @@ struct Snapshot {
     tour_done: bool,
     needs_onboarding: bool,
     alt_profiles: Vec<AltProfileMeta>,
-    account_view: String,
     skipped_update_version: Option<String>,
     /// Path of startup-error.txt when a previous startup failure
     /// left one, so the UI can point at the file.
@@ -304,7 +303,6 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         tour_done: store.state.tour_done,
         needs_onboarding: store.fresh_install || store.state.onboarded == Some(false),
         alt_profiles: store.state.alt_profiles.clone(),
-        account_view: store.state.account_view.clone(),
         skipped_update_version: store.state.skipped_update_version.clone(),
         startup_error_file: diag::existing_startup_error(store.data_dir())
             .map(|p| p.to_string_lossy().to_string()),
@@ -2303,22 +2301,6 @@ async fn set_account_email(
     Ok(snapshot(&app))
 }
 
-#[tauri::command]
-async fn set_account_view(app: AppHandle, view: String) -> Result<Snapshot, String> {
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        store.state.account_view = if view == "grid" {
-            "grid".to_string()
-        } else {
-            "list".to_string()
-        };
-        store.save_state()?;
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
 /// Delete one account's isolated browser profile data (cookies,
 /// storage, cache) while keeping the account itself. The account
 /// will need to sign in again. Confirmation is the caller's job and
@@ -4047,7 +4029,6 @@ pub fn run() {
             reset_ssh_host_key,
             pick_ssh_key_file,
             set_account_email,
-            set_account_view,
             clear_account_data,
             skip_update_version,
             report_startup_error,

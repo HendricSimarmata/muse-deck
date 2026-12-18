@@ -166,9 +166,6 @@ pub struct State {
     /// adds them under "Other route options".
     #[serde(default)]
     pub alt_profiles: Vec<AltProfileMeta>,
-    /// Account list layout: "list" | "grid".
-    #[serde(default = "default_account_view")]
-    pub account_view: String,
     /// Update version the user chose to skip ("Skip this version").
     /// A newer release than this is offered again; a manual check
     /// always shows the result.
@@ -184,10 +181,6 @@ pub struct State {
     /// Optional short sound with those notifications (off default).
     #[serde(default)]
     pub notification_sound: bool,
-}
-
-fn default_account_view() -> String {
-    "list".to_string()
 }
 
 fn default_true() -> bool {
@@ -224,7 +217,6 @@ impl Default for State {
             tour_done: false,
             onboarded: None,
             alt_profiles: Vec::new(),
-            account_view: default_account_view(),
             skipped_update_version: None,
             download_dir: None,
             notifications_enabled: true,

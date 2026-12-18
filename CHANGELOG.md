@@ -3,7 +3,7 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
-## Unreleased
+## v0.1.9 (desktop) / v0.2.5 (Android)
 
 - **Android moved into this repository** — one download door for
   every platform. The Android app (`android/`, Kotlin) and its CI
@@ -11,7 +11,15 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   desktop app, and the v0.2.4 APK is attached to the v0.1.8
   release. The Android signing key changed after v0.2.4: the next
   Android release needs a one-time uninstall before installing
-  (see the README); v0.2.4 itself installs normally.
+  (see the README); v0.2.4 itself installs normally. Android
+  v0.2.5 is the first release signed with the new key.
+- **Compact account list, one mode** — the List/Grid toggle is
+  gone on desktop and Android. Each account is one small row:
+  avatar, name, small status (signed in / last active), a green
+  **On/Off** switch (On = awake, Off = sleeping to save RAM),
+  and a **…** menu holding E-mail/Cookie/Rename/Delete. This
+  fixes the v0.1.8 row overflowing the sidebar and clipping the
+  account name/status and buttons.
 
 ## v0.1.8
 

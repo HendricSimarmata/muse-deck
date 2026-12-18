@@ -40,7 +40,6 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -758,8 +757,7 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(multiProfileNote)
 
-        // Area akun: mode Daftar (chip mendatar) atau Grid (kartu).
-        // Isinya dibangun renderAccounts() sesuai pilihan tersimpan.
+        // Area akun: daftar ringkas satu mode (renderAccounts).
         accountArea = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -861,87 +859,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun activeWebView(): WebView? = activeAccountId?.let { webViews[it] }
 
+    /**
+     * Satu-satunya tampilan akun: daftar ringkas. Tiap baris kecil:
+     * avatar, nama + status kecil, switch On/Off (On = bangun,
+     * Off = tidur hemat RAM), dan menu "…" (email/cookie/ganti
+     * nama/hapus ada di menu akun). Tidak ada mode Grid.
+     */
     private fun renderAccounts() {
         accountArea.removeAllViews()
-        if (store.accountViewMode == AccountViewMode.GRID) {
-            accountArea.addView(buildAccountGrid())
-        } else {
-            accountArea.addView(buildAccountChips())
-        }
-    }
-
-    private fun viewModeToggleButton(): Button =
-        if (store.accountViewMode == AccountViewMode.GRID) {
-            smallButton(s("Daftar", "List")) {
-                store.accountViewMode = AccountViewMode.LIST
-                renderAccounts()
-            }
-        } else {
-            smallButton(s("Grid", "Grid")) {
-                store.accountViewMode = AccountViewMode.GRID
-                renderAccounts()
-            }
-        }
-
-    private fun addAccountButton(): Button {
-        val add = smallButton(s("+ Akun", "+ Account")) { addAccountDialog() }
-        add.isEnabled = multiProfileSupported
-        add.alpha = if (multiProfileSupported) 1f else 0.4f
-        return add
-    }
-
-    /** Mode Daftar: chip akun mendatar (tampilan bawaan). */
-    private fun buildAccountChips(): View {
-        val chipsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(2), dp(12), dp(6))
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        for (account in accounts) {
-            val selected = account.id == activeAccountId
-            val chip = Button(this).apply {
-                text = if (account.sleeping) {
-                    account.name + s(" (tidur)", " (sleeping)")
-                } else {
-                    account.name
-                }
-                isAllCaps = false
-                textSize = 15f
-                if (selected) setTypeface(typeface, Typeface.BOLD)
-                setTextColor(if (selected) Color.WHITE else ink)
-                background = roundedBg(if (selected) accent else fillControl, 980)
-                setPadding(dp(16), dp(6), dp(16), dp(6))
-                minHeight = dp(40)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(8) }
-                setOnClickListener { switchAccount(account.id) }
-                setOnLongClickListener {
-                    accountMenuDialog(account)
-                    true
-                }
-            }
-            chipsRow.addView(chip)
-        }
-        chipsRow.addView(addAccountButton().apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
-        })
-        chipsRow.addView(viewModeToggleButton())
-        return HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            addView(chipsRow)
-        }
-    }
-
-    /**
-     * Mode Grid: kartu akun 2 kolom (nama + email login bila ada).
-     * Ketuk = pindah akun, tekan lama = menu akun. Tinggi dibatasi
-     * supaya area WebView tidak habis dimakan daftar akun.
-     */
-    private fun buildAccountGrid(): View {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(2), dp(12), dp(6))
@@ -960,108 +885,141 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         )
-        header.addView(addAccountButton().apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
-        })
-        header.addView(viewModeToggleButton())
+        header.addView(addAccountButton())
         container.addView(header)
 
         val rows = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
-        for (chunk in accounts.chunked(2)) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            for ((index, account) in chunk.withIndex()) {
-                row.addView(accountCard(account).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                    ).apply {
-                        if (index == 0 && chunk.size > 1) marginEnd = dp(8)
-                        bottomMargin = dp(8)
-                    }
-                })
-            }
-            if (chunk.size == 1) {
-                row.addView(View(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                    )
-                })
-            }
-            rows.addView(row)
+        for (account in accounts) {
+            rows.addView(accountRow(account))
         }
-        val rowCount = (accounts.size + 1) / 2
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                if (rowCount > 2) dp(188) else ViewGroup.LayoutParams.WRAP_CONTENT
+                if (accounts.size > 3) dp(176) else ViewGroup.LayoutParams.WRAP_CONTENT
             )
             addView(rows)
         }
         container.addView(scroll)
-        return container
+        accountArea.addView(container)
     }
 
-    private fun accountCard(account: Account): View {
+    private fun addAccountButton(): Button {
+        val add = smallButton(s("+ Akun", "+ Account")) { addAccountDialog() }
+        add.isEnabled = multiProfileSupported
+        add.alpha = if (multiProfileSupported) 1f else 0.4f
+        return add
+    }
+
+    private fun accountRow(account: Account): View {
         val selected = account.id == activeAccountId
-        val cardView = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = roundedBg(
-                if (selected) accent else card, 16,
-                if (selected) null else hairline
+                if (selected) Color.argb(31, 0, 113, 227) else Color.TRANSPARENT, 14
             )
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(8), dp(5), dp(4), dp(5))
             isClickable = true
             isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(2) }
             setOnClickListener { switchAccount(account.id) }
-            setOnLongClickListener {
-                accountMenuDialog(account)
-                true
-            }
         }
-        cardView.addView(
+        // Avatar: inisial nama dalam lingkaran kecil.
+        row.addView(
             label(
-                (if (selected) "${account.name} ✓" else account.name) +
-                    if (account.sleeping) {
-                        s(" (tidur)", " (sleeping)")
-                    } else {
-                        ""
-                    },
-                16f, bold = true,
+                account.name.trim().firstOrNull()?.uppercase() ?: "A",
+                14f, bold = true,
                 color = if (selected) Color.WHITE else ink
-            )
-        )
-        cardView.addView(
-            label(
-                account.email.ifEmpty {
-                    s("Email login belum diatur", "No login email set")
-                },
-                13f,
-                color = if (selected) Color.WHITE else inkSecondary
             ).apply {
-                setPadding(0, dp(2), 0, 0)
+                gravity = Gravity.CENTER
+                background = roundedBg(if (selected) accent else fillControl, 980)
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
+            }
+        )
+        val main = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(10) }
+        }
+        main.addView(
+            label(account.name, 15f, bold = selected).apply {
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
             }
         )
-        cardView.addView(
+        main.addView(
             label(
-                sessionStatusLabel(account.sessionStatus, uiLang) + " · " +
-                    relativeTimeLabel(
-                        account.lastActiveMs, System.currentTimeMillis(), uiLang
+                (if (account.sleeping) {
+                    s("Tidur — hemat RAM", "Sleeping — saving RAM")
+                } else {
+                    sessionStatusLabel(account.sessionStatus, uiLang)
+                }) + " · " + relativeTimeLabel(
+                    account.lastActiveMs, System.currentTimeMillis(), uiLang
+                ),
+                12f, color = inkSecondary
+            ).apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+        )
+        row.addView(main)
+        // Switch On/Off hijau gaya iOS: On = bangun, Off = tidur.
+        val on = !account.sleeping
+        row.addView(
+            label(if (on) "On" else "Off", 12f, bold = true, color = inkSecondary)
+                .apply { setPadding(0, 0, dp(6), 0) }
+        )
+        row.addView(
+            android.widget.Switch(this).apply {
+                isChecked = on
+                showText = false
+                contentDescription = if (on) {
+                    s(
+                        "Akun bangun. Matikan (Off) untuk menidurkannya " +
+                            "dan hemat RAM; login tetap tersimpan.",
+                        "Account is awake. Turn Off to sleep it and " +
+                            "save RAM; the login stays saved."
+                    )
+                } else {
+                    s(
+                        "Akun tidur untuk hemat RAM. Nyalakan (On) " +
+                            "untuk membangunkannya; tanpa login ulang.",
+                        "Account is sleeping to save RAM. Turn On to " +
+                            "wake it; no sign-in again."
+                    )
+                }
+                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                trackTintList = android.content.res.ColorStateList(
+                    arrayOf(
+                        intArrayOf(android.R.attr.state_checked),
+                        intArrayOf()
                     ),
-                12f,
-                color = if (selected) Color.WHITE else inkSecondary
-            ).apply {
-                setPadding(0, dp(2), 0, 0)
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
+                    intArrayOf(
+                        Color.parseColor("#34c759"),
+                        Color.argb(82, 120, 120, 128)
+                    )
+                )
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) wakeAccount(account) else sleepAccount(account)
+                }
             }
         )
-        return cardView
+        row.addView(
+            smallButton("…") { accountMenuDialog(account) }.apply {
+                contentDescription = s("Aksi akun", "Account actions")
+                textSize = 18f
+                minWidth = dp(36)
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+            }
+        )
+        return row
     }
 
     private fun switchAccount(id: String) {
@@ -1293,9 +1251,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (changed) {
             store.saveAccounts(accounts)
-            if (store.accountViewMode == AccountViewMode.GRID &&
-                ::accountArea.isInitialized
-            ) {
+            // Status kecil di baris akun harus ikut berubah.
+            if (::accountArea.isInitialized) {
                 renderAccounts()
             }
         }
@@ -2619,7 +2576,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /** Urutkan ulang akun (perapian daftar/grid); urutan tersimpan. */
+    /** Urutkan ulang akun (perapian daftar); urutan tersimpan. */
     private fun moveAccount(account: Account, delta: Int) {
         val from = accounts.indexOfFirst { it.id == account.id }
         val to = from + delta
@@ -3862,16 +3819,14 @@ class MainActivity : AppCompatActivity() {
                 "Versi saat ini: ${BuildConfig.VERSION_NAME}. " +
                     "Cek pembaruan membaca daftar rilis proyek; aplikasi " +
                     "tidak pernah mengunduh atau memasang apa pun sendiri. " +
-                    "Catatan jujur: repo rilis saat ini private, jadi cek " +
-                    "bisa menjawab tidak bisa diakses sampai repo/manifest " +
-                    "rilis dibuka publik — aplikasi tidak menanam token " +
-                    "siapa pun.",
+                    "Rilis ada di repo publik moccalatte/muse-deck, " +
+                    "satu pintu dengan desktop — aplikasi tidak " +
+                    "menanam token siapa pun.",
                 "Current version: ${BuildConfig.VERSION_NAME}. " +
                     "Update checks read the project's release list; the " +
                     "app never downloads or installs anything itself. " +
-                    "Honest note: the release repo is currently private, " +
-                    "so checks may report not accessible until the repo " +
-                    "or a release manifest is public — the app embeds " +
+                    "Releases live in the public moccalatte/muse-deck " +
+                    "repo, the same door as desktop — the app embeds " +
                     "nobody's token."
             ),
             choices = choices,
@@ -4013,8 +3968,8 @@ class MainActivity : AppCompatActivity() {
             } catch (e: UpdateFetchException) {
                 AppLog.log("update_check_failed ${e.kind.name.lowercase()}")
                 if (e.kind != UpdateFetchError.NETWORK) {
-                    // Jangan cek otomatis berulang-ulang untuk repo
-                    // private; cek manual tetap selalu bisa.
+                    // Jangan cek otomatis berulang-ulang saat daftar
+                    // rilis tidak terjangkau; cek manual selalu bisa.
                     store.lastUpdateCheckMs = System.currentTimeMillis()
                 }
                 runOnUiThread {
@@ -4024,16 +3979,12 @@ class MainActivity : AppCompatActivity() {
                             s("Pembaruan", "Updates"),
                             when (e.kind) {
                                 UpdateFetchError.NOT_ACCESSIBLE -> s(
-                                    "Daftar rilis tidak bisa diakses tanpa " +
-                                        "token (repo private). Ini bukan " +
-                                        "berarti sudah versi terbaru. " +
-                                        "Aplikasi tidak menanam token " +
-                                        "siapa pun demi keamanan.",
+                                    "Daftar rilis tidak bisa diakses " +
+                                        "saat ini. Ini bukan berarti " +
+                                        "sudah versi terbaru.",
                                     "The release list is not accessible " +
-                                        "without a token (private repo). " +
-                                        "This does not mean you are on " +
-                                        "the latest version. The app " +
-                                        "embeds nobody's token, for safety."
+                                        "right now. This does not mean " +
+                                        "you are on the latest version."
                                 )
                                 UpdateFetchError.NETWORK -> s(
                                     "Cek pembaruan gagal karena jaringan. " +

@@ -27,8 +27,8 @@ It is a native Rust app (Tauri 2 + your OS webview), so the installer is a few m
 - **Privacy isolation** — account pages present the VPN location's timezone and language (Auto), or your custom choice, instead of your system values. Geolocation is blocked by default (or faked to the VPN city), and WebRTC is blocked so no IP can leak around the route.
 - **Manual proxy too** — SOCKS5/HTTP proxy route, or plain Direct, with the same fail-closed verification.
 - **Other route options (optional)** — collapsed under the Internet route card so WireGuard stays the clear default: paste a **VLESS/VMess link** (TCP/WebSocket + TLS, REALITY, or no TLS) run by the bundled, checksum-verified Xray core, or open an **SSH tunnel to your own VPS** (password or key file, host-key fingerprint remembered on first connect and a changed key blocks the route). Links and logins are stored encrypted; both routes get the same fail-closed IP proof, isolation, and leak test as WireGuard.
-- **Sleep accounts to save RAM** — **Sleep** closes an account's webview and frees its memory (measured: a whole web process, hundreds of MB, disappears); the login stays in its isolated profile, **Wake** (or clicking the account) reopens it through the same route and isolation with no sign-in again. Sleeping survives restarts. Each account also shows a small **Signed in / Not signed in / Not opened yet** status, honestly derived from the last page seen — Muse Deck cannot verify a session without opening the account.
-- **Account comforts** — list or grid layout, a tidy-up view that flags possible duplicates and accounts that may need sign-in (a guess from the last page seen — Muse offers no stable quota/credits API for other apps, so no invented numbers; session status and last-active time are shown instead), per-account sign-in e-mail autofill (e-mail field only, never a stored Muse password), optional import of your own session cookie (encrypted per account, injected only there, deletable any time — treat it like the account key it is), Ctrl+1…9 / Ctrl+Tab account switching, a custom download folder, and system notifications with optional sound for app events (route drop/reconnect, update available, download finished — never chat content).
+- **Sleep accounts to save RAM** — each account row has an **On/Off** switch (green = On/awake); **Off** closes an account's webview and frees its memory (measured: a whole web process, hundreds of MB, disappears); the login stays in its isolated profile, **On** (or clicking the account) reopens it through the same route and isolation with no sign-in again. Sleeping survives restarts. Each account also shows a small **Signed in / Not signed in / Not opened yet** status, honestly derived from the last page seen — Muse Deck cannot verify a session without opening the account.
+- **Account comforts** — one compact account list (avatar, name, small status, On/Off switch, "…" menu for E-mail/Cookie/Rename/Delete), a tidy-up view that flags possible duplicates and accounts that may need sign-in (a guess from the last page seen — Muse offers no stable quota/credits API for other apps, so no invented numbers; session status and last-active time are shown instead), per-account sign-in e-mail autofill (e-mail field only, never a stored Muse password), optional import of your own session cookie (encrypted per account, injected only there, deletable any time — treat it like the account key it is), Ctrl+1…9 / Ctrl+Tab account switching, a custom download folder, and system notifications with optional sound for app events (route drop/reconnect, update available, download finished — never chat content).
 - **Update card with a memory** — Download / Later / **Skip this version**; a skipped release stays quiet, the next one is offered again, and a manual check always answers. Startup panel/webview failures are written to `startup-error.txt` in the app data folder, and the UI points at that file.
 - **Built-in leak test** — one click opens a test page inside the account pane (same route, same isolation) showing exit IP + approximate location, presented timezone/language, geolocation and WebRTC status, with a plain verdict against the selected profile.
 - **Encrypted backup** — export accounts, VPN profiles and settings to one password-encrypted file (Argon2id + AES-256-GCM) and import it on another machine. Muse sign-in sessions are not included; you sign in again after importing.
@@ -161,9 +161,11 @@ below is optional and tucked away so it does not get in the way.
    when you no longer need it.
 3. **Switch accounts fast:** `Ctrl+1`…`Ctrl+9` jumps to an
    account, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycles.
-4. **Grid or list:** use the **List / Grid** buttons above the
-   accounts. **Tidy up** lists possible duplicates and accounts
-   that may need sign-in; nothing is deleted until you click.
+4. **Compact account list:** one small row per account — avatar,
+   name, small status, an **On/Off** switch, and a **…** menu
+   (E-mail, Cookie, Rename, Delete). **Tidy up** lists possible
+   duplicates and accounts that may need sign-in; nothing is
+   deleted until you click.
 5. **Download folder:** in **App** settings, **Choose folder…**
    picks where downloads land; **Use default** goes back to your
    OS Downloads folder.
@@ -171,8 +173,9 @@ below is optional and tucked away so it does not get in the way.
    notifications (and optionally sound) on or off. They only cover
    app events — route drop/reconnect, update available, download
    finished — never chat content.
-7. **Sleep an account:** click **Sleep** on its card to free RAM;
-   click the account (or **Wake**) to reopen it — no sign-in again.
+7. **Sleep an account:** flip its switch to **Off** to free RAM;
+   flip it **On** (or click the account) to reopen it — no sign-in
+   again.
    The small status line says **Signed in**, **Not signed in**, or
    **Not opened yet** based on the last page seen.
 8. **Skip an update:** when the update card appears, **Skip this
@@ -203,10 +206,11 @@ ini opsional dan disembunyikan rapi supaya tidak mengganggu.
    salinan tersimpannya di dialog yang sama bila tak perlu lagi.
 4. **Pindah akun cepat:** `Ctrl+1`…`Ctrl+9` lompat ke akun,
    `Ctrl+Tab` / `Ctrl+Shift+Tab` bergilir.
-5. **Grid/daftar + perapian:** tombol **List / Grid** di atas
-   daftar akun. **Tidy up** menampilkan kemungkinan duplikat dan
-   akun yang mungkin perlu login lagi; tidak ada yang dihapus
-   sebelum kamu klik.
+5. **Daftar akun ringkas + perapian:** satu baris kecil per akun —
+   avatar, nama, status kecil, switch **On/Off**, dan menu **…**
+   (Email, Cookie, Ganti nama, Hapus). **Tidy up** menampilkan
+   kemungkinan duplikat dan akun yang mungkin perlu login lagi;
+   tidak ada yang dihapus sebelum kamu klik.
 6. **Folder download:** di pengaturan **App**, **Choose folder…**
    memilih tujuan download; **Use default** kembali ke folder
    Downloads bawaan OS.
@@ -214,9 +218,9 @@ ini opsional dan disembunyikan rapi supaya tidak mengganggu.
    notifikasi sistem (dan suara bila mau). Hanya untuk kejadian
    aplikasi — rute putus/sambung lagi, update tersedia, download
    selesai — bukan isi chat.
-8. **Tidurkan akun:** klik **Sleep** di kartunya untuk hemat RAM;
-   klik akunnya (atau **Wake**) untuk membuka lagi — tanpa login
-   ulang. Status kecilnya berbunyi **Sudah login**, **Belum
+8. **Tidurkan akun:** geser switch-nya ke **Off** untuk hemat RAM;
+   geser **On** (atau klik akunnya) untuk membuka lagi — tanpa
+   login ulang. Status kecilnya berbunyi **Sudah login**, **Belum
    login**, atau **Belum dibuka** dari halaman terakhir yang
    terlihat.
 9. **Lewati update:** saat kartu update muncul, **Skip this

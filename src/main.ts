@@ -120,7 +120,6 @@ interface Snapshot {
   tourDone: boolean;
   needsOnboarding: boolean;
   altProfiles: AltProfileMeta[];
-  accountView: string;
   skippedUpdateVersion: string | null;
   startupErrorFile: string | null;
   downloadDir: string | null;
@@ -562,28 +561,50 @@ function render(snap: Snapshot) {
     profileList.appendChild(li);
   }
 
-  // Accounts (list or grid; the choice is stored and survives restart)
+  // Accounts: one compact list. Each row is avatar + name/status +
+  // an On/Off switch (On = awake, Off = sleeping to save RAM) and a
+  // "…" menu holding E-mail/Cookie/Rename/Delete, so a row can never
+  // overflow the sidebar the way the old button row did.
   const accountList = $("account-list");
-  accountList.className = snap.accountView === "grid" ? "account-list grid" : "account-list";
-  $("view-list").classList.toggle("active", snap.accountView !== "grid");
-  $("view-grid").classList.toggle("active", snap.accountView === "grid");
   accountList.innerHTML = "";
   for (const account of snap.accounts) {
     const li = document.createElement("li");
     li.className = `${account.id === snap.activeAccountId ? "active" : ""}${account.sleeping ? " sleeping" : ""}`;
     const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
+    const status = account.sleeping
+      ? t("sleepingNow")
+      : account.sessionStatus === "active"
+        ? t("sessionActive")
+        : account.sessionStatus === "may-need-sign-in"
+          ? t("mayNeedSignIn")
+          : t("neverOpened");
+    const lastActive = account.lastActiveAt
+      ? ` · ${t("lastActive", {
+          when: new Date(account.lastActiveAt * 1000).toLocaleString(undefined, {
+            day: "numeric",
+            month: "short",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+        })}`
+      : "";
+    const on = !account.sleeping;
     li.innerHTML = `
       <span class="avatar">${initial}</span>
-      <span class="account-name">${escapeHtml(account.name)}</span>
-      <span class="account-sub">${escapeHtml(account.email ?? "")}</span>
-      <span class="account-sub">${account.sleeping ? `${t("sleepingNow")} · ` : ""}${account.sessionStatus === "active" ? t("sessionActive") : account.sessionStatus === "may-need-sign-in" ? t("mayNeedSignIn") : t("neverOpened")}${account.lastActiveAt ? ` · ${t("lastActive", { when: new Date(account.lastActiveAt * 1000).toLocaleString() })}` : ""}</span>
-      <span class="account-actions">
-        <button class="mini-btn" data-action="sleep">${account.sleeping ? t("wakeAccount") : t("sleepAccount")}</button>
-        <button class="mini-btn" data-action="email">${t("accountEmail")}</button>
-        <button class="mini-btn" data-action="cookie">${t("cookieButton")}</button>
-        <button class="mini-btn" data-action="rename">${t("rename")}</button>
-        <button class="mini-btn danger" data-action="delete">${t("delete")}</button>
-      </span>`;
+      <span class="account-main">
+        <span class="account-name">${escapeHtml(account.name)}</span>
+        <span class="account-sub">${escapeHtml(status + lastActive)}</span>
+      </span>
+      <button class="account-switch${on ? " on" : ""}" data-action="sleep" type="button"
+        role="switch" aria-checked="${on}"
+        aria-label="${escapeHtml(on ? t("accountOnHint") : t("accountOffHint"))}"
+        title="${escapeHtml(on ? t("accountOnHint") : t("accountOffHint"))}">
+        <span class="switch-label">${on ? t("accountOn") : t("accountOff")}</span>
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+      </button>
+      <button class="account-menu-btn" data-action="menu" type="button"
+        aria-haspopup="menu" aria-label="${escapeHtml(t("accountMenu"))}"
+        title="${escapeHtml(t("accountMenu"))}">…</button>`;
     li.addEventListener("click", async (event) => {
       if ((event.target as HTMLElement).closest("button")) return;
       try {
@@ -603,31 +624,8 @@ function render(snap: Snapshot) {
         fail(error);
       }
     });
-    li.querySelector('[data-action="email"]')?.addEventListener("click", () => {
-      showEmailModal(account);
-    });
-    li.querySelector('[data-action="cookie"]')?.addEventListener("click", () => {
-      showCookieModal(account);
-    });
-    li.querySelector('[data-action="rename"]')?.addEventListener("click", () => {
-      showModal({
-        title: t("renameAccount"),
-        input: { value: account.name, placeholder: t("accountName") },
-        okLabel: t("save"),
-        onOk: async (value) => {
-          await invoke("rename_account", { accountId: account.id, name: value });
-        },
-      });
-    });
-    li.querySelector('[data-action="delete"]')?.addEventListener("click", () => {
-      showModal({
-        title: t("deleteAccountTitle"),
-        bodyHtml: `<p>${t("deleteAccountBody", { name: escapeHtml(account.name) })}</p>`,
-        okLabel: t("delete"),
-        onOk: async () => {
-          await invoke("delete_account", { accountId: account.id });
-        },
-      });
+    li.querySelector('[data-action="menu"]')?.addEventListener("click", (event) => {
+      showAccountMenu(account, event.currentTarget as HTMLElement);
     });
     accountList.appendChild(li);
   }
@@ -999,6 +997,69 @@ function showEmailModal(account: Account) {
  * "may need sign-in" is only a guess from the last URL seen. The
  * dialog never deletes by itself — each action is confirmed.
  */
+/** Small "…" menu for one account: E-mail / Cookie / Rename / Delete.
+ *  Fixed-position so the sidebar never clips it; closes on outside
+ *  click, Escape, or after choosing an action. */
+function showAccountMenu(account: Account, anchor: HTMLElement) {
+  document.querySelector(".account-menu")?.remove();
+  const menu = document.createElement("div");
+  menu.className = "account-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `
+    <button type="button" data-menu="email">${t("accountEmail")}</button>
+    <button type="button" data-menu="cookie">${t("cookieButton")}</button>
+    <button type="button" data-menu="rename">${t("rename")}</button>
+    <button type="button" data-menu="delete" class="danger">${t("delete")}</button>`;
+  document.body.appendChild(menu);
+  const rect = anchor.getBoundingClientRect();
+  const width = 180;
+  menu.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`;
+  menu.style.top = `${Math.min(rect.bottom + 4, window.innerHeight - menu.offsetHeight - 8)}px`;
+  const close = () => {
+    menu.remove();
+    document.removeEventListener("click", onOutside, true);
+    document.removeEventListener("keydown", onKey, true);
+  };
+  const onOutside = (event: Event) => {
+    if (!menu.contains(event.target as Node)) close();
+  };
+  const onKey = (event: KeyboardEvent) => {
+    if (event.key === "Escape") close();
+  };
+  document.addEventListener("click", onOutside, true);
+  document.addEventListener("keydown", onKey, true);
+  menu.querySelector('[data-menu="email"]')?.addEventListener("click", () => {
+    close();
+    showEmailModal(account);
+  });
+  menu.querySelector('[data-menu="cookie"]')?.addEventListener("click", () => {
+    close();
+    showCookieModal(account);
+  });
+  menu.querySelector('[data-menu="rename"]')?.addEventListener("click", () => {
+    close();
+    showModal({
+      title: t("renameAccount"),
+      input: { value: account.name, placeholder: t("accountName") },
+      okLabel: t("save"),
+      onOk: async (value) => {
+        await invoke("rename_account", { accountId: account.id, name: value });
+      },
+    });
+  });
+  menu.querySelector('[data-menu="delete"]')?.addEventListener("click", () => {
+    close();
+    showModal({
+      title: t("deleteAccountTitle"),
+      bodyHtml: `<p>${t("deleteAccountBody", { name: escapeHtml(account.name) })}</p>`,
+      okLabel: t("delete"),
+      onOk: async () => {
+        await invoke("delete_account", { accountId: account.id });
+      },
+    });
+  });
+}
+
 function showCookieModal(account: Account) {
   showModal({
     title: t("cookieTitle", { name: account.name }),
@@ -1256,21 +1317,6 @@ function wireEvents() {
   });
   updateSshAuthSegments();
 
-  // Account layout + tidy-up.
-  $("view-list").addEventListener("click", async () => {
-    try {
-      await invoke("set_account_view", { view: "list" });
-    } catch (error) {
-      fail(error);
-    }
-  });
-  $("view-grid").addEventListener("click", async () => {
-    try {
-      await invoke("set_account_view", { view: "grid" });
-    } catch (error) {
-      fail(error);
-    }
-  });
   $("tidy-accounts").addEventListener("click", showTidyModal);
 
   $("add-account").addEventListener("click", () => {

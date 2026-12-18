@@ -452,18 +452,15 @@ def main():
     print("[ok] tour diputar ulang dari menu sampai Selesai", flush=True)
     assert_no_crash()
 
-    # --- grid/daftar akun + email login per akun ---
-    node, _ = wait_for("tombol Grid", text="Grid")
-    tap_node(node)
-    wait_for("mode grid: header akun", contains="Akun (2)")
-    wait_for("mode grid: kartu Akun 1", contains="Akun 1")
-    wait_for("mode grid: email belum diatur",
-             contains="Email login belum diatur")
-    screenshot("account-grid")
-    node, _ = wait_for("tombol Daftar", text="Daftar")
-    tap_node(node)
-    wait_for("kembali mode daftar: chip Akun 2", text="Akun 2")
-    print("[ok] grid/daftar akun jalan", flush=True)
+    # --- daftar akun ringkas satu mode + email login per akun ---
+    wait_for("daftar ringkas: header akun", contains="Akun (2)")
+    wait_for("daftar ringkas: baris Akun 1", text="Akun 1")
+    wait_for("daftar ringkas: baris Akun 2", text="Akun 2")
+    wait_for("daftar ringkas: switch On", text="On")
+    xml = dump_ui()
+    assert find(xml, text="Grid") is None, "tombol Grid harus sudah hilang"
+    screenshot("account-list-compact")
+    print("[ok] daftar akun ringkas satu mode, tanpa Grid", flush=True)
 
     node, _ = wait_for("tombol Akun menu", text="Akun…")
     tap_node(node)
@@ -506,7 +503,7 @@ def main():
     node, _ = wait_for("tombol Pembaruan", text="Pembaruan…")
     tap_node(node)
     wait_for("dialog Pembaruan versi saat ini", contains="Versi saat ini:")
-    wait_for("dialog Pembaruan jujur repo private", contains="private")
+    wait_for("dialog Pembaruan repo publik", contains="moccalatte/muse-deck")
     screenshot("updates-dialog")
     node, _ = wait_for("notifikasi berkala mati", contains="Notifikasi berkala")
     tap_node(node)
@@ -519,9 +516,9 @@ def main():
     wait_for("dialog pembaruan lagi", contains="Versi saat ini:")
     node, _ = wait_for("tombol Periksa sekarang", text="Periksa sekarang")
     tap_node(node)
-    # Repo private tanpa token: harus jujur tidak bisa diakses, atau
-    # (bila suatu hari publik) terbaru/versi baru. Tidak boleh crash
-    # dan tidak boleh mengklaim terbaru palsu dari kegagalan akses.
+    # Repo publik: terbaru/versi baru, atau jujur tidak bisa diakses
+    # saat jaringan emulator gagal. Tidak boleh crash dan tidak
+    # boleh mengklaim terbaru palsu dari kegagalan akses.
     deadline = time.time() + 40
     outcome = None
     while time.time() < deadline:

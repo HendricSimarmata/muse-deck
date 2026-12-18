@@ -27,9 +27,6 @@ data class Account(
     var sleeping: Boolean = false
 )
 
-/** Tampilan daftar akun: chip daftar mendatar atau kartu grid. */
-enum class AccountViewMode { LIST, GRID }
-
 /** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
 data class VpnProfile(val id: String, var name: String, val endpoint: String)
 
@@ -294,13 +291,7 @@ class Store(context: Context) {
             prefs.contains(KEY_LANG_MODE) ||
             prefs.all.keys.any { isMediaPermissionKey(it) }
 
-    // ---------- tampilan akun + pembaruan ----------
-    var accountViewMode: AccountViewMode
-        get() = AccountViewMode.entries
-            .firstOrNull { it.name == prefs.getString(KEY_ACCOUNT_VIEW, null) }
-            ?: AccountViewMode.LIST
-        set(value) = prefs.edit().putString(KEY_ACCOUNT_VIEW, value.name).apply()
-
+    // ---------- pembaruan ----------
     /** Cek pembaruan saat aplikasi dibuka (dibatasi 24 jam). Bawaan nyala. */
     var updateAutoCheck: Boolean
         get() = prefs.getBoolean(KEY_UPDATE_AUTO, true)
@@ -389,7 +380,6 @@ class Store(context: Context) {
         private const val KEY_LANG_CUSTOM = "isolationLangCustom"
         private const val KEY_UI_LANGUAGE = "uiLanguage"
         private const val KEY_ONBOARDING_DONE = "onboardingTourDone"
-        private const val KEY_ACCOUNT_VIEW = "accountViewMode"
         private const val KEY_UPDATE_AUTO = "updateAutoCheck"
         private const val KEY_UPDATE_NOTIFY = "updateNotifyEnabled"
         private const val KEY_UPDATE_SKIPPED = "skippedUpdateVersion"
