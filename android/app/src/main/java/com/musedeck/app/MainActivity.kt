@@ -446,6 +446,7 @@ class MainActivity : AppCompatActivity() {
     private fun startMainUi() {
         if (mainUiStarted) return
         mainUiStarted = true
+        lastNightMode = night
         if (accounts.isEmpty()) {
             accounts.add(
                 Account(UUID.randomUUID().toString(), s("Akun 1", "Account 1"))
@@ -1940,6 +1941,22 @@ class MainActivity : AppCompatActivity() {
         store.uiLanguageRaw = language.name
         uiLang = language
         if (!mainUiStarted) return
+        rebuildUiPreservingWebViews()
+        toast(
+            s(
+                "Bahasa tampilan: Bahasa Indonesia",
+                "Display language: English"
+            )
+        )
+    }
+
+    /**
+     * Rebuild the shell (language or dark/light change) while the
+     * account WebViews, sessions, and VPN state stay alive.
+     * Without this, toggling the system theme left dark canvas
+     * with light-mode text (unreadable account rows).
+     */
+    private fun rebuildUiPreservingWebViews() {
         popupDialog?.dismiss()
         clearTourHighlight()
         tourOverlay = null
@@ -1951,12 +1968,20 @@ class MainActivity : AppCompatActivity() {
         renderAccounts()
         activeAccountId?.let { showAccount(it, loadHome = false) }
         renderState()
-        toast(
-            s(
-                "Bahasa tampilan: Bahasa Indonesia",
-                "Display language: English"
-            )
-        )
+    }
+
+    private var lastNightMode: Boolean? = null
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val nowNight = (newConfig.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val wasNight = lastNightMode
+        lastNightMode = nowNight
+        if (mainUiStarted && wasNight != null && wasNight != nowNight) {
+            rebuildUiPreservingWebViews()
+        }
     }
 
     /** Menu bahasa tampilan + putar ulang tour. */
