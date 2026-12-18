@@ -126,6 +126,7 @@ impl Default for State {
             lock_enabled: false,
             lock_hash: None,
             auto_lock_minutes: 0,
+            media_permissions: Vec::new(),
         }
     }
 }

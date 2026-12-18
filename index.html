@@ -17,6 +17,15 @@
       </div>
     </header>
 
+    <section class="accounts" aria-label="Muse accounts">
+      <div class="card-head">
+        <h2>Accounts</h2>
+        <button id="add-account" class="btn btn-ghost">+ Add account</button>
+      </div>
+      <ul id="account-list" class="account-list"></ul>
+      <p class="note">Each account has a fully separate login. Switching accounts never changes the IP — the Internet route below decides that.</p>
+    </section>
+
     <section class="card" aria-label="Internet route">
       <div class="card-head">
         <h2>Internet route</h2>
@@ -67,6 +76,7 @@
       </details>
       <p id="crypto-warning" class="note note-warn hidden">OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.</p>
     </section>
+
 
     <section class="card privacy" aria-label="Privacy isolation">
       <details id="privacy-box">
@@ -149,14 +159,6 @@
       </details>
     </section>
 
-    <section class="accounts" aria-label="Muse accounts">
-      <div class="card-head">
-        <h2>Accounts</h2>
-        <button id="add-account" class="btn btn-ghost">+ Add account</button>
-      </div>
-      <ul id="account-list" class="account-list"></ul>
-      <p class="note">Each account has a fully separate login. Switching accounts never changes the IP — the route above decides that.</p>
-    </section>
 
     <footer class="sidebar-foot">
       <div class="segmented" aria-label="Theme">

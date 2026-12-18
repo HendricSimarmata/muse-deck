@@ -431,7 +431,23 @@ function render(snap: Snapshot) {
     routeActions.classList.remove("hidden");
   }
 
-  $("ip-chip").textContent = snap.publicIp ? `IP: ${snap.publicIp}` : "IP: …";
+  // Compact route indicator in the toolbar: with Accounts first in
+  // the sidebar, route state + exit IP must stay visible at a glance.
+  const ipChip = $("ip-chip");
+  const routeLabel =
+    snap.phase === "connected"
+      ? snap.route.kind === "manual"
+        ? "Proxy"
+        : "VPN"
+      : snap.phase === "connecting"
+        ? "Connecting"
+        : snap.phase === "failed"
+          ? "Blocked"
+          : "Direct";
+  ipChip.textContent = snap.publicIp
+    ? `${routeLabel} · IP: ${snap.publicIp}`
+    : `${routeLabel} · IP: …`;
+  ipChip.className = `ip-chip ip-chip-${snap.phase}`;
   $("crypto-warning").classList.toggle("hidden", snap.encryptionAvailable);
   $("warnings").innerHTML = snap.warnings
     .filter((w) => !w.includes("keychain"))
