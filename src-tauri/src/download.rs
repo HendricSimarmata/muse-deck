@@ -1,0 +1,614 @@
+//! Download filenames: naming, sanitising, and content sniffing.
+//!
+//! The webview engine already knows the name a page suggested for a
+//! download (the `download` attribute, `Content-Disposition`, or a
+//! MIME-derived name) and hands it to us as the initial destination
+//! path. Earlier versions threw that away and named every file after
+//! the last URL segment, so Muse's CDN/blob URLs — whose last segment
+//! is literally `download` — produced `download.bin` for every image
+//! and video. The layers here, in order:
+//!
+//! 1. The engine-suggested filename, when it means something.
+//! 2. A meaningful filename from the URL path or query.
+//! 3. After the download finishes, magic-byte sniffing fixes the
+//!    extension (and replaces a meaningless stem with
+//!    `muse-<kind>-<timestamp>`).
+//!
+//! Account webviews have zero Tauri IPC by design, so the page cannot
+//! be asked for a filename directly; layer 1 is the engine doing that
+//! job for us, which is also why no init-script filename capture is
+//! needed (or safe to invent).
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Pick the destination path for a download inside `dir`.
+///
+/// `suggested` is the filename component of the destination the engine
+/// proposed; `url` is the download URL. The result never overwrites an
+/// existing file.
+pub fn destination(dir: &Path, url: &tauri::Url, suggested: Option<&str>) -> PathBuf {
+    let name = suggested
+        .and_then(meaningful)
+        .or_else(|| url_name(url).and_then(|n| meaningful(&n)))
+        .unwrap_or_else(|| "download.bin".to_string());
+    unique_path(dir, &name)
+}
+
+/// Rename a finished download so its name matches its contents.
+///
+/// Returns the final path (the original when nothing needed changing
+/// or the rename failed — a misnamed file beats a lost one).
+pub fn finalize(path: &Path) -> PathBuf {
+    let Some(dir) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let Some(current) = path.file_name().and_then(|n| n.to_str()) else {
+        return path.to_path_buf();
+    };
+    let kind = read_head(path).and_then(|head| sniff(&head));
+    let Some(new_name) = final_name(current, kind, &timestamp_now()) else {
+        return path.to_path_buf();
+    };
+    if new_name == current {
+        return path.to_path_buf();
+    }
+    let target = unique_path(dir, &new_name);
+    match std::fs::rename(path, &target) {
+        Ok(()) => target,
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Remove the partial file a failed download left behind, so a failed
+/// transfer never leaves a mystery `.bin` in the Downloads folder.
+/// There is no resume support, so the partial bytes are unusable.
+pub fn discard_partial(path: &Path) -> bool {
+    path.is_file() && std::fs::remove_file(path).is_ok()
+}
+
+/// Decide the final filename, or `None` to keep the current one.
+fn final_name(current: &str, kind: Option<Kind>, timestamp: &str) -> Option<String> {
+    let (stem, ext) = split_name(current);
+    let stem_meaningful = meaningful(current).is_some();
+    match kind {
+        Some(kind) => {
+            let ext_ok = ext
+                .as_deref()
+                .is_some_and(|e| e == kind.ext || kind.aliases.contains(&e));
+            if stem_meaningful && ext_ok {
+                return None;
+            }
+            let stem = if stem_meaningful {
+                stem
+            } else {
+                format!("muse-{}-{timestamp}", kind.category)
+            };
+            let ext = if ext_ok {
+                ext.unwrap_or_else(|| kind.ext.to_string())
+            } else {
+                kind.ext.to_string()
+            };
+            Some(format!("{stem}.{ext}"))
+        }
+        None => {
+            if stem_meaningful {
+                None
+            } else {
+                // Unknown contents and a meaningless name: keep the
+                // extension (often `.bin`, which is honest here) but
+                // give the file a findable, dated stem.
+                let ext = ext.unwrap_or_else(|| "bin".to_string());
+                Some(format!("muse-download-{timestamp}.{ext}"))
+            }
+        }
+    }
+}
+
+/// Return the sanitised name when it carries meaning, else `None`.
+///
+/// Generic engine fallbacks (`download`, `Unknown`, `image.png`),
+/// bare hashes/UUIDs, and `download__1`-style de-duplication artefacts
+/// carry no meaning and are rejected so a better name can replace them.
+fn meaningful(raw: &str) -> Option<String> {
+    // A suggested name is page-controlled input: keep only the final
+    // path component so `../../x.png` can never escape the folder.
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let name = sanitize(base);
+    let (stem, _) = split_name(&name);
+    if stem.is_empty() || is_generic_stem(&stem) || is_opaque_token(&stem) {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn is_generic_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    // `download`, `download__1`, `download (2)`, `file-3`, …
+    let trimmed = lower
+        .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '_' | '-' | ' ' | '(' | ')'));
+    matches!(
+        trimmed,
+        "download"
+            | "downloads"
+            | "file"
+            | "files"
+            | "unknown"
+            | "untitled"
+            | "blob"
+            | "data"
+            | "attachment"
+            | "index"
+            | "default"
+            | "output"
+            | "result"
+            | "media"
+            | "image"
+            | "video"
+            | "photo"
+            | "picture"
+            | "document"
+    )
+}
+
+/// Hashes, UUIDs, and CDN object keys: long, separator-free tokens
+/// with no word structure. A wrong rejection only costs the original
+/// stem — the sniffed extension and a dated `muse-…` stem still apply.
+fn is_opaque_token(stem: &str) -> bool {
+    if stem.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let hexish = stem.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    if hexish && stem.len() >= 16 {
+        return true;
+    }
+    stem.len() >= 24
+        && !stem.contains(' ')
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && stem.chars().any(|c| c.is_ascii_digit())
+        && stem.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Best filename a URL itself offers: a `filename`-style query value
+/// first (signed CDN URLs often carry the real name there), then the
+/// last path segment.
+fn url_name(url: &tauri::Url) -> Option<String> {
+    for (key, value) in url.query_pairs() {
+        if matches!(
+            key.as_ref(),
+            "filename" | "file_name" | "name" | "download" | "response-content-disposition"
+        ) {
+            let value = value
+                .rsplit("filename=")
+                .next()
+                .unwrap_or(&value)
+                .trim_matches('"')
+                .to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    url.path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .filter(|segment| !segment.is_empty())
+        .map(percent_decode)
+}
+
+/// Make a page-supplied name safe on every OS: no separators or
+/// control characters, no Windows reserved device names, no trailing
+/// dots/spaces (Windows strips them and can collide names), and a
+/// length cap that preserves the extension.
+fn sanitize(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    let (mut stem, ext) = split_name(&cleaned);
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.to_ascii_uppercase().as_str()) {
+        stem = format!("{stem}_");
+    }
+    if stem.chars().count() > 180 {
+        stem = stem.chars().take(180).collect();
+        stem = stem.trim_end_matches(['.', ' ']).to_string();
+    }
+    match ext {
+        Some(ext) if !stem.is_empty() => format!("{stem}.{ext}"),
+        _ => stem,
+    }
+}
+
+/// Split `name.ext` into (`name`, Some(`ext` lowercased)). A leading
+/// dot (`.gitignore`) is part of the stem, not an extension.
+fn split_name(name: &str) -> (String, Option<String>) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 10 => {
+            (stem.to_string(), Some(ext.to_ascii_lowercase()))
+        }
+        _ => (name.to_string(), None),
+    }
+}
+
+/// `dir/name`, or `dir/stem (n).ext` when taken. Never overwrites.
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = split_name(name);
+    let suffix = ext.map(|e| format!(".{e}")).unwrap_or_default();
+    let mut counter = 1;
+    loop {
+        let candidate = dir.join(format!("{stem} ({counter}){suffix}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// First bytes of the file, enough for every signature below. Reading
+/// only the head keeps finalising a multi-GB video O(1).
+fn read_head(path: &Path) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = vec![0u8; 8192];
+    let read = file.read(&mut head).ok()?;
+    head.truncate(read);
+    Some(head)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kind {
+    ext: &'static str,
+    category: &'static str,
+    /// Extensions that already describe this content correctly.
+    aliases: &'static [&'static str],
+}
+
+const fn kind(ext: &'static str, category: &'static str, aliases: &'static [&'static str]) -> Kind {
+    Kind {
+        ext,
+        category,
+        aliases,
+    }
+}
+
+/// Identify content by magic bytes. Executables and scripts are
+/// deliberately absent: renaming a mystery download to `.exe` would
+/// make it one double-click from running, so unknown binaries stay
+/// `.bin` exactly as the browser left them.
+fn sniff(head: &[u8]) -> Option<Kind> {
+    let starts = |magic: &[u8]| head.starts_with(magic);
+    let at = |offset: usize, magic: &[u8]| {
+        head.get(offset..offset + magic.len())
+            .is_some_and(|s| s == magic)
+    };
+
+    if starts(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(kind("png", "image", &[]));
+    }
+    if starts(&[0xFF, 0xD8, 0xFF]) {
+        return Some(kind("jpg", "image", &["jpeg", "jfif"]));
+    }
+    if starts(b"GIF87a") || starts(b"GIF89a") {
+        return Some(kind("gif", "image", &[]));
+    }
+    if starts(b"RIFF") {
+        if at(8, b"WEBP") {
+            return Some(kind("webp", "image", &[]));
+        }
+        if at(8, b"WAVE") {
+            return Some(kind("wav", "audio", &["wave"]));
+        }
+        if at(8, b"AVI ") {
+            return Some(kind("avi", "video", &[]));
+        }
+    }
+    if at(4, b"ftyp") {
+        // ISO-BMFF brand decides between image, video, and audio.
+        let brand = head.get(8..12)?;
+        return Some(match brand {
+            b"avif" | b"avis" => kind("avif", "image", &[]),
+            b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" => kind("heic", "image", &["heif"]),
+            b"qt  " => kind("mov", "video", &["qt"]),
+            b"M4A " | b"M4B " | b"M4P " => kind("m4a", "audio", &["m4b"]),
+            b"3gp4" | b"3gp5" | b"3gpp" => kind("3gp", "video", &[]),
+            _ => kind("mp4", "video", &["m4v"]),
+        });
+    }
+    if starts(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        // EBML: WebM and Matroska share the header; the DocType
+        // string in the first kilobytes tells them apart.
+        let is_webm = head.windows(4).any(|w| w == b"webm");
+        return Some(if is_webm {
+            kind("webm", "video", &[])
+        } else {
+            kind("mkv", "video", &["mka", "mks"])
+        });
+    }
+    if starts(b"ID3") || starts(&[0xFF, 0xFB]) || starts(&[0xFF, 0xF3]) || starts(&[0xFF, 0xF2]) {
+        return Some(kind("mp3", "audio", &[]));
+    }
+    if starts(b"OggS") {
+        return Some(kind("ogg", "audio", &["oga", "ogv", "opus"]));
+    }
+    if starts(b"fLaC") {
+        return Some(kind("flac", "audio", &[]));
+    }
+    if starts(b"%PDF-") {
+        return Some(kind("pdf", "document", &[]));
+    }
+    if starts(&[b'P', b'K', 0x03, 0x04]) {
+        // Office documents, e-books, and app packages are ZIP
+        // containers; their own extensions already describe them.
+        return Some(kind(
+            "zip",
+            "archive",
+            &[
+                "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "jar", "apk",
+            ],
+        ));
+    }
+    if starts(&[0x1F, 0x8B]) {
+        return Some(kind("gz", "archive", &["gzip", "tgz"]));
+    }
+    if starts(b"Rar!") {
+        return Some(kind("rar", "archive", &[]));
+    }
+    if starts(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Some(kind("7z", "archive", &[]));
+    }
+    if starts(&[0x49, 0x49, 0x2A, 0x00]) || starts(&[0x4D, 0x4D, 0x00, 0x2A]) {
+        return Some(kind("tif", "image", &["tiff"]));
+    }
+    if starts(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some(kind("ico", "image", &[]));
+    }
+    // BMP's two-byte magic is weak; the reserved header bytes must
+    // also be zero before trusting it.
+    if starts(b"BM") && head.len() >= 26 && head[6..10] == [0, 0, 0, 0] {
+        return Some(kind("bmp", "image", &[]));
+    }
+    None
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC. UTC keeps this dependency-free; the name
+/// only needs to be sortable and collision-resistant, and
+/// `unique_path` resolves same-second collisions.
+fn timestamp_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_timestamp(secs)
+}
+
+fn format_timestamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let day_secs = secs % 86_400;
+    // Civil-from-days (Howard Hinnant's algorithm), proleptic Gregorian.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        day_secs / 3600,
+        (day_secs % 3600) / 60,
+        day_secs % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(raw: &str) -> tauri::Url {
+        tauri::Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn suggested_name_wins_over_url() {
+        let dir = Path::new("/tmp");
+        let dest = destination(
+            dir,
+            &url("https://cdn.example.com/download"),
+            Some("sunset over the bay.png"),
+        );
+        assert_eq!(dest, dir.join("sunset over the bay.png"));
+    }
+
+    #[test]
+    fn generic_suggested_falls_back_to_url_name() {
+        let dir = Path::new("/tmp");
+        let dest = destination(
+            dir,
+            &url("https://cdn.example.com/media/cat%20photo.jpg?sig=abc"),
+            Some("download.bin"),
+        );
+        assert_eq!(dest, dir.join("cat photo.jpg"));
+    }
+
+    #[test]
+    fn filename_query_param_is_used() {
+        let dir = Path::new("/tmp");
+        let dest = destination(
+            dir,
+            &url("https://cdn.example.com/get?filename=report%202026.pdf&sig=x"),
+            None,
+        );
+        assert_eq!(dest, dir.join("report 2026.pdf"));
+    }
+
+    #[test]
+    fn opaque_url_gets_placeholder_until_sniffed() {
+        let dir = Path::new("/tmp");
+        let dest = destination(
+            dir,
+            &url("https://muse.ai/api/files/9f2c1ab4-0000-4000-8000-000000000000/download"),
+            Some("download.bin"),
+        );
+        assert_eq!(dest, dir.join("download.bin"));
+    }
+
+    #[test]
+    fn suggested_name_cannot_escape_the_folder() {
+        assert_eq!(meaningful("../../evil.png").unwrap(), "evil.png");
+        assert_eq!(meaningful("..\\..\\evil.png").unwrap(), "evil.png");
+        assert_eq!(meaningful("CON.png").unwrap(), "CON_.png");
+        assert_eq!(meaningful("name.png...").unwrap(), "name.png");
+    }
+
+    #[test]
+    fn generic_and_opaque_stems_are_rejected() {
+        for name in [
+            "download.bin",
+            "download__1.bin",
+            "Unknown",
+            "image.png",
+            "12345678.png",
+            "9f2c1ab4000040008000000000000000.png",
+            "aGVsbG8td29ybGQtdGhpcy1pcw.png",
+        ] {
+            assert!(meaningful(name).is_none(), "{name} should be rejected");
+        }
+        for name in ["IMG_20261218_074752.jpg", "my-report.pdf", "cat.png"] {
+            assert!(meaningful(name).is_some(), "{name} should be kept");
+        }
+    }
+
+    #[test]
+    fn sniff_recognises_media_and_documents() {
+        let cases: &[(&[u8], &str)] = &[
+            (&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A], "png"),
+            (&[0xFF, 0xD8, 0xFF, 0xE0], "jpg"),
+            (b"GIF89a", "gif"),
+            (b"RIFF\x24\x00\x00\x00WEBP", "webp"),
+            (b"RIFF\x24\x00\x00\x00WAVE", "wav"),
+            (b"\x00\x00\x00\x18ftypmp42", "mp4"),
+            (b"\x00\x00\x00\x18ftypqt  ", "mov"),
+            (b"\x00\x00\x00\x18ftypavif", "avif"),
+            (b"\x00\x00\x00\x18ftypM4A ", "m4a"),
+            (b"ID3\x04\x00", "mp3"),
+            (b"OggS\x00", "ogg"),
+            (b"fLaC\x00", "flac"),
+            (b"%PDF-1.7", "pdf"),
+            (&[b'P', b'K', 0x03, 0x04], "zip"),
+            (&[0x1F, 0x8B, 0x08], "gz"),
+        ];
+        for (head, ext) in cases {
+            assert_eq!(sniff(head).map(|k| k.ext), Some(*ext), "head {head:?}");
+        }
+        // WebM vs Matroska share the EBML header.
+        let mut webm = vec![0x1A, 0x45, 0xDF, 0xA3];
+        webm.extend_from_slice(b"\x42\x82\x84webm");
+        assert_eq!(sniff(&webm).map(|k| k.ext), Some("webm"));
+        assert_eq!(sniff(&[0x1A, 0x45, 0xDF, 0xA3]).map(|k| k.ext), Some("mkv"));
+        // Executables are never renamed into something runnable.
+        assert_eq!(sniff(b"MZ\x90\x00"), None);
+        assert_eq!(sniff(b"plain text"), None);
+    }
+
+    #[test]
+    fn final_name_fixes_extension_and_generic_stem() {
+        let png = sniff(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        // The reported bug: a real PNG called download.bin.
+        assert_eq!(
+            final_name("download.bin", png, "20261218-074752").unwrap(),
+            "muse-image-20261218-074752.png"
+        );
+        // Meaningful stem, wrong extension: keep stem, fix extension.
+        assert_eq!(
+            final_name("holiday.jpg", png, "20261218-074752").unwrap(),
+            "holiday.png"
+        );
+        // Already right (including alias): keep.
+        assert_eq!(final_name("holiday.png", png, "20261218-074752"), None);
+        let jpg = sniff(&[0xFF, 0xD8, 0xFF]);
+        assert_eq!(final_name("holiday.jpeg", jpg, "20261218-074752"), None);
+        // Unknown contents: meaningful names stay, generic ones get dated.
+        assert_eq!(final_name("notes.bin", None, "20261218-074752"), None);
+        assert_eq!(
+            final_name("download.bin", None, "20261218-074752").unwrap(),
+            "muse-download-20261218-074752.bin"
+        );
+    }
+
+    #[test]
+    fn finalize_renames_on_disk_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("muse-deck-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+
+        let first = dir.join("download.bin");
+        std::fs::write(&first, png).unwrap();
+        let renamed = finalize(&first);
+        assert_eq!(renamed.extension().unwrap(), "png");
+        assert!(renamed
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("muse-image-"));
+        assert!(!first.exists());
+
+        // A second identical download in the same second must not
+        // overwrite the first.
+        let second = dir.join("download.bin");
+        std::fs::write(&second, png).unwrap();
+        let renamed2 = finalize(&second);
+        assert_ne!(renamed, renamed2);
+        assert!(renamed.exists() && renamed2.exists());
+
+        assert!(discard_partial(&renamed2));
+        assert!(!renamed2.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timestamp_formats_known_epochs() {
+        assert_eq!(format_timestamp(0), "19700101-000000");
+        assert_eq!(format_timestamp(1_700_000_000), "20231114-221320");
+        assert_eq!(format_timestamp(1_796_000_000), "20261130-005320");
+    }
+}

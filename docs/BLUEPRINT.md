@@ -148,8 +148,18 @@ for local smoke tests only; any other value is ignored.
 - `window.open` popups to allowed hosts become a real window sharing the
   account's profile and proxy; navigating to muse.ai closes it and
   reloads the account.
-- Downloads go to the OS Downloads folder with sanitized, de-duplicated
-  filenames. Permissions are denied by default.
+- Downloads go to the OS Downloads folder. Naming is layered
+  (`src-tauri/src/download.rs`): the engine-suggested filename (from
+  the page's `download` attribute / `Content-Disposition`) when it is
+  meaningful, else a meaningful URL/query filename, else a
+  placeholder that is renamed after completion by magic-byte
+  sniffing to `muse-<kind>-<timestamp>.<real extension>`. Never name
+  files after the last URL segment alone — Muse CDN URLs end in
+  `/download`, which produced `download.bin` for every image/video
+  (v0.1.5 field bug). Names are sanitized (no path escape, no
+  Windows reserved names) and de-duplicated without overwriting;
+  failed downloads delete their partial file; executables are never
+  sniff-renamed to `.exe`. Permissions are denied by default.
 - Capabilities: `capabilities/default.json` grants IPC to the `shell`
   webview only. Account webviews match no capability and cannot call
   Tauri commands.

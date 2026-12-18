@@ -3,6 +3,10 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.1.6
+
+- **Fixed: downloads saved as `download.bin`.** Images and videos from Muse arrived with no name and a `.bin` extension (the files themselves were intact). The app was discarding the filename the webview engine had already derived from the page (`download` attribute / `Content-Disposition`) and naming every file after the last URL segment — Muse's CDN URLs end in `/download`. Now the suggested name is kept when it means something, a meaningful URL/query filename is the fallback, and after the download finishes the file's magic bytes are sniffed (PNG/JPEG/GIF/WebP/AVIF/HEIC, MP4/MOV/WebM/MKV, MP3/WAV/OGG/FLAC, PDF, ZIP and more) to correct a missing, `.bin`, or wrong extension. When no real name exists the file becomes e.g. `muse-image-20261218-074752.png` / `muse-video-…​.mp4`; name collisions never overwrite. Failed downloads no longer leave a partial `.bin` behind, downloads from sign-in popups follow the same policy, and the toast shows the final filename. Executables are deliberately never sniff-renamed to `.exe`.
+
 ## v0.1.5
 
 - **Fixed: stored VPN profiles became undecryptable after restart** ("Could not decrypt the stored profile"). The `keyring` crate was built without its platform store features, so it silently used an in-memory mock keychain and the vault key died with the process. Real OS keychain backends are now compiled in (Windows Credential Manager / macOS Keychain / Linux Secret Service) and the stored key is read back to prove it persists. **One-time recovery:** profiles stored by 0.1.4 or earlier are marked **Needs re-import** — click **Re-import .conf** and pick the same file once; after that they survive restarts. Same for a saved manual-proxy password.

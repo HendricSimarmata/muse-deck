@@ -1,4 +1,5 @@
 mod backup;
+mod download;
 mod forwarder;
 mod ip;
 mod isolation;
@@ -340,68 +341,43 @@ fn apply_profile(
     }
 }
 
-fn download_destination(app: &AppHandle, url: &Url) -> std::path::PathBuf {
-    let dir = app
-        .path()
-        .download_dir()
-        .unwrap_or_else(|_| std::env::temp_dir());
-    let raw_name = url
-        .path_segments()
-        .and_then(|mut s| s.next_back())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("download")
-        .to_string();
-    let decoded = percent_decode(&raw_name);
-    let safe: String = decoded
-        .chars()
-        .map(|c| {
-            if c.is_control() || "/\\:*?\"<>|".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let safe = if safe.trim().is_empty() || safe == "." || safe == ".." {
-        "download".to_string()
-    } else {
-        safe
-    };
-    let mut candidate = dir.join(&safe);
-    let mut counter = 1;
-    while candidate.exists() {
-        let stem = std::path::Path::new(&safe)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "download".to_string());
-        let ext = std::path::Path::new(&safe)
-            .extension()
-            .map(|s| format!(".{}", s.to_string_lossy()))
-            .unwrap_or_default();
-        candidate = dir.join(format!("{stem} ({counter}){ext}"));
-        counter += 1;
-    }
-    candidate
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                    out.push(byte);
-                    i += 3;
-                    continue;
-                }
-            }
+/// One download policy for account views and sign-in popups alike.
+///
+/// The engine proposes a destination whose filename comes from the
+/// page (`download` attribute / `Content-Disposition`); keep that name
+/// when it means something instead of naming files after the last URL
+/// segment — Muse's CDN URLs end in `/download`, which used to turn
+/// every image and video into `download.bin`. On finish, the file is
+/// renamed to match its actual contents (see `download::finalize`).
+fn handle_download_event(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
+    match event {
+        DownloadEvent::Requested { url, destination } => {
+            let dir = app
+                .path()
+                .download_dir()
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let suggested = destination
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string);
+            *destination = download::destination(&dir, &url, suggested.as_deref());
+            true
         }
-        out.push(bytes[i]);
-        i += 1;
+        DownloadEvent::Finished { path, success, .. } => {
+            match (success, path) {
+                (true, Some(path)) => {
+                    let final_path = download::finalize(&path);
+                    toast(app, &format!("Downloaded to {}", final_path.display()));
+                }
+                (false, Some(path)) if download::discard_partial(&path) => {
+                    toast(app, "Download failed — partial file removed.");
+                }
+                _ => toast(app, "Download failed."),
+            }
+            true
+        }
+        _ => true,
     }
-    String::from_utf8_lossy(&out).to_string()
 }
 
 /// Build one account webview. Created exactly once per account with the
@@ -530,28 +506,18 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 let args = app_popup.state::<AppState>().browser_args.clone();
                 window_builder = window_builder.additional_browser_args(&args);
             }
+            // Downloads from the popup follow the same naming policy
+            // as account views instead of the engine default.
+            let app_popup_download = app_popup.clone();
+            window_builder = window_builder.on_download(move |_webview, event| {
+                handle_download_event(&app_popup_download, event)
+            });
             match window_builder.build() {
                 Ok(window) => NewWindowResponse::Create { window },
                 Err(_) => NewWindowResponse::Deny,
             }
         })
-        .on_download(move |_webview, event| match event {
-            DownloadEvent::Requested { url, destination } => {
-                *destination = download_destination(&app_download, &url);
-                true
-            }
-            DownloadEvent::Finished { path, success, .. } => {
-                if success {
-                    if let Some(path) = path {
-                        toast(&app_download, &format!("Downloaded to {}", path.display()));
-                    }
-                } else {
-                    toast(&app_download, "Download failed.");
-                }
-                true
-            }
-            _ => true,
-        })
+        .on_download(move |_webview, event| handle_download_event(&app_download, event))
         .on_permission_request(|_webview, kind| match kind {
             PermissionKind::ClipboardRead => PermissionResponse::Deny,
             _ => PermissionResponse::Deny,
