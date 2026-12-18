@@ -598,7 +598,9 @@ def main():
     print("[ok] privacy isolation + tes kebocoran tampil", flush=True)
 
     # --- nyalakan VPN: consent -> connecting -> failed fail-closed ---
-    open_drawer()
+    # Switch VPN di bawah lipatan drawer: scroll sampai baris
+    # Impor terlihat, switch tepat di atasnya.
+    scroll_drawer_until(text="Impor file .conf")
     xml = dump_ui()
     switch = find(xml, text="VPN", cls="Switch") or find(xml, cls="Switch")
     if switch is None:
