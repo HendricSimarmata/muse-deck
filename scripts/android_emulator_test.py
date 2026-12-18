@@ -1302,7 +1302,8 @@ def main():
 
     # --- QA: hapus akun AKTIF saat drawer terbuka ---
     node = scroll_drawer_until(
-        desc="Menu akun Akun_Kerja_Utama_Sangat_Panjang_Sekali_2026")
+        # Nama tersimpan dipotong sanitizeName ke 40 karakter.
+        desc="Menu akun Akun_Kerja_Utama_Sangat_Panjang_Sekali_2")
     tap_node(node)
     node, _ = wait_for("menu Hapus akun", text="Hapus akun")
     tap_node(node)
