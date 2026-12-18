@@ -1,0 +1,135 @@
+package com.musedeck.app
+
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Cek pembaruan dari GitHub Releases repo proyek ini.
+ *
+ * Rilis Android ada di repo publik yang sama dengan desktop
+ * (moccalatte/muse-deck), jadi cek ini bekerja tanpa token —
+ * aplikasi TIDAK menanam token GitHub siapa pun (token di dalam
+ * APK bisa diekstrak siapa saja).
+ * Logika versi/lewati di bawah murni dan ter-unit-test.
+ */
+
+data class ReleaseInfo(val version: String, val tag: String, val url: String)
+
+/** "v0.2.4-android" -> "0.2.4". Tag bukan rilis Android -> null. */
+fun androidVersionFromTag(tag: String?): String? {
+    val t = tag?.trim() ?: return null
+    val match = Regex("""^v(\d+)\.(\d+)\.(\d+)-android$""").matchEntire(t)
+        ?: return null
+    return "${match.groupValues[1]}.${match.groupValues[2]}.${match.groupValues[3]}"
+}
+
+/** Bandingkan versi "x.y.z" numerik. Negatif/0/positif seperti compareTo. */
+fun compareVersions(a: String, b: String): Int {
+    fun parts(v: String): List<Int> =
+        v.trim().removePrefix("v").substringBefore("-")
+            .split(".").map { it.toIntOrNull() ?: 0 }
+    val pa = parts(a)
+    val pb = parts(b)
+    for (i in 0 until maxOf(pa.size, pb.size)) {
+        val diff = (pa.getOrElse(i) { 0 }) - (pb.getOrElse(i) { 0 })
+        if (diff != 0) return diff
+    }
+    return 0
+}
+
+/** Rilis Android terbaru dari daftar tag (abaikan tag desktop/lain). */
+fun latestAndroidRelease(releases: List<ReleaseInfo>): ReleaseInfo? =
+    releases.maxWithOrNull { x, y -> compareVersions(x.version, y.version) }
+
+/**
+ * Perlukah pengguna diberi tahu soal [latest]?
+ * Tidak bila: tidak ada rilis, versi sama/lebih lama, atau pengguna
+ * memilih "Lewati versi ini" untuk versi persis itu. Versi yang lebih
+ * baru dari yang dilewati tetap diberitahukan.
+ */
+fun shouldNotifyUpdate(
+    currentVersion: String,
+    latest: ReleaseInfo?,
+    skippedVersion: String?
+): Boolean {
+    if (latest == null) return false
+    if (compareVersions(latest.version, currentVersion) <= 0) return false
+    if (skippedVersion != null &&
+        compareVersions(latest.version, skippedVersion) <= 0
+    ) {
+        return false
+    }
+    return true
+}
+
+/** Cek otomatis dibatasi: paling sering sekali per [minIntervalMs]. */
+fun updateCheckDue(lastCheckMs: Long, nowMs: Long, minIntervalMs: Long): Boolean =
+    lastCheckMs <= 0L || nowMs - lastCheckMs >= minIntervalMs
+
+/** Parse respons JSON GitHub Releases (array). Entri rusak dilewati. */
+fun parseReleasesJson(json: String): List<ReleaseInfo> {
+    val arr = JSONArray(json)
+    val result = mutableListOf<ReleaseInfo>()
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        if (obj.optBoolean("draft", false)) continue
+        val tag = obj.optString("tag_name", "")
+        val version = androidVersionFromTag(tag) ?: continue
+        val url = obj.optString("html_url", "")
+        result.add(ReleaseInfo(version, tag, url))
+    }
+    return result
+}
+
+enum class UpdateFetchError { NOT_ACCESSIBLE, NETWORK, BAD_RESPONSE }
+
+class UpdateFetchException(val kind: UpdateFetchError, message: String) :
+    Exception(message)
+
+const val UPDATE_RELEASES_URL =
+    "https://api.github.com/repos/moccalatte/muse-deck/releases?per_page=20"
+
+/**
+ * Ambil daftar rilis. Harus dipanggil dari thread latar.
+ * 404/403 = daftar rilis tidak bisa diakses — dilaporkan apa
+ * adanya, bukan disamarkan jadi "sudah versi terbaru".
+ */
+fun fetchLatestAndroidRelease(currentVersion: String): ReleaseInfo? {
+    val connection = try {
+        (URL(UPDATE_RELEASES_URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "MuseDeck/$currentVersion (Android)")
+        }
+    } catch (e: Exception) {
+        throw UpdateFetchException(UpdateFetchError.NETWORK, e.message ?: "network")
+    }
+    try {
+        val code = connection.responseCode
+        if (code == 404 || code == 403) {
+            throw UpdateFetchException(
+                UpdateFetchError.NOT_ACCESSIBLE, "HTTP $code"
+            )
+        }
+        if (code != 200) {
+            throw UpdateFetchException(UpdateFetchError.NETWORK, "HTTP $code")
+        }
+        val body = connection.inputStream.bufferedReader().use { it.readText() }
+        val releases = try {
+            parseReleasesJson(body)
+        } catch (e: Exception) {
+            throw UpdateFetchException(
+                UpdateFetchError.BAD_RESPONSE, e.message ?: "parse"
+            )
+        }
+        return latestAndroidRelease(releases)
+    } catch (e: UpdateFetchException) {
+        throw e
+    } catch (e: Exception) {
+        throw UpdateFetchException(UpdateFetchError.NETWORK, e.message ?: "network")
+    } finally {
+        connection.disconnect()
+    }
+}

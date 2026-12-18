@@ -1,0 +1,79 @@
+name: Android emulator smoke test
+
+# Tes UI sungguhan di emulator: launch, tambah akun, import .conf dummy
+# via SAF, consent VpnService, fail-closed saat endpoint mati, matikan VPN,
+# persistensi setelah force-stop. Screenshot tiap tahap jadi artifact.
+# Batas jujur: tunnel provider asli + login Google + HP fisik tidak
+# terbukti dari emulator.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "android/**"
+      - "scripts/android_emulator_test.py"
+      - ".github/workflows/android-emulator.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "scripts/android_emulator_test.py"
+      - ".github/workflows/android-emulator.yml"
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+      - name: Free disk space (emulator userdata needs ~7.4 GB)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk \
+            /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL" || true
+          df -h /
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      # Gate kualitas: unit test + lint release harus bersih sebelum
+      # emulator jalan. Warning lint tidak diabaikan diam-diam:
+      # lintRelease gagal pada error, laporan warning di-upload.
+      - name: Unit tests + lint (gate)
+        working-directory: android
+        run: ./gradlew testDebugUnitTest lintRelease --stacktrace
+      - name: Upload lint report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-lint-report
+          path: android/app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --stacktrace
+      - name: Run emulator smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: Nexus 5X
+          cores: 4
+          ram-size: 4096M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -partition-size 3072
+          disable-animations: true
+          script: python3 scripts/android_emulator_test.py android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload screenshots + logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-artifacts
+          path: emulator-artifacts/
+          if-no-files-found: warn

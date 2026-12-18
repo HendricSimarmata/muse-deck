@@ -9,3 +9,13 @@ src-tauri/gen/
 .env
 .env.*
 !.env.example
+
+# Android (android/)
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/captures/
+*.jks
+*.keystore
+keystore.properties

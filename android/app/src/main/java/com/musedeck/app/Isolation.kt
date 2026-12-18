@@ -1,0 +1,216 @@
+package com.musedeck.app
+
+/**
+ * Privacy isolation Android: timezone/bahasa yang dilihat halaman akun
+ * mengikuti profil VPN (Auto), pilihan sendiri (Custom), atau sistem.
+ * Modul murni (tanpa Android) supaya bisa di-unit-test.
+ *
+ * Batas jujur: ini spoof sinyal browser (Intl/Date/navigator) lewat
+ * document-start script. Timezone yang tersimpan server-side di akun
+ * Muse tidak bisa diubah aplikasi — ubah di settings akun masing-masing.
+ * Geolocation + WebRTC diblokir di script yang sama. Kamera/mikrofon
+ * diputuskan native di WebChromeClient.onPermissionRequest (dialog
+ * izin per akun, hanya muse.ai); script ini melaporkan status
+ * permissions.query mic/kamera sebagai "prompt" supaya situs mencoba
+ * getUserMedia dan dialog native yang memutuskan — bukan "denied"
+ * palsu yang membuat situs menyerah sebelum bertanya. RTCPeerConnection
+ * tetap diblokir walau mikrofon diizinkan, jadi tidak ada IP leak.
+ */
+enum class IsolationMode { AUTO, CUSTOM, SYSTEM }
+
+data class IsolationSettings(
+    val tzMode: IsolationMode = IsolationMode.AUTO,
+    val tzCustom: String = "Asia/Singapore",
+    val langMode: IsolationMode = IsolationMode.AUTO,
+    val langCustom: String = "en-SG"
+)
+
+data class EffectiveIsolation(
+    val timeZone: String?,
+    val language: String?
+)
+
+/** Token negara/kota umum di nama profil / endpoint -> zona IANA + bahasa. */
+private val LOCATION_HINTS: List<Triple<List<String>, String, String>> = listOf(
+    Triple(listOf("singapore", "sg-", "-sg", "sin-", "laksa"), "Asia/Singapore", "en-SG"),
+    Triple(listOf("jakarta", "indonesia", "id-", "-id", "cgk"), "Asia/Jakarta", "id-ID"),
+    Triple(listOf("kuala", "malaysia", "my-", "-my", "kul"), "Asia/Kuala_Lumpur", "en-MY"),
+    Triple(listOf("tokyo", "japan", "jp-", "-jp", "nrt", "hnd"), "Asia/Tokyo", "ja-JP"),
+    Triple(listOf("sydney", "australia", "au-", "-au", "syd"), "Australia/Sydney", "en-AU"),
+    Triple(listOf("melbourne", "mel"), "Australia/Melbourne", "en-AU"),
+    Triple(listOf("perth", "per"), "Australia/Perth", "en-AU"),
+    Triple(listOf("london", "united kingdom", "uk-", "-uk", "gb-", "lhr"), "Europe/London", "en-GB"),
+    Triple(listOf("amsterdam", "netherlands", "nl-", "-nl", "ams"), "Europe/Amsterdam", "nl-NL"),
+    Triple(listOf("frankfurt", "germany", "de-", "-de", "fra"), "Europe/Berlin", "de-DE"),
+    Triple(listOf("zurich", "switzerland", "ch-", "-ch", "zrh"), "Europe/Zurich", "de-CH"),
+    Triple(listOf("paris", "france", "fr-", "-fr", "cdg"), "Europe/Paris", "fr-FR"),
+    Triple(listOf("toronto", "canada", "ca-", "-ca", "yyz"), "America/Toronto", "en-CA"),
+    Triple(listOf("vancouver", "yvr"), "America/Vancouver", "en-CA"),
+    Triple(listOf("new york", "us-", "-us", "nyc", "jfk", "ewr"), "America/New_York", "en-US"),
+    Triple(listOf("chicago", "ord"), "America/Chicago", "en-US"),
+    Triple(listOf("denver", "den"), "America/Denver", "en-US"),
+    Triple(listOf("los angeles", "lax"), "America/Los_Angeles", "en-US"),
+    Triple(listOf("seattle", "sea"), "America/Los_Angeles", "en-US"),
+    Triple(listOf("hong kong", "hk-", "-hk", "hkg"), "Asia/Hong_Kong", "en-HK"),
+    Triple(listOf("taipei", "taiwan", "tw-", "-tw", "tpe"), "Asia/Taipei", "zh-TW"),
+    Triple(listOf("seoul", "korea", "kr-", "-kr", "icn"), "Asia/Seoul", "ko-KR"),
+    Triple(listOf("mumbai", "india", "in-", "-in", "bom"), "Asia/Kolkata", "en-IN"),
+    Triple(listOf("bucharest", "romania", "ro-", "-ro", "otp"), "Europe/Bucharest", "ro-RO"),
+    Triple(listOf("warsaw", "poland", "pl-", "-pl", "waw"), "Europe/Warsaw", "pl-PL")
+)
+
+fun detectLocation(profileName: String?, endpoint: String?): Pair<String, String>? {
+    val hay = "${profileName ?: ""} ${endpoint ?: ""}".lowercase()
+    if (hay.isBlank()) return null
+    // Nama kota/negara utuh dulu, token pendek terakhir supaya "sin-"
+    // tidak menang atas nama eksplisit.
+    for ((tokens, zone, lang) in LOCATION_HINTS) {
+        if (tokens.any { it.length > 4 && hay.contains(it) }) return zone to lang
+    }
+    for ((tokens, zone, lang) in LOCATION_HINTS) {
+        if (tokens.any { hay.contains(it) }) return zone to lang
+    }
+    return null
+}
+
+private val ZONE_RE = Regex("^[A-Za-z_]+(/[A-Za-z_+-]+){0,2}$")
+private val LANG_RE = Regex("^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
+
+fun sanitizeZone(value: String, fallback: String = "UTC"): String =
+    value.trim().takeIf { it == "UTC" || ZONE_RE.matches(it) } ?: fallback
+
+fun sanitizeLanguage(value: String, fallback: String = "en-US"): String =
+    value.trim().takeIf { LANG_RE.matches(it) } ?: fallback
+
+/**
+ * Nilai efektif. Auto + VPN diinginkan: ikut lokasi profil, tak terdeteksi
+ * -> UTC/en-US (jangan bocorkan zona asli di balik IP asing).
+ * Auto + Direct: sistem (null = tidak dispoof, tidak mengarang mismatch).
+ */
+fun effectiveIsolation(
+    settings: IsolationSettings,
+    vpnDesired: Boolean,
+    profileName: String?,
+    endpoint: String?
+): EffectiveIsolation {
+    val detected = detectLocation(profileName, endpoint)
+    val zone = when (settings.tzMode) {
+        IsolationMode.SYSTEM -> null
+        IsolationMode.CUSTOM -> sanitizeZone(settings.tzCustom)
+        IsolationMode.AUTO -> if (vpnDesired) detected?.first ?: "UTC" else null
+    }
+    val lang = when (settings.langMode) {
+        IsolationMode.SYSTEM -> null
+        IsolationMode.CUSTOM -> sanitizeLanguage(settings.langCustom)
+        IsolationMode.AUTO -> if (vpnDesired) detected?.second ?: "en-US" else null
+    }
+    return EffectiveIsolation(zone, lang)
+}
+
+val COMMON_TIMEZONES = listOf(
+    "UTC", "Asia/Singapore", "Asia/Jakarta", "Asia/Kuala_Lumpur", "Asia/Tokyo",
+    "Asia/Hong_Kong", "Asia/Taipei", "Asia/Seoul", "Asia/Kolkata",
+    "Australia/Sydney", "Australia/Melbourne", "Australia/Perth",
+    "Europe/London", "Europe/Amsterdam", "Europe/Berlin", "Europe/Zurich",
+    "Europe/Paris", "Europe/Bucharest", "Europe/Warsaw",
+    "America/New_York", "America/Chicago", "America/Denver",
+    "America/Los_Angeles", "America/Toronto", "America/Vancouver"
+)
+
+val COMMON_LANGUAGES = listOf(
+    "en-US", "en-SG", "en-GB", "en-AU", "id-ID", "ms-MY", "ja-JP",
+    "zh-TW", "ko-KR", "de-DE", "fr-FR", "nl-NL"
+)
+
+/**
+ * Document-start script. Dijalankan sebelum script halaman.
+ * - Intl.DateTimeFormat default + resolvedOptions().timeZone -> zona target
+ * - Date.getTimezoneOffset -> offset zona target (dihitung dari Intl asli)
+ * - navigator.language(s) -> bahasa target
+ * - geolocation selalu error permission-denied; permissions.query untuk
+ *   geolocation/notifications -> denied, camera/microphone -> prompt
+ *   (keputusan asli di dialog native onPermissionRequest)
+ * - RTCPeerConnection diblokir (tidak ada IP lokal/asli lewat WebRTC),
+ *   termasuk saat mikrofon diizinkan untuk voice input
+ */
+fun isolationScript(effective: EffectiveIsolation): String {
+    val zone = effective.timeZone?.let { "'${sanitizeZone(it)}'" } ?: "null"
+    val lang = effective.language?.let { "'${sanitizeLanguage(it)}'" } ?: "null"
+    return """
+(function () {
+  try {
+    var ZONE = $zone;
+    var LANG = $lang;
+    if (ZONE) {
+      var OrigDTF = Intl.DateTimeFormat;
+      var offsetMinutes = null;
+      try {
+        var parts = new OrigDTF('en-US', { timeZone: ZONE, timeZoneName: 'longOffset' })
+          .formatToParts(new Date());
+        for (var i = 0; i < parts.length; i++) {
+          if (parts[i].type === 'timeZoneName') {
+            var m = /GMT([+-])(\d{1,2})(?::(\d{2}))?/.exec(parts[i].value);
+            if (m) {
+              var sign = m[1] === '-' ? 1 : -1;
+              offsetMinutes = sign * (parseInt(m[2], 10) * 60 + parseInt(m[3] || '0', 10));
+            } else if (parts[i].value === 'GMT') { offsetMinutes = 0; }
+          }
+        }
+      } catch (e) {}
+      var PatchedDTF = function (locales, options) {
+        options = Object.assign({}, options || {});
+        if (!options.timeZone) options.timeZone = ZONE;
+        return new OrigDTF(locales, options);
+      };
+      PatchedDTF.prototype = OrigDTF.prototype;
+      PatchedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
+      Intl.DateTimeFormat = PatchedDTF;
+      if (offsetMinutes !== null) {
+        Date.prototype.getTimezoneOffset = function () { return offsetMinutes; };
+      }
+    }
+    if (LANG) {
+      try {
+        Object.defineProperty(navigator, 'language', { get: function () { return LANG; } });
+        Object.defineProperty(navigator, 'languages', {
+          get: function () { return [LANG, LANG.split('-')[0]]; }
+        });
+      } catch (e) {}
+    }
+    try {
+      var denied = function (success, error) {
+        if (error) setTimeout(function () {
+          error({ code: 1, message: 'User denied Geolocation' });
+        }, 0);
+        return 0;
+      };
+      if (navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition = denied;
+        navigator.geolocation.watchPosition = denied;
+      }
+    } catch (e) {}
+    try {
+      if (navigator.permissions && navigator.permissions.query) {
+        var origQuery = navigator.permissions.query.bind(navigator.permissions);
+        navigator.permissions.query = function (desc) {
+          if (desc && ['geolocation', 'notifications'].indexOf(desc.name) >= 0) {
+            return Promise.resolve({ state: 'denied', onchange: null });
+          }
+          if (desc && ['camera', 'microphone'].indexOf(desc.name) >= 0) {
+            // Bukan denied: situs harus mencoba getUserMedia, lalu dialog
+            // izin native Muse Deck yang memutuskan per akun.
+            return Promise.resolve({ state: 'prompt', onchange: null });
+          }
+          return origQuery(desc);
+        };
+      }
+    } catch (e) {}
+    try {
+      var BlockedRTC = function () { throw new Error('WebRTC diblokir Muse Deck'); };
+      window.RTCPeerConnection = BlockedRTC;
+      window.webkitRTCPeerConnection = BlockedRTC;
+    } catch (e) {}
+  } catch (e) {}
+})();
+""".trimIndent()
+}

@@ -1,0 +1,143 @@
+package com.musedeck.app
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+
+/**
+ * Notifikasi sistem untuk peristiwa aplikasi: VPN putus/terhubung
+ * kembali dan download selesai (folder custom). Suara opsional,
+ * bawaan mati. Channel bersuara dan senyap dipisah karena setelan
+ * suara channel Android tidak bisa diubah sesudah dibuat.
+ *
+ * Tidak ada notifikasi tanpa izin POST_NOTIFICATIONS dari pengguna,
+ * dan tiap jenis bisa dimatikan di dialog Notifikasi….
+ */
+object EventNotifications {
+    private const val ID_VPN = 3001
+    private const val ID_DOWNLOAD = 3002
+
+    fun notifyVpnDropped(context: Context, store: Store) {
+        if (!store.notifyVpnEvents) return
+        val id = indonesian(store)
+        post(
+            context, store, ID_VPN, channelBase = "vpn",
+            channelName = if (id) "Status VPN" else "VPN status",
+            title = if (id) {
+                "VPN gagal/terputus — trafik diblokir"
+            } else {
+                "VPN failed/dropped — traffic blocked"
+            },
+            body = if (id) {
+                "Tunnel putus. Muse Deck memblokir trafik akun supaya " +
+                    "IP asli tidak bocor. Buka aplikasi untuk Coba lagi."
+            } else {
+                "The tunnel dropped. Muse Deck is blocking account " +
+                    "traffic so your real IP does not leak. Open the " +
+                    "app to try again."
+            },
+            priority = NotificationCompat.PRIORITY_DEFAULT,
+            importance = NotificationManager.IMPORTANCE_DEFAULT
+        )
+    }
+
+    fun notifyVpnReconnected(context: Context, store: Store) {
+        if (!store.notifyVpnEvents) return
+        val id = indonesian(store)
+        post(
+            context, store, ID_VPN, channelBase = "vpn",
+            channelName = if (id) "Status VPN" else "VPN status",
+            title = if (id) "VPN terhubung kembali" else "VPN reconnected",
+            body = if (id) {
+                "Tunnel naik lagi dan IP terverifikasi berganti."
+            } else {
+                "The tunnel is back up and the IP change is verified."
+            },
+            priority = NotificationCompat.PRIORITY_LOW,
+            importance = NotificationManager.IMPORTANCE_LOW
+        )
+    }
+
+    fun notifyDownloadDone(context: Context, store: Store, fileName: String) {
+        if (!store.notifyDownloads) return
+        val id = indonesian(store)
+        post(
+            context, store, ID_DOWNLOAD, channelBase = "downloads",
+            channelName = if (id) "Download" else "Downloads",
+            title = if (id) "Download selesai" else "Download finished",
+            body = fileName,
+            priority = NotificationCompat.PRIORITY_LOW,
+            importance = NotificationManager.IMPORTANCE_LOW
+        )
+    }
+
+    private fun indonesian(store: Store): Boolean =
+        resolveUiLanguage(store.uiLanguageRaw, null) == UiLanguage.INDONESIAN
+
+    private fun post(
+        context: Context,
+        store: Store,
+        notificationId: Int,
+        channelBase: String,
+        channelName: String,
+        title: String,
+        body: String,
+        priority: Int,
+        importance: Int
+    ) {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val sound = store.notifySound
+        val channelId = if (sound) "${channelBase}_sound" else channelBase
+        val manager = NotificationManagerCompat.from(context)
+        val channel = NotificationChannel(channelId, channelName, importance)
+        if (sound) {
+            channel.setSound(
+                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+        } else {
+            channel.setSound(null, null)
+        }
+        manager.createNotificationChannel(channel)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            context, notificationId, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(priority)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        try {
+            manager.notify(notificationId, notification)
+        } catch (e: SecurityException) {
+            // Izin dicabut di tengah jalan: diam saja.
+        }
+    }
+}

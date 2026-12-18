@@ -1,0 +1,403 @@
+package com.musedeck.app
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.KeyStore
+import java.util.UUID
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+
+/**
+ * Akun Muse di aplikasi ini. [email] hanya untuk autofill field email
+ * login muse.ai (boleh kosong, bisa dimatikan/dihapus pengguna).
+ * Password tidak pernah disimpan di mana pun.
+ */
+data class Account(
+    val id: String,
+    var name: String,
+    var email: String = "",
+    var emailAutofill: Boolean = true,
+    var lastActiveMs: Long = 0L,
+    var sessionStatus: SessionStatus = SessionStatus.NOT_OPENED,
+    /** WebView dimatikan hemat RAM; sesi profil tetap tersimpan. */
+    var sleeping: Boolean = false
+)
+
+/** Tampilan daftar akun: chip daftar mendatar atau kartu grid. */
+enum class AccountViewMode { LIST, GRID }
+
+/** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
+data class VpnProfile(val id: String, var name: String, val endpoint: String)
+
+/**
+ * Penyimpanan lokal Muse Deck Android.
+ *
+ * - Daftar akun/profil + keadaan terakhir: SharedPreferences (tanpa rahasia).
+ * - Isi `.conf`: file terenkripsi AES-GCM di filesDir/profiles/, kunci di
+ *   Android Keystore (tidak bisa diekspor dari perangkat).
+ * - PrivateKey tidak pernah masuk SharedPreferences, log, atau UI.
+ */
+class Store(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("musedeck", Context.MODE_PRIVATE)
+    private val profilesDir = File(appContext.filesDir, "profiles").apply { mkdirs() }
+    private val cookiesDir = File(appContext.filesDir, "cookies").apply { mkdirs() }
+
+    // ---------- akun ----------
+    fun loadAccounts(): MutableList<Account> {
+        val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            MutableList(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                Account(
+                    o.getString("id"),
+                    sanitizeName(o.optString("name"), "Akun"),
+                    // Email rusak/tidak dikenal dibuang, bukan ditebak.
+                    normalizeEmail(o.optString("email", "")) ?: "",
+                    o.optBoolean("emailAutofill", true),
+                    o.optLong("lastActiveMs", 0L),
+                    SessionStatus.entries.firstOrNull {
+                        it.name == o.optString("sessionStatus", "")
+                    } ?: SessionStatus.NOT_OPENED,
+                    o.optBoolean("sleeping", false)
+                )
+            }
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveAccounts(accounts: List<Account>) {
+        val arr = JSONArray()
+        for (a in accounts) {
+            arr.put(
+                JSONObject()
+                    .put("id", a.id)
+                    .put("name", a.name)
+                    .put("email", a.email)
+                    .put("emailAutofill", a.emailAutofill)
+                    .put("lastActiveMs", a.lastActiveMs)
+                    .put("sessionStatus", a.sessionStatus.name)
+                    .put("sleeping", a.sleeping)
+            )
+        }
+        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
+    }
+
+    var activeAccountId: String?
+        get() = prefs.getString(KEY_ACTIVE_ACCOUNT, null)
+        set(value) = prefs.edit().putString(KEY_ACTIVE_ACCOUNT, value).apply()
+
+    // ---------- cookie sesi impor (terenkripsi per akun) ----------
+    // Nilai cookie tidak pernah ke SharedPreferences/log/UI. File
+    // terenkripsi AES-GCM kunci Keystore, sama seperti .conf.
+
+    private fun cookieFile(accountId: String): File {
+        val safe = accountId.replace(Regex("[^A-Za-z0-9-]"), "")
+        return File(cookiesDir, "$safe.enc")
+    }
+
+    fun saveAccountCookies(accountId: String, cookies: List<ImportedCookie>) {
+        val blob = Crypto.encrypt(keystoreKey(), serializeCookies(cookies))
+        val file = cookieFile(accountId)
+        file.writeText(blob)
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
+    }
+
+    /** Cookie tersimpan akun ini; kosong bila tidak ada/rusak. */
+    fun loadAccountCookies(accountId: String): List<ImportedCookie> {
+        val file = cookieFile(accountId)
+        if (!file.exists()) return emptyList()
+        return try {
+            deserializeCookies(Crypto.decrypt(keystoreKey(), file.readText()))
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun hasAccountCookies(accountId: String): Boolean =
+        cookieFile(accountId).exists()
+
+    fun deleteAccountCookies(accountId: String) {
+        cookieFile(accountId).delete()
+    }
+
+    // ---------- profil VPN ----------
+    fun loadProfiles(): MutableList<VpnProfile> {
+        val raw = prefs.getString(KEY_PROFILES, null) ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            MutableList(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                VpnProfile(
+                    o.getString("id"),
+                    sanitizeName(o.optString("name"), "Profil VPN"),
+                    o.optString("endpoint", "")
+                )
+            }
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    private fun saveProfiles(profiles: List<VpnProfile>) {
+        val arr = JSONArray()
+        for (p in profiles) {
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("endpoint", p.endpoint)
+            )
+        }
+        prefs.edit().putString(KEY_PROFILES, arr.toString()).apply()
+    }
+
+    /**
+     * Simpan profil baru dari teks .conf yang SUDAH lolos parser.
+     * Teks dienkripsi sebelum menyentuh disk.
+     */
+    fun addProfile(name: String, confText: String, endpointSummary: String): VpnProfile {
+        val profile = VpnProfile(
+            id = UUID.randomUUID().toString(),
+            name = sanitizeName(name, "Profil VPN"),
+            endpoint = endpointSummary
+        )
+        val blob = Crypto.encrypt(keystoreKey(), confText)
+        val file = profileFile(profile.id)
+        file.writeText(blob)
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
+        val profiles = loadProfiles()
+        profiles.add(profile)
+        saveProfiles(profiles)
+        return profile
+    }
+
+    fun renameProfile(id: String, newName: String) {
+        val profiles = loadProfiles()
+        profiles.firstOrNull { it.id == id }?.name = sanitizeName(newName, "Profil VPN")
+        saveProfiles(profiles)
+    }
+
+    fun deleteProfile(id: String) {
+        profileFile(id).delete()
+        saveProfiles(loadProfiles().filter { it.id != id })
+        if (selectedProfileId == id) selectedProfileId = null
+    }
+
+    /** Baca + dekripsi .conf. Hanya untuk membangun tunnel; jangan tampilkan. */
+    fun readConfText(id: String): String {
+        val file = profileFile(id)
+        if (!file.exists()) {
+            throw WgConfException("File config profil ini hilang. Import ulang file .conf.")
+        }
+        return Crypto.decrypt(keystoreKey(), file.readText())
+    }
+
+    var selectedProfileId: String?
+        get() = prefs.getString(KEY_SELECTED_PROFILE, null)
+        set(value) = prefs.edit().putString(KEY_SELECTED_PROFILE, value).apply()
+
+    // ---------- privacy isolation ----------
+    var isolation: IsolationSettings
+        get() = IsolationSettings(
+            tzMode = parseMode(prefs.getString(KEY_TZ_MODE, null)),
+            tzCustom = prefs.getString(KEY_TZ_CUSTOM, null) ?: "Asia/Singapore",
+            langMode = parseMode(prefs.getString(KEY_LANG_MODE, null)),
+            langCustom = prefs.getString(KEY_LANG_CUSTOM, null) ?: "en-SG"
+        )
+        set(value) = prefs.edit()
+            .putString(KEY_TZ_MODE, value.tzMode.name)
+            .putString(KEY_TZ_CUSTOM, value.tzCustom)
+            .putString(KEY_LANG_MODE, value.langMode.name)
+            .putString(KEY_LANG_CUSTOM, value.langCustom)
+            .apply()
+
+    private fun parseMode(raw: String?): IsolationMode =
+        IsolationMode.entries.firstOrNull { it.name == raw } ?: IsolationMode.AUTO
+
+    // ---------- izin mikrofon/kamera (per akun + host + jenis) ----------
+    fun mediaDecision(
+        accountId: String,
+        host: String,
+        kind: MediaKind
+    ): StoredMediaDecision? =
+        parseMediaPermissionEntry(
+            mediaPermissionKey(accountId, host, kind),
+            prefs.getString(mediaPermissionKey(accountId, host, kind), null)
+        )?.decision
+
+    fun saveMediaDecision(
+        accountId: String,
+        host: String,
+        kind: MediaKind,
+        decision: StoredMediaDecision
+    ) {
+        prefs.edit()
+            .putString(mediaPermissionKey(accountId, host, kind), decision.name)
+            .apply()
+    }
+
+    /** Cabut keputusan tersimpan: request berikutnya ditanya lagi. */
+    fun clearMediaDecision(accountId: String, host: String, kind: MediaKind) {
+        prefs.edit().remove(mediaPermissionKey(accountId, host, kind)).apply()
+    }
+
+    fun listMediaDecisions(): List<MediaPermissionEntry> =
+        prefs.all.entries
+            .mapNotNull { (key, value) ->
+                parseMediaPermissionEntry(key, value as? String)
+            }
+            .sortedWith(compareBy({ it.accountId }, { it.host }, { it.kind.name }))
+
+    fun clearMediaDecisionsForAccount(accountId: String) {
+        val editor = prefs.edit()
+        for (entry in listMediaDecisions()) {
+            if (entry.accountId == accountId) {
+                editor.remove(mediaPermissionKey(entry.accountId, entry.host, entry.kind))
+            }
+        }
+        editor.apply()
+    }
+
+    // ---------- bahasa UI + onboarding ----------
+    // Bahasa tampilan aplikasi saja; TERPISAH dari bahasa halaman
+    // privacy isolation di atas. Null = belum memilih (default sistem).
+    var uiLanguageRaw: String?
+        get() = prefs.getString(KEY_UI_LANGUAGE, null)
+        set(value) = prefs.edit().putString(KEY_UI_LANGUAGE, value).apply()
+
+    /** Tour selesai atau dilewati; tidak ditampilkan paksa lagi. */
+    var onboardingTourDone: Boolean
+        get() = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
+        set(value) = prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).apply()
+
+    /**
+     * True bila sudah ada data dari pemakaian sebelumnya (pengguna lama
+     * hasil update). Harus dicek SEBELUM akun bawaan pertama dibuat,
+     * supaya pengguna baru tidak terdeteksi sebagai pengguna lama.
+     */
+    fun hasExistingData(): Boolean =
+        prefs.contains(KEY_ACCOUNTS) || prefs.contains(KEY_PROFILES) ||
+            prefs.contains(KEY_VPN_DESIRED) || prefs.contains(KEY_TZ_MODE) ||
+            prefs.contains(KEY_LANG_MODE) ||
+            prefs.all.keys.any { isMediaPermissionKey(it) }
+
+    // ---------- tampilan akun + pembaruan ----------
+    var accountViewMode: AccountViewMode
+        get() = AccountViewMode.entries
+            .firstOrNull { it.name == prefs.getString(KEY_ACCOUNT_VIEW, null) }
+            ?: AccountViewMode.LIST
+        set(value) = prefs.edit().putString(KEY_ACCOUNT_VIEW, value.name).apply()
+
+    /** Cek pembaruan saat aplikasi dibuka (dibatasi 24 jam). Bawaan nyala. */
+    var updateAutoCheck: Boolean
+        get() = prefs.getBoolean(KEY_UPDATE_AUTO, true)
+        set(value) = prefs.edit().putBoolean(KEY_UPDATE_AUTO, value).apply()
+
+    /**
+     * Notifikasi pembaruan berkala (WorkManager). Bawaan MATI: hanya
+     * nyala atas pilihan pengguna + izin notifikasi Android.
+     */
+    var updateNotifyEnabled: Boolean
+        get() = prefs.getBoolean(KEY_UPDATE_NOTIFY, false)
+        set(value) = prefs.edit().putBoolean(KEY_UPDATE_NOTIFY, value).apply()
+
+    /** Versi yang dipilih pengguna untuk dilewati ("Lewati versi ini"). */
+    var skippedUpdateVersion: String?
+        get() = prefs.getString(KEY_UPDATE_SKIPPED, null)
+        set(value) = prefs.edit().putString(KEY_UPDATE_SKIPPED, value).apply()
+
+    var lastKnownUpdateVersion: String?
+        get() = prefs.getString(KEY_UPDATE_KNOWN, null)
+        set(value) = prefs.edit().putString(KEY_UPDATE_KNOWN, value).apply()
+
+    var lastUpdateCheckMs: Long
+        get() = prefs.getLong(KEY_UPDATE_LAST_CHECK, 0L)
+        set(value) = prefs.edit().putLong(KEY_UPDATE_LAST_CHECK, value).apply()
+
+    // ---------- folder download + notifikasi peristiwa ----------
+    /** URI tree SAF folder download pilihan pengguna; null = Downloads. */
+    var downloadTreeUri: String?
+        get() = prefs.getString(KEY_DOWNLOAD_TREE, null)
+        set(value) = prefs.edit().putString(KEY_DOWNLOAD_TREE, value).apply()
+
+    /** Notifikasi VPN putus/terhubung kembali. Bawaan nyala (tetap
+     *  butuh izin notifikasi Android dari pengguna). */
+    var notifyVpnEvents: Boolean
+        get() = prefs.getBoolean(KEY_NOTIFY_VPN, true)
+        set(value) = prefs.edit().putBoolean(KEY_NOTIFY_VPN, value).apply()
+
+    var notifyDownloads: Boolean
+        get() = prefs.getBoolean(KEY_NOTIFY_DOWNLOAD, true)
+        set(value) = prefs.edit().putBoolean(KEY_NOTIFY_DOWNLOAD, value).apply()
+
+    /** Suara notifikasi peristiwa. Bawaan mati (senyap). */
+    var notifySound: Boolean
+        get() = prefs.getBoolean(KEY_NOTIFY_SOUND, false)
+        set(value) = prefs.edit().putBoolean(KEY_NOTIFY_SOUND, value).apply()
+
+    // ---------- keadaan VPN terakhir (untuk startup fail-closed) ----------
+    var vpnDesiredOn: Boolean
+        get() = prefs.getBoolean(KEY_VPN_DESIRED, false)
+        set(value) = prefs.edit().putBoolean(KEY_VPN_DESIRED, value).apply()
+
+    private fun profileFile(id: String): File {
+        // id selalu UUID dari kita; tetap saring supaya tidak ada path traversal.
+        val safe = id.replace(Regex("[^A-Za-z0-9-]"), "")
+        return File(profilesDir, "$safe.enc")
+    }
+
+    private fun keystoreKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return generator.generateKey()
+    }
+
+    companion object {
+        private const val KEY_ALIAS = "musedeck-conf-key"
+        private const val KEY_ACCOUNTS = "accounts"
+        private const val KEY_ACTIVE_ACCOUNT = "activeAccountId"
+        private const val KEY_PROFILES = "profiles"
+        private const val KEY_SELECTED_PROFILE = "selectedProfileId"
+        private const val KEY_VPN_DESIRED = "vpnDesiredOn"
+        private const val KEY_TZ_MODE = "isolationTzMode"
+        private const val KEY_TZ_CUSTOM = "isolationTzCustom"
+        private const val KEY_LANG_MODE = "isolationLangMode"
+        private const val KEY_LANG_CUSTOM = "isolationLangCustom"
+        private const val KEY_UI_LANGUAGE = "uiLanguage"
+        private const val KEY_ONBOARDING_DONE = "onboardingTourDone"
+        private const val KEY_ACCOUNT_VIEW = "accountViewMode"
+        private const val KEY_UPDATE_AUTO = "updateAutoCheck"
+        private const val KEY_UPDATE_NOTIFY = "updateNotifyEnabled"
+        private const val KEY_UPDATE_SKIPPED = "skippedUpdateVersion"
+        private const val KEY_UPDATE_KNOWN = "lastKnownUpdateVersion"
+        private const val KEY_UPDATE_LAST_CHECK = "lastUpdateCheckMs"
+        private const val KEY_DOWNLOAD_TREE = "downloadTreeUri"
+        private const val KEY_NOTIFY_VPN = "notifyVpnEvents"
+        private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
+        private const val KEY_NOTIFY_SOUND = "notifySound"
+    }
+}

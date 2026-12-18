@@ -1,0 +1,139 @@
+package com.musedeck.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Base64
+
+class WgConfTest {
+    private fun key(byte: Int): String =
+        Base64.getEncoder().encodeToString(ByteArray(32) { byte.toByte() })
+
+    private fun validConf(extraInterface: String = "", extraPeer: String = ""): String = """
+        [Interface]
+        PrivateKey = ${key(1)}
+        Address = 10.64.0.2/32, fd00::2/128
+        DNS = 10.64.0.1
+        $extraInterface
+
+        [Peer]
+        PublicKey = ${key(2)}
+        PresharedKey = ${key(3)}
+        AllowedIPs = 0.0.0.0/0, ::/0
+        Endpoint = au-syd.windscribe.com:443
+        PersistentKeepalive = 25
+        $extraPeer
+    """.trimIndent()
+
+    @Test
+    fun `parse config valid ala Windscribe`() {
+        val conf = WgConfParser.parse(validConf())
+        assertEquals("au-syd.windscribe.com", conf.peer.endpoint.host)
+        assertEquals(443, conf.peer.endpoint.port)
+        assertEquals(2, conf.iface.address.size)
+        assertEquals(listOf("10.64.0.1"), conf.iface.dns)
+        assertEquals(25, conf.peer.persistentKeepalive)
+        assertEquals("au-syd.windscribe.com:443", conf.summary())
+    }
+
+    @Test
+    fun `runtime conf menyuntikkan IncludedApplications package sendiri`() {
+        val conf = WgConfParser.parse(validConf())
+        val runtime = WgConfParser.buildRuntimeConf(conf, "com.musedeck.app")
+        assertTrue(runtime.contains("IncludedApplications = com.musedeck.app"))
+        assertFalse(runtime.contains("ExcludedApplications"))
+        // Suntikan ada di [Interface], sebelum [Peer].
+        assertTrue(
+            runtime.indexOf("IncludedApplications") < runtime.indexOf("[Peer]")
+        )
+    }
+
+    @Test
+    fun `IncludedApplications bawaan file dibuang dan diganti package sendiri`() {
+        val conf = WgConfParser.parse(
+            validConf(
+                extraInterface = "IncludedApplications = com.aplikasi.lain, com.jahat.app\n" +
+                    "ExcludedApplications = com.musedeck.app"
+            )
+        )
+        val runtime = WgConfParser.buildRuntimeConf(conf, "com.musedeck.app")
+        assertTrue(runtime.contains("IncludedApplications = com.musedeck.app"))
+        assertFalse(runtime.contains("com.aplikasi.lain"))
+        assertFalse(runtime.contains("com.jahat.app"))
+        assertFalse(runtime.contains("ExcludedApplications"))
+    }
+
+    @Test
+    fun `atribut berbahaya ditolak`() {
+        for (bad in listOf("PostUp = rm -rf /", "PreUp = echo hi", "Table = off", "SaveConfig = true")) {
+            val e = assertThrows(WgConfException::class.java) {
+                WgConfParser.parse(validConf(extraInterface = bad))
+            }
+            assertTrue(e.message!!.contains("ditolak demi keamanan"))
+        }
+    }
+
+    @Test
+    fun `kunci asing ditolak`() {
+        assertThrows(WgConfException::class.java) {
+            WgConfParser.parse(validConf(extraInterface = "FooBar = 1"))
+        }
+        assertThrows(WgConfException::class.java) {
+            WgConfParser.parse(validConf(extraPeer = "FooBar = 1"))
+        }
+        assertThrows(WgConfException::class.java) {
+            WgConfParser.parse(validConf() + "\n[Socks5]\nBindAddress = 127.0.0.1:1\n")
+        }
+    }
+
+    @Test
+    fun `config rusak ditolak dengan pesan plain tanpa key`() {
+        val cases = listOf(
+            "",
+            "bukan config sama sekali",
+            "[Interface]\nAddress = 10.0.0.2/32\n",
+            validConf().replace(key(1), "bukan-base64-key"),
+            validConf().replace("au-syd.windscribe.com:443", "tanpa-port"),
+            validConf().replace("au-syd.windscribe.com:443", "host:99999"),
+            validConf().replace("0.0.0.0/0, ::/0", "bukan-cidr"),
+            validConf().replace("10.64.0.2/32, fd00::2/128", "10.64.0.2"),
+            validConf() + "\n[Peer]\nPublicKey = ${key(9)}\n"
+        )
+        for (text in cases) {
+            val e = assertThrows(WgConfException::class.java) { WgConfParser.parse(text) }
+            assertFalse(
+                "pesan error tidak boleh memuat private key",
+                e.message!!.contains(key(1))
+            )
+        }
+    }
+
+    @Test
+    fun `endpoint IPv6 dan hostname diterima`() {
+        val v6 = WgConfParser.parseEndpoint("[2001:db8::1]:51820")
+        assertEquals("2001:db8::1", v6.host)
+        assertEquals(51820, v6.port)
+        assertThrows(WgConfException::class.java) { WgConfParser.parseEndpoint("[2001:db8::1]") }
+        assertThrows(WgConfException::class.java) { WgConfParser.parseEndpoint("host:0") }
+    }
+
+    @Test
+    fun `validasi key ketat`() {
+        assertTrue(WgConfParser.isValidKey(key(7)))
+        assertFalse(WgConfParser.isValidKey(""))
+        assertFalse(WgConfParser.isValidKey(key(7).dropLast(2)))
+        assertFalse(WgConfParser.isValidKey("!!!!"))
+    }
+
+    @Test
+    fun `sanitasi nama akun dan profil`() {
+        assertEquals("Akun 1", sanitizeName("  Akun   1  "))
+        assertEquals("etc passwd", sanitizeName("../../etc/passwd"))
+        assertEquals("Tanpa nama", sanitizeName(""))
+        assertEquals("Tanpa nama", sanitizeName(null))
+        assertEquals("a b", sanitizeName("a/b"))
+        assertTrue(sanitizeName("x".repeat(100)).length <= 40)
+    }
+}

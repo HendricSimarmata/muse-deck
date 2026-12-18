@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Pengecualian lint yang disengaja dan tercatat (bukan diam-diam).
+  Semua warning lain adalah error (warningsAsErrors).
+
+  GradleDependency + OldTargetApi: versi AndroidX terbaru menuntut
+  Android Gradle Plugin 9.1+ dan compileSdk 37, sedangkan toolchain
+  proyek terpin di AGP 8.7.3 / compileSdk 35 yang terbukti stabil di CI.
+  Naikkan toolchain sebagai pekerjaan tersendiri, lalu hapus dua
+  pengecualian ini dan bump dependensi + targetSdk bersamaan.
+-->
+<lint>
+    <issue id="GradleDependency" severity="ignore" />
+    <issue id="OldTargetApi" severity="ignore" />
+</lint>

@@ -3,6 +3,16 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## Unreleased
+
+- **Android moved into this repository** — one download door for
+  every platform. The Android app (`android/`, Kotlin) and its CI
+  (unit tests, lint, emulator smoke) now live here next to the
+  desktop app, and the v0.2.4 APK is attached to the v0.1.8
+  release. The Android signing key changed after v0.2.4: the next
+  Android release needs a one-time uninstall before installing
+  (see the README); v0.2.4 itself installs normally.
+
 ## v0.1.8
 
 - **New (optional): VLESS/VMess and SSH routes** under Internet

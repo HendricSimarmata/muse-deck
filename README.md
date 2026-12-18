@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/moccalatte/muse-deck/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/moccalatte/muse-deck"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
-  <img alt="Platforms: Windows, macOS, Linux" src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey">
+  <img alt="Platforms: Windows, macOS, Linux, Android" src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-lightgrey">
   <img alt="Built with Rust and Tauri" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri-orange">
   <a href="https://github.com/moccalatte/muse-deck/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/moccalatte/muse-deck/total?style=flat-square"></a>
 </p>
@@ -48,6 +48,11 @@ Grab the installer for your OS from the [latest release](https://github.com/mocc
 | Windows 10/11 x64 | `Muse.Deck_<version>_x64-setup.exe` (or the `.msi`) |
 | macOS 14+ (Apple Silicon & Intel) | `Muse.Deck_<version>_aarch64.dmg` / `Muse.Deck_<version>_x64.dmg` |
 | Linux x64 | `Muse.Deck_<version>_amd64.deb` or `.AppImage` (bundles WebKitGTK) |
+| Android 8.0+ (phone/tablet) | `MuseDeck-<version>-android.apk` (in the same release) |
+
+Everything — desktop installers and the Android APK — is in this
+one repository's releases. There is no separate Android download
+page to hunt for.
 
 Verify your download against `SHA256SUMS.txt` in the same release:
 
@@ -56,6 +61,60 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
 > Installers are not code-signed yet, so Windows SmartScreen / macOS Gatekeeper may warn on first launch. On Windows choose **More info → Run anyway**; on macOS right-click the app and choose **Open**. Installing over an older version keeps your accounts and profiles — on Windows the installer closes a running Muse Deck (including its tray icon and VPN engine) by itself, so you do not need to quit the app first.
+
+### Install the Android APK (step by step)
+
+1. On your phone, open the
+   [latest release](https://github.com/moccalatte/muse-deck/releases/latest)
+   and download `MuseDeck-<version>-android.apk`.
+2. Tap the downloaded file. Android will ask whether your browser
+   (or Files app) may install apps — choose **Allow** for that app
+   only. This is normal for any APK installed outside the Play
+   Store; you can turn the permission off again afterwards in
+   Android Settings → Apps → Special access → Install unknown apps.
+3. Tap **Install**, then **Open**. Pick your language, follow the
+   short tour, sign in, import a WireGuard `.conf`, flip the VPN
+   switch. Android asks once for VPN permission — that is the
+   built-in tunnel; only Muse Deck's own traffic uses it, your
+   other apps keep their normal IP.
+4. Updating: download the newer APK from the same page and install
+   it over the old one; accounts and profiles stay.
+
+> **One-time signing change (please read):** the Android signing
+> key changed after v0.2.4. The v0.2.4 APK installs normally, but
+> the **next** Android release is signed with the new key, so
+> Android will refuse to install it over v0.2.4 ("app not
+> installed" / signature mismatch). Uninstall Muse Deck once,
+> then install the new APK — you will sign in to your accounts
+> again. After that one time, updates install over the old
+> version as usual.
+
+### Pasang APK Android (langkah demi langkah)
+
+1. Di HP, buka
+   [rilis terbaru](https://github.com/moccalatte/muse-deck/releases/latest)
+   lalu unduh `MuseDeck-<versi>-android.apk`.
+2. Ketuk file hasil unduhan. Android akan bertanya apakah browser
+   (atau aplikasi Files) boleh memasang aplikasi — pilih
+   **Izinkan/Allow** untuk aplikasi itu saja. Ini normal untuk APK
+   di luar Play Store; izinnya bisa dimatikan lagi sesudahnya di
+   Pengaturan Android → Aplikasi → Akses khusus → Instal aplikasi
+   tidak dikenal.
+3. Ketuk **Install**, lalu **Open/Buka**. Pilih bahasa, ikuti tur
+   singkatnya, masuk akun, impor `.conf` WireGuard, nyalakan
+   saklar VPN. Android meminta izin VPN sekali — itu tunnel
+   bawaannya; hanya trafik Muse Deck yang memakainya, aplikasi
+   lain tetap IP biasa.
+4. Memperbarui: unduh APK yang lebih baru dari halaman yang sama
+   dan pasang menimpa yang lama; akun dan profil tetap ada.
+
+> **Perubahan tanda tangan sekali saja (tolong dibaca):** kunci
+> tanda tangan Android berganti sesudah v0.2.4. APK v0.2.4 terpasang
+> normal, tetapi rilis Android **berikutnya** ditandatangani kunci
+> baru, jadi Android menolak memasangnya menimpa v0.2.4 ("aplikasi
+> tidak terpasang" / tanda tangan tidak cocok). Copot Muse Deck
+> sekali, lalu pasang APK barunya — kamu masuk akun lagi. Sesudah
+> sekali itu, pembaruan terpasang menimpa seperti biasa.
 
 ## Quick start
 
@@ -250,7 +309,6 @@ npm run typecheck
 
 ## Roadmap
 
-- Android version
 - OpenVPN engine (ExpressVPN, PIA, and other `.ovpn` providers)
 - Code-signed installers
 
