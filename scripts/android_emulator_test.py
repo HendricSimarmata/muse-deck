@@ -207,7 +207,7 @@ def tap_account_row(name):
     tap_node(row)
 
 
-def scroll_drawer_until(desc=None, text=None, contains=None, tries=14):
+def scroll_drawer_until(desc=None, text=None, contains=None, tries=22):
     open_drawer()
     for _ in range(tries):
         xml = dump_ui()
@@ -217,13 +217,15 @@ def scroll_drawer_until(desc=None, text=None, contains=None, tries=14):
             node = find(xml, contains=contains)
         else:
             node = find(xml, text=text)
-        if node is not None and bounds_center(node)[1] <= 1750:
+        if node is not None and bounds_center(node)[1] <= 1800:
             return node
         size = adb("shell", "wm", "size")
         m = re.search(r"(\d+)x(\d+)", size)
         height = int(m.group(2)) if m else 1920
-        y1 = int(height * 0.73)
-        y2 = int(height * 0.31)
+        # Langkah kecil: swipe besar melompati baris target
+        # (terlihat di dump lalu hilang ke atas viewport).
+        y1 = int(height * 0.66)
+        y2 = int(height * 0.42)
         adb("shell", "input", "swipe", "300", str(y1), "300",
             str(y2), "350")
         time.sleep(1.0)
