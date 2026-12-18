@@ -634,13 +634,13 @@ class MainActivity : AppCompatActivity() {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             )
         }
-        statusText = label(s("VPN mati", "VPN off"), 17f, bold = true).apply {
+        statusText = label(s("VPN mati", "VPN off"), 16f, bold = true).apply {
             isSingleLine = false
             maxLines = 2
             ellipsize = null
         }
         statusColumn.addView(statusText)
-        ipText = label("IP: —", 12f, color = inkSecondary).apply {
+        ipText = label("IP: —", 11f, color = inkSecondary).apply {
             typeface = Typeface.MONOSPACE
             isSingleLine = false
             maxLines = 2
@@ -650,7 +650,7 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(statusColumn)
         vpnSwitch = SwitchCompat(this).apply {
             setText(R.string.vpn_label)
-            textSize = 16f
+            textSize = 15f
             setTextColor(ink)
             setTypeface(typeface, Typeface.BOLD)
             minHeight = dp(48)
@@ -669,6 +669,7 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(
             smallButton(s("⚙ Pengaturan", "⚙ Settings")) { settingsDialog() }
                 .apply {
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
                     contentDescription = s("Buka Pengaturan", "Open Settings")
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -794,15 +795,17 @@ class MainActivity : AppCompatActivity() {
         }
         fun navButton(text: String, desc: String, weight: Float, action: () -> Unit) =
             smallButton(text, action).apply {
+                textSize = 14f
+                setPadding(dp(4), dp(8), dp(4), dp(8))
                 contentDescription = desc
                 layoutParams = LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, weight
                 ).apply { marginEnd = dp(6) }
             }
-        bottomBar.addView(navButton("‹", s("Kembali ke halaman sebelumnya", "Back to the previous page"), 0.7f) {
+        bottomBar.addView(navButton("‹", s("Kembali ke halaman sebelumnya", "Back to the previous page"), 0.55f) {
             activeWebView()?.let { if (it.canGoBack()) it.goBack() }
         })
-        bottomBar.addView(navButton("›", s("Maju ke halaman berikutnya", "Forward to the next page"), 0.7f) {
+        bottomBar.addView(navButton("›", s("Maju ke halaman berikutnya", "Forward to the next page"), 0.55f) {
             activeWebView()?.let { if (it.canGoForward()) it.goForward() }
         })
         bottomBar.addView(navButton(s("Muat ulang", "Reload"), s("Muat ulang halaman", "Reload the page"), 1.4f) {
@@ -851,13 +854,13 @@ class MainActivity : AppCompatActivity() {
             container.addView(
                 smallButton(text).apply {
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    textSize = 17f
-                    minHeight = dp(56)
-                    setPadding(dp(16), dp(10), dp(16), dp(10))
+                    textSize = 16f
+                    minHeight = dp(52)
+                    setPadding(dp(16), dp(6), dp(16), dp(6))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(8) }
+                    ).apply { topMargin = dp(6) }
                     setOnClickListener {
                         dialog.dismiss()
                         action()

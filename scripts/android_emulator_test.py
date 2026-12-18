@@ -146,6 +146,14 @@ def open_settings_row(row_text, settings_text="⚙ Pengaturan"):
     row, xml = wait_for(f"baris Pengaturan {row_text}", text=row_text)
     assert row.get("clickable") == "true", f"baris {row_text} tidak clickable"
     assert_within_screen(xml, f"Pengaturan sebelum {row_text}")
+    # Baris di bawah lipatan dialog (font besar): geser dulu supaya
+    # pusat tombol benar-benar di dalam layar sebelum diketuk.
+    _x, y = bounds_center(row)
+    if y > 1700:
+        adb("shell", "input", "swipe", "540", "1400", "540", "700", "300")
+        time.sleep(1.2)
+        row, _ = wait_for(f"baris Pengaturan {row_text} (scroll)",
+                          text=row_text)
     tap_node(row)
 
 
@@ -558,11 +566,22 @@ def main():
     node, _ = wait_for("tombol Pengaturan 360dp", text="⚙ Pengaturan")
     tap_node(node)
     for row in ("Impor file .conf", "Privasi", "Tes kebocoran", "Bahasa",
-                "Pembaruan", "Diagnostik", "Folder unduhan", "Notifikasi"):
+                "Pembaruan", "Diagnostik"):
         wait_for(f"baris utuh 360dp {row}", text=row)
     assert_within_screen(dump_ui(), "Pengaturan 360dp font 1.3")
     screenshot("settings-360dp-font-besar")
+    # Baris terakhir di bawah lipatan: geser dialog, harus utuh juga.
+    adb("shell", "input", "swipe", "540", "1400", "540", "700", "300")
+    time.sleep(1.2)
+    for row in ("Folder unduhan", "Notifikasi"):
+        wait_for(f"baris utuh 360dp {row}", text=row)
+    assert_within_screen(dump_ui(), "Pengaturan 360dp font 1.3 (scroll)")
+    screenshot("settings-360dp-font-besar-scroll")
+    node, _ = wait_for("tombol Tutup Pengaturan 360dp", text="Tutup")
+    tap_node(node)
     # Baris tetap bisa diklik nyata pada font besar.
+    node, _ = wait_for("tombol Pengaturan 360dp (lagi)", text="⚙ Pengaturan")
+    tap_node(node)
     node, _ = wait_for("baris Bahasa 360dp", text="Bahasa")
     tap_node(node)
     wait_for("dialog Bahasa dari 360dp", contains="Bahasa tampilan")
