@@ -988,6 +988,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun openDrawer() {
         if (::drawerLayout.isInitialized) {
+            // Selalu mulai dari atas (daftar akun dulu), bukan sisa
+            // scroll tour/pengaturan sebelumnya.
+            if (::drawerScroll.isInitialized) drawerScroll.scrollTo(0, 0)
             drawerLayout.openDrawer(GravityCompat.START)
         }
     }

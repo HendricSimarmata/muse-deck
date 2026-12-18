@@ -159,8 +159,10 @@ def assert_within_screen(xml, label):
 
 def drawer_open(xml=None):
     xml = xml or dump_ui()
-    return (find(xml, text="Jalur internet") is not None
-            or find(xml, text="Internet route") is not None)
+    # Drawer bisa ter-scroll: baris mana pun yang terlihat = terbuka.
+    return any(find(xml, text=row) is not None for row in (
+        "Jalur internet", "Internet route", "Ulangi tour",
+        "Replay the tour", "+ Tambah akun", "+ Add account"))
 
 
 def open_drawer():
