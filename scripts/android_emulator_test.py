@@ -209,7 +209,7 @@ def scroll_drawer_until(desc=None, text=None, contains=None, tries=8):
             node = find(xml, contains=contains)
         else:
             node = find(xml, text=text)
-        if node is not None and bounds_center(node)[1] <= 1500:
+        if node is not None and bounds_center(node)[1] <= 1750:
             return node
         adb("shell", "input", "swipe", "300", "1400", "300", "600", "300")
         time.sleep(1.0)
