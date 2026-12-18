@@ -9,10 +9,10 @@ import org.junit.Test
 class UpdateCheckTest {
 
     @Test
-    fun `tag android terbaca, tag lain diabaikan`() {
+    fun `tag gabungan dan android lama terbaca, tag lain diabaikan`() {
+        assertEquals("0.3.0", androidVersionFromTag("v0.3.0"))
+        assertEquals("0.2.6", androidVersionFromTag("v0.2.6-android"))
         assertEquals("0.2.4", androidVersionFromTag("v0.2.4-android"))
-        assertNull(androidVersionFromTag("v0.1.8"))
-        assertNull(androidVersionFromTag("v0.2.4"))
         assertNull(androidVersionFromTag("rilis-0.2.4-android"))
         assertNull(androidVersionFromTag(null))
     }
@@ -56,7 +56,9 @@ class UpdateCheckTest {
             ]
         """.trimIndent()
         val releases = parseReleasesJson(json)
-        assertEquals(2, releases.size)
+        // v0.1.8 (desktop lama) ikut terbaca sebagai versi lama;
+        // yang dipilih tetap yang tertinggi, draft tetap dilewati.
+        assertEquals(3, releases.size)
         assertEquals("0.2.4", latestAndroidRelease(releases)?.version)
     }
 

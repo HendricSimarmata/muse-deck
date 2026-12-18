@@ -3,6 +3,38 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.3.0 (unified release — all platforms)
+
+- **One release for every platform from now on.** Desktop
+  (v0.1.9) and Android (v0.2.6) version lines merge into a
+  single v0.3.0 — the first number above both, so no platform's
+  version goes backwards. One tag builds the Windows/macOS/
+  Linux installers and the signed Android APK and publishes
+  them on one release page with one combined `SHA256SUMS.txt`.
+  Separate `vX.Y.Z-android` releases are retired; the Android
+  update check understands the unified tag (and still reads
+  the old `-android` tags).
+- **Android: ☰ side menu.** The main screen is now clean — a
+  slim top bar (☰ menu button, active account name, short VPN
+  status), the Muse page filling the rest, and the small
+  bottom bar. Accounts (+ Add account), Internet route
+  (status, IP, VPN switch, import .conf, manage profiles),
+  and Settings (privacy, leak test, language, updates,
+  diagnostics, download folder, notifications, replay tour)
+  live in a drawer that opens with ☰ or a left-edge swipe and
+  closes on outside tap, Back, or picking an account.
+- **Android: tour rebuilt on the real UI.** After picking a
+  language, the numbered tour points at the actual ☰ button,
+  account list, + Add account, VPN switch, and Settings —
+  opening the drawer on the steps that live there — with large
+  Next/Back/Skip buttons. Replay it anytime from
+  ☰ → Settings → Replay the tour.
+- All previous Android features kept: fail-closed VPN,
+  .conf import, privacy isolation, leak test, cookie/e-mail
+  per account, notifications, downloads, update check,
+  diagnostics, sleep On/Off, honest sign-in status. Verified
+  in the emulator at 360dp with large font, light and dark.
+
 ## v0.2.6 (Android)
 
 - **Main screen rebuilt simple.** The giant "Internet route"

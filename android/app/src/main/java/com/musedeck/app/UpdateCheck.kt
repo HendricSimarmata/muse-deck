@@ -16,10 +16,15 @@ import java.net.URL
 
 data class ReleaseInfo(val version: String, val tag: String, val url: String)
 
-/** "v0.2.4-android" -> "0.2.4". Tag bukan rilis Android -> null. */
+/**
+ * "v0.3.0" -> "0.3.0" (rilis gabungan semua platform, mulai
+ * v0.3.0). Tag lama "v0.2.6-android" tetap terbaca supaya
+ * riwayat rilis Android terpisah tidak hilang dari cek ini.
+ * Tag lain -> null.
+ */
 fun androidVersionFromTag(tag: String?): String? {
     val t = tag?.trim() ?: return null
-    val match = Regex("""^v(\d+)\.(\d+)\.(\d+)-android$""").matchEntire(t)
+    val match = Regex("""^v(\d+)\.(\d+)\.(\d+)(-android)?$""").matchEntire(t)
         ?: return null
     return "${match.groupValues[1]}.${match.groupValues[2]}.${match.groupValues[3]}"
 }
@@ -38,7 +43,7 @@ fun compareVersions(a: String, b: String): Int {
     return 0
 }
 
-/** Rilis Android terbaru dari daftar tag (abaikan tag desktop/lain). */
+/** Rilis terbaru dari daftar tag (gabungan + Android lama). */
 fun latestAndroidRelease(releases: List<ReleaseInfo>): ReleaseInfo? =
     releases.maxWithOrNull { x, y -> compareVersions(x.version, y.version) }
 

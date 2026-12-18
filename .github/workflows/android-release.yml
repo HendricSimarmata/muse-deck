@@ -1,18 +1,29 @@
-name: Release Muse Deck Android only
+name: Build Muse Deck Android APK (for the unified release)
 
-# Rilis Android saja (APK bertanda tangan kunci rilis + SHA256SUMS),
-# tanpa membangun ulang desktop yang tidak berubah.
-# Tag contoh: v0.2.1-android. Keystore hanya dari Actions secrets;
-# workflow gagal tanpa secret, tidak diam-diam debug-signed.
+# Sejak v0.3.0 Muse Deck memakai SATU rilis gabungan untuk semua
+# platform (Windows/macOS/Linux/Android): satu tag, satu halaman
+# rilis, satu SHA256SUMS.txt. Workflow ini TIDAK membuat rilis
+# sendiri lagi — ia hanya membangun APK bertanda tangan kunci
+# rilis dan meng-upload-nya sebagai artifact untuk digabung oleh
+# release.yml. workflow_dispatch manual juga hanya menghasilkan
+# artifact (untuk cek build), bukan rilis terpisah.
+# Keystore hanya dari Actions secrets; workflow gagal tanpa
+# secret, tidak diam-diam debug-signed.
 on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag rilis gabungan, mis. v0.3.0"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag rilis Android, mis. v0.2.1-android"
+        description: "Tag/versi untuk nama APK, mis. v0.3.0 (build saja, tanpa rilis)"
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   android-release:
@@ -34,7 +45,7 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "Secret ANDROID_KEYSTORE_BASE64 kosong. Rilis Android wajib ditandatangani kunci rilis."
+            echo "Secret ANDROID_KEYSTORE_BASE64 kosong. APK rilis wajib ditandatangani kunci rilis."
             exit 1
           fi
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/musedeck-release.p12"
@@ -48,34 +59,24 @@ jobs:
           MUSEDECK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           MUSEDECK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew testDebugUnitTest lintRelease assembleRelease --stacktrace
-      - name: Rename + verify APK + checksums
+      - name: Rename + verify APK (versionName must match the tag)
         env:
-          TAG: ${{ github.event.inputs.tag }}
+          TAG: ${{ inputs.tag }}
         run: |
           VERSION="${TAG#v}"; VERSION="${VERSION%-android}"
           APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -1)
           mkdir -p release-assets
           cp "$APK" "release-assets/MuseDeck-${VERSION}-android.apk"
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "release-assets/MuseDeck-${VERSION}-android.apk" | head -5
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "release-assets/MuseDeck-${VERSION}-android.apk" \
+            | grep -q "versionName='${VERSION}'" || {
+              echo "versionName APK tidak sama dengan tag ${TAG}"; exit 1; }
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "release-assets/MuseDeck-${VERSION}-android.apk"
           unzip -l "release-assets/MuseDeck-${VERSION}-android.apk" | grep -E "lib/.*\.so"
-          cd release-assets && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
-      - name: Create GitHub Release (Android only)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.tag }}
-        run: |
-          NOTES="docs/release-notes/${TAG}.md"
-          if [ ! -f "$NOTES" ]; then
-            echo "Catatan rilis Muse Deck ${TAG} (Android). Lihat README untuk cara install." > /tmp/notes.md
-            NOTES=/tmp/notes.md
-          fi
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-          else
-            gh release create "$TAG" release-assets/* \
-              --title "Muse Deck ${TAG}" \
-              --notes-file "$NOTES"
-          fi
-          gh release view "$TAG" --json url,tagName -q '.tagName+" "+.url'
-          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" -q '.assets[] | .name+" "+(.size|tostring)'
+          ls -la release-assets
+      - name: Upload APK artifact for the unified release
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-deck-android
+          if-no-files-found: error
+          path: release-assets/*.apk

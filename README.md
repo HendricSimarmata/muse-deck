@@ -18,8 +18,12 @@
 ## Download
 
 Everything is in this one repository's
-[releases](https://github.com/moccalatte/muse-deck/releases/latest) —
-desktop and Android, same page:
+[releases](https://github.com/moccalatte/muse-deck/releases/latest).
+Since **v0.3.0 there is one unified release for every platform** —
+Windows, macOS, Linux, and the Android APK share one version
+number, one release page, and one `SHA256SUMS.txt` covering all
+files (before that, desktop was v0.1.9 and Android v0.2.6, so
+v0.3.0 is the first number above both):
 
 | Your device | File to download |
 | --- | --- |
@@ -102,13 +106,18 @@ line (**Signed in / Not signed in**), a green **On/Off** switch
 (**On** = awake, **Off** = sleeping to save RAM, login kept),
 and a **…** menu (E-mail autofill, Cookie, Rename, Delete).
 
-On **Android** the main screen is deliberately plain: a slim
-top bar (VPN status + IP, the VPN switch, and a **⚙ Settings**
-button), the account list, the Muse page, and a small bottom
-bar (back / forward / Reload / Home). Everything else —
-import .conf, VPN profiles, privacy, leak test, language,
-updates, diagnostics, download folder, notifications — lives
-in **⚙ Settings** as full-text rows that never get cut off.
+On **Android** the main screen is deliberately clean: a slim
+top bar (the **☰** menu button, the active account's name, and
+a short VPN status), the Muse page filling the rest, and a
+small bottom bar (back / forward / Reload / Home). Tap **☰**
+(or swipe from the left edge) to open the side menu: the
+account list with **+ Add account**, **Internet route**
+(status, IP, the VPN switch, import .conf, VPN profiles), and
+**Settings** (privacy, leak test, language, updates,
+diagnostics, download folder, notifications, replay the tour)
+as full-text rows that never get cut off. Tap outside the menu
+or press Back to close it. The first-run tour points at these
+real buttons step by step.
 
 ## Features
 
@@ -247,7 +256,10 @@ seluruh aplikasi lewat VPN bawaan dengan satu saklar. Hanya Muse
 Deck yang memakai VPN; aplikasi lain dan IP sistemmu tidak berubah.
 
 **Unduh** semua dari satu halaman
-[rilis](https://github.com/moccalatte/muse-deck/releases/latest):
+[rilis](https://github.com/moccalatte/muse-deck/releases/latest).
+Sejak **v0.3.0 satu rilis gabungan untuk semua platform** —
+Windows, macOS, Linux, dan APK Android satu nomor versi, satu
+halaman rilis, satu `SHA256SUMS.txt` untuk semua file:
 Windows `…_x64-setup.exe`, macOS `….dmg`, Linux `.deb`/`.AppImage`,
 Android `MuseDeck-<versi>-android.apk`. Installer belum
 ditandatangani resmi, jadi OS mungkin memperingatkan sekali:
@@ -276,10 +288,15 @@ Jangan pasang — itu pilihan yang wajar.
 5) Aplikasi ini tidak pernah meminta izin SMS, kontak,
 aksesibilitas, atau admin perangkat; mikrofon/kamera hanya
 saat halaman Muse memintanya dan kamu menyetujui per akun.
-Di Android, semua menu ada di tombol **⚙ Pengaturan** kanan
-atas (impor .conf, profil VPN, privasi, tes kebocoran, bahasa,
-pembaruan, diagnostik, folder unduhan, notifikasi) sebagai
-baris teks utuh yang tidak kepotong.
+Di Android, layar utama bersih: bar atas tipis (tombol menu
+**☰**, nama akun aktif, status VPN ringkas), halaman Muse
+besar di tengah, bar bawah kecil. Semua menu ada di balik
+**☰** (atau geser dari tepi kiri): daftar akun + **+ Tambah
+akun**, **Jalur internet** (status, IP, switch VPN, impor
+.conf, profil VPN), dan **Pengaturan** (privasi, tes
+kebocoran, bahasa, pembaruan, diagnostik, folder unduhan,
+notifikasi, ulangi tour) sebagai baris teks utuh yang tidak
+kepotong. Ketuk di luar menu atau Back untuk menutup.
 
 **Cara pakai:** 1) Pasang dan buka, pilih bahasa, ikuti tur
 singkat. 2) Masuk akun pertama, **+ Tambah akun** untuk akun

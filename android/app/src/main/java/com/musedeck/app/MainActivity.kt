@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -50,7 +51,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.GravityCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.drawerlayout.widget.DrawerLayout
 import androidx.webkit.ProfileStore
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
@@ -120,6 +123,21 @@ class MainActivity : AppCompatActivity() {
     private var lastIsolationScript: String? = null
 
     // Views
+    private lateinit var drawerLayout: DrawerLayout
+    private lateinit var drawerScroll: ScrollView
+    private lateinit var menuButton: Button
+    private lateinit var activeAccountLabel: TextView
+    private lateinit var topVpnText: TextView
+    private lateinit var accountSection: LinearLayout
+    private lateinit var vpnSection: LinearLayout
+    private lateinit var settingsSection: LinearLayout
+    private lateinit var manageProfilesButton: Button
+    private var addAccountBtn: Button? = null
+    private var rootFrame: FrameLayout? = null
+    private var tourOverlay: FrameLayout? = null
+    private var tourStepIndex = 0
+    private var tourOnDone: (() -> Unit)? = null
+    private var tourHighlighted: Pair<View, Drawable?>? = null
     private lateinit var statusText: TextView
     private lateinit var ipText: TextView
     private lateinit var vpnSwitch: SwitchCompat
@@ -445,6 +463,17 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (tourOverlay != null) {
+                    if (tourStepIndex > 0) showTourStep(tourStepIndex - 1)
+                    else finishTour()
+                    return
+                }
+                if (::drawerLayout.isInitialized &&
+                    drawerLayout.isDrawerOpen(GravityCompat.START)
+                ) {
+                    drawerLayout.closeDrawer(GravityCompat.START)
+                    return
+                }
                 val popup = popupWebView
                 if (popup != null) {
                     if (popup.canGoBack()) popup.goBack() else closePopup()
@@ -508,11 +537,11 @@ class MainActivity : AppCompatActivity() {
         // Startup: laporkan crash sebelumnya (sekali), jadwalkan ulang
         // notifikasi berkala bila opt-in, cek pembaruan otomatis
         // terbatas 24 jam. Semua tidak menghalangi pemakaian.
-        if (AppLog.hasUnseenCrash()) {
+        if (AppLog.hasUnseenCrash() && tourOnDone == null) {
             mainHandler.postDelayed({ previousCrashDialog() }, 800)
         }
         if (store.updateNotifyEnabled) UpdateWorker.schedule(this)
-        maybeAutoUpdateCheck()
+        if (tourOnDone == null) maybeAutoUpdateCheck()
     }
 
     /**
@@ -596,96 +625,70 @@ class MainActivity : AppCompatActivity() {
         }
 
     /**
-     * Layar utama sederhana (gaptek-first):
-     * 1) bar status internet SATU strip ringkas di atas: status VPN +
-     *    IP singkat, switch VPN, tombol Pengaturan berteks utuh;
-     * 2) daftar akun ringkas (renderAccounts, tinggi terbatas+scroll);
-     * 3) WebView sebesar mungkin;
-     * 4) bar bawah ringkas: kembali/maju/muat ulang/beranda.
-     * Semua menu lain tinggal di dialog Pengaturan (settingsDialog)
-     * sebagai daftar baris berteks utuh. Tidak ada panel raksasa dan
-     * tidak ada deretan tombol yang bisa keluar layar.
+     * Layar utama bersih: bar atas tipis (☰, nama akun aktif, status
+     * VPN ringkas), WebView memenuhi sisa layar, bar bawah navigasi
+     * ringkas. Semua menu tinggal di drawer kiri (☰): daftar akun,
+     * + Tambah akun, Jalur internet (status+IP+switch VPN+impor+
+     * kelola profil), dan Pengaturan berteks utuh. Drawer bisa
+     * digeser dari tepi kiri, ditutup dengan ketuk luar / Back /
+     * memilih akun (DrawerLayout resmi AndroidX).
      */
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(canvas)
         }
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
-        }
 
-        // Bar status internet: satu strip, teks wrap utuh.
+        // Bar atas tipis: ☰ + akun aktif + status VPN ringkas.
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(card, 16, hairline)
-            setPadding(dp(14), dp(8), dp(10), dp(8))
+            setPadding(dp(4), dp(2), dp(12), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), dp(10), dp(12), dp(6)) }
+            )
         }
-        val statusColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        menuButton = smallButton("☰") { openDrawer() }.apply {
+            textSize = 22f
+            setTextColor(ink)
+            background = roundedBg(Color.TRANSPARENT, 12)
+            minWidth = dp(52)
+            minimumWidth = dp(52)
+            minHeight = dp(52)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            contentDescription = s(
+                "Buka menu. Akun, VPN, dan Pengaturan ada di menu ini.",
+                "Open menu. Accounts, VPN, and Settings are in this menu."
+            )
+        }
+        topBar.addView(menuButton)
+        activeAccountLabel = label("", 17f, bold = true).apply {
+            isSingleLine = false
+            maxLines = 2
+            ellipsize = null
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            )
+            ).apply { marginStart = dp(4) }
         }
-        statusText = label(s("VPN mati", "VPN off"), 16f, bold = true).apply {
+        topBar.addView(activeAccountLabel)
+        topVpnText = label(s("VPN mati", "VPN off"), 13f, bold = true).apply {
             isSingleLine = false
             maxLines = 2
             ellipsize = null
+            gravity = Gravity.END
+            setPadding(dp(8), 0, 0, 0)
         }
-        statusColumn.addView(statusText)
-        ipText = label("IP: —", 11f, color = inkSecondary).apply {
-            typeface = Typeface.MONOSPACE
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = null
-        }
-        statusColumn.addView(ipText)
-        topBar.addView(statusColumn)
-        vpnSwitch = SwitchCompat(this).apply {
-            setText(R.string.vpn_label)
-            textSize = 15f
-            setTextColor(ink)
-            setTypeface(typeface, Typeface.BOLD)
-            minHeight = dp(48)
-            contentDescription = s(
-                "Saklar VPN. Nyalakan untuk memakai VPN, matikan untuk " +
-                    "koneksi biasa.",
-                "VPN switch. Turn on to use the VPN, off for a normal " +
-                    "connection."
-            )
-            setOnCheckedChangeListener { _, checked ->
-                if (checked == vpnState.vpnDesired) return@setOnCheckedChangeListener
-                if (checked) onToggleOn() else onToggleOff()
-            }
-        }
-        topBar.addView(vpnSwitch)
-        topBar.addView(
-            smallButton(s("⚙ Pengaturan", "⚙ Settings")) { settingsDialog() }
-                .apply {
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
-                    contentDescription = s("Buka Pengaturan", "Open Settings")
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { marginStart = dp(8) }
-                }
-        )
-        root.addView(topBar)
+        topBar.addView(topVpnText)
+        content.addView(topBar)
 
         // Coba lagi hanya tampil saat VPN gagal: satu baris penuh.
         retryButton = smallButton(s("Coba lagi sambungkan VPN", "Try connecting the VPN again")) {
             val selected = profiles.firstOrNull { it.id == store.selectedProfileId }
             if (selected != null) requestConnect(selected) else toast(
                 s(
-                    "Belum ada profil VPN. Buka Pengaturan, lalu Impor file .conf.",
-                    "No VPN profile yet. Open Settings, then Import .conf file."
+                    "Belum ada profil VPN. Ketuk ☰, lalu Impor file .conf.",
+                    "No VPN profile yet. Tap ☰, then Import .conf file."
                 )
             )
         }.apply {
@@ -695,37 +698,15 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(dp(12), 0, dp(12), dp(6)) }
         }
-        root.addView(retryButton)
-
-        multiProfileNote = label(
-            s(
-                "WebView di HP ini tidak mendukung profil terpisah, jadi hanya " +
-                    "satu akun yang bisa dipakai dengan aman di sini.",
-                "This phone's WebView does not support separate profiles, so " +
-                    "only one account can be used safely here."
-            ),
-            13f, color = warning
-        ).apply {
-            setPadding(dp(16), 0, dp(16), dp(6))
-            visibility = if (multiProfileSupported) View.GONE else View.VISIBLE
-        }
-        root.addView(multiProfileNote)
-
-        // Area akun: daftar ringkas satu mode (renderAccounts).
-        accountArea = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-        root.addView(accountArea)
+        content.addView(retryButton)
 
         if (testMediaKind != null || testAutofill || testArtifact) {
-            // Hanya emulator CI (debug): hasil halaman uji getUserMedia
-            // ditampilkan native supaya bisa diasersi dari UI dump.
+            // Hanya emulator CI (debug): hasil halaman uji ditampilkan
+            // native supaya bisa diasersi dari UI dump.
             testResultText = label("HASIL TES: menunggu…", 14f, bold = true).apply {
                 setPadding(dp(16), dp(4), dp(16), dp(6))
             }
-            root.addView(testResultText)
+            content.addView(testResultText)
         }
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -735,7 +716,7 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3)
             )
         }
-        root.addView(progressBar)
+        content.addView(progressBar)
 
         // Area WebView + overlay fail-closed (sebesar mungkin).
         webContainer = FrameLayout(this).apply {
@@ -785,7 +766,7 @@ class MainActivity : AppCompatActivity() {
         })
         blockedOverlay.addView(overlayButtons)
         webContainer.addView(blockedOverlay)
-        root.addView(webContainer)
+        content.addView(webContainer)
 
         // Bar bawah ringkas: navigasi halaman akun aktif.
         val bottomBar = LinearLayout(this).apply {
@@ -814,61 +795,98 @@ class MainActivity : AppCompatActivity() {
         bottomBar.addView(navButton(s("Beranda", "Home"), s("Ke beranda Muse", "Go to the Muse home page"), 1.2f) {
             if (!vpnState.blocked) activeWebView()?.loadUrl(HOME_URL)
         }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
-        root.addView(bottomBar)
+        content.addView(bottomBar)
 
-        setContentView(root)
-    }
-
-    /**
-     * Pengaturan: satu daftar baris menu berteks UTUH (wrap, tidak
-     * pernah kepotong), tiap baris membuka dialog/fungsi yang sama
-     * seperti sebelumnya. Daftar bisa di-scroll, jadi font besar pun
-     * semua baris tetap bisa diketuk.
-     */
-    private fun settingsDialog() {
-        val selectedProfile = profiles.firstOrNull { it.id == store.selectedProfileId }
-        val rows: List<Pair<String, () -> Unit>> = listOf(
-            s("Impor file .conf", "Import .conf file") to {
-                importLauncher.launch(arrayOf("*/*"))
-            },
-            (s("Kelola profil VPN", "Manage VPN profiles") +
-                (selectedProfile?.let {
-                    s(" (terpilih: ${it.name})", " (selected: ${it.name})")
-                } ?: s(" (belum ada profil)", " (no profile yet)"))) to {
-                manageProfilesDialog()
-            },
-            s("Privasi", "Privacy") to { privacyDialog() },
-            s("Tes kebocoran", "Leak test") to { leakTestDialog() },
-            s("Bahasa", "Language") to { languageDialog() },
-            s("Pembaruan", "Updates") to { updatesDialog() },
-            s("Diagnostik", "Diagnostics") to { diagnosticsDialog() },
-            s("Folder unduhan", "Download folder") to { downloadsDialog() },
-            s("Notifikasi", "Notifications") to { notificationsDialog() }
-        )
-        val container = LinearLayout(this).apply {
+        // ---- Drawer kiri: akun + Jalur internet + Pengaturan ----
+        val drawerContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(12))
+            setPadding(dp(16), dp(16), dp(16), dp(24))
         }
-        lateinit var dialog: AlertDialog
-        for ((text, action) in rows) {
-            container.addView(
-                smallButton(text).apply {
-                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    textSize = 16f
-                    minHeight = dp(52)
-                    setPadding(dp(16), dp(6), dp(16), dp(6))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(6) }
-                    setOnClickListener {
-                        dialog.dismiss()
-                        action()
-                    }
-                }
+        drawerContent.addView(label("Muse Deck", 22f, bold = true))
+        drawerContent.addView(
+            label(
+                s(
+                    "Akun, VPN, dan Pengaturan ada di menu ini. Ketuk di " +
+                        "luar menu atau tombol Back untuk menutup.",
+                    "Accounts, VPN, and Settings live in this menu. Tap " +
+                        "outside the menu or press Back to close it."
+                ),
+                13f, color = inkSecondary
+            ).apply { setPadding(0, dp(4), 0, dp(8)) }
+        )
+
+        accountSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        accountSection.addView(drawerSectionTitle(s("Akun", "Accounts")))
+        multiProfileNote = label(
+            s(
+                "WebView di HP ini tidak mendukung profil terpisah, jadi hanya " +
+                    "satu akun yang bisa dipakai dengan aman di sini.",
+                "This phone's WebView does not support separate profiles, so " +
+                    "only one account can be used safely here."
+            ),
+            13f, color = warning
+        ).apply {
+            setPadding(0, 0, 0, dp(6))
+            visibility = if (multiProfileSupported) View.GONE else View.VISIBLE
+        }
+        accountSection.addView(multiProfileNote)
+        accountArea = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        container.addView(
+        accountSection.addView(accountArea)
+        drawerContent.addView(accountSection)
+
+        vpnSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        vpnSection.addView(drawerSectionTitle(s("Jalur internet", "Internet route")))
+        statusText = label(s("VPN mati", "VPN off"), 16f, bold = true).apply {
+            isSingleLine = false
+            maxLines = 3
+            ellipsize = null
+        }
+        vpnSection.addView(statusText)
+        ipText = label("IP: —", 12f, color = inkSecondary).apply {
+            typeface = Typeface.MONOSPACE
+            isSingleLine = false
+            maxLines = 3
+            ellipsize = null
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        vpnSection.addView(ipText)
+        vpnSwitch = SwitchCompat(this).apply {
+            setText(R.string.vpn_label)
+            textSize = 16f
+            setTextColor(ink)
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = dp(52)
+            contentDescription = s(
+                "Saklar VPN. Nyalakan untuk memakai VPN, matikan untuk " +
+                    "koneksi biasa.",
+                "VPN switch. Turn on to use the VPN, off for a normal " +
+                    "connection."
+            )
+            setOnCheckedChangeListener { _, checked ->
+                if (checked == vpnState.vpnDesired) return@setOnCheckedChangeListener
+                if (checked) onToggleOn() else onToggleOff()
+            }
+        }
+        vpnSection.addView(vpnSwitch)
+        vpnSection.addView(drawerRow(s("Impor file .conf", "Import .conf file")) {
+            closeDrawer()
+            importLauncher.launch(arrayOf("*/*"))
+        })
+        manageProfilesButton = drawerRow("") {
+            closeDrawer()
+            manageProfilesDialog()
+        }
+        vpnSection.addView(manageProfilesButton)
+        vpnSection.addView(
             label(
                 s(
                     "Android hanya mengizinkan satu VPN aktif; VPN ini " +
@@ -879,13 +897,110 @@ class MainActivity : AppCompatActivity() {
                         "traffic enters the tunnel."
                 ),
                 12f, color = inkSecondary
-            ).apply { setPadding(dp(4), dp(14), dp(4), 0) }
+            ).apply { setPadding(dp(4), dp(10), dp(4), 0) }
         )
-        dialog = AlertDialog.Builder(this)
-            .setTitle(s("Pengaturan", "Settings"))
-            .setView(ScrollView(this).apply { addView(container) })
-            .setNegativeButton(s("Tutup", "Close"), null)
-            .show()
+        drawerContent.addView(vpnSection)
+
+        settingsSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        settingsSection.addView(drawerSectionTitle(s("Pengaturan", "Settings")))
+        val settingsRows: List<Pair<String, () -> Unit>> = listOf(
+            s("Privasi", "Privacy") to { privacyDialog() },
+            s("Tes kebocoran", "Leak test") to { leakTestDialog() },
+            s("Bahasa", "Language") to { languageDialog() },
+            s("Pembaruan", "Updates") to { updatesDialog() },
+            s("Diagnostik", "Diagnostics") to { diagnosticsDialog() },
+            s("Folder unduhan", "Download folder") to { downloadsDialog() },
+            s("Notifikasi", "Notifications") to { notificationsDialog() },
+            s("Ulangi tour", "Replay the tour") to { showTourReplay() }
+        )
+        for ((text, action) in settingsRows) {
+            settingsSection.addView(drawerRow(text) {
+                closeDrawer()
+                action()
+            })
+        }
+        drawerContent.addView(settingsSection)
+
+        drawerScroll = ScrollView(this).apply {
+            setBackgroundColor(canvas)
+            isFillViewport = true
+            addView(drawerContent)
+            layoutParams = DrawerLayout.LayoutParams(
+                minOf(dp(320), (resources.displayMetrics.widthPixels * 0.86f).toInt()),
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ).apply { gravity = GravityCompat.START }
+        }
+
+        drawerLayout = DrawerLayout(this).apply {
+            setBackgroundColor(canvas)
+            addView(
+                content,
+                DrawerLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            addView(drawerScroll)
+        }
+        // Frame luar supaya kartu tour bisa melayang di atas drawer juga.
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(canvas)
+            addView(
+                drawerLayout,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        rootFrame = frame
+        ViewCompat.setOnApplyWindowInsetsListener(frame) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        setContentView(frame)
+        updateActiveAccountLabel()
+    }
+
+    private fun drawerSectionTitle(text: String): TextView =
+        label(text, 14f, bold = true, color = inkSecondary).apply {
+            setPadding(dp(4), dp(18), dp(4), dp(6))
+            isSingleLine = false
+            ellipsize = null
+        }
+
+    /** Baris menu drawer: teks UTUH (wrap), target ≥52dp. */
+    private fun drawerRow(text: String, action: () -> Unit): Button =
+        smallButton(text, action).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            textSize = 16f
+            minHeight = dp(52)
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
+    private fun openDrawer() {
+        if (::drawerLayout.isInitialized) {
+            drawerLayout.openDrawer(GravityCompat.START)
+        }
+    }
+
+    private fun closeDrawer() {
+        if (::drawerLayout.isInitialized) {
+            drawerLayout.closeDrawer(GravityCompat.START)
+        }
+    }
+
+    private fun updateActiveAccountLabel() {
+        if (!::activeAccountLabel.isInitialized) return
+        activeAccountLabel.text =
+            accounts.firstOrNull { it.id == activeAccountId }?.name ?: "Muse Deck"
     }
 
     // ---------------- Akun & WebView ----------------
@@ -893,57 +1008,45 @@ class MainActivity : AppCompatActivity() {
     private fun activeWebView(): WebView? = activeAccountId?.let { webViews[it] }
 
     /**
-     * Satu-satunya tampilan akun: daftar ringkas. Tiap baris kecil:
-     * avatar, nama + status kecil, switch On/Off (On = bangun,
-     * Off = tidur hemat RAM), dan menu "…" (email/cookie/ganti
-     * nama/hapus ada di menu akun). Tidak ada mode Grid.
+     * Daftar akun ringkas di drawer: avatar, nama + status jujur,
+     * switch hijau On/Off (On = bangun, Off = tidur hemat RAM),
+     * menu "…" (email/cookie/ganti nama/hapus), lalu tombol
+     * + Tambah akun selebar drawer. Drawer sendiri yang scroll.
      */
     private fun renderAccounts() {
+        if (!::accountArea.isInitialized) return
         accountArea.removeAllViews()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(0), dp(12), dp(2))
         }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(
+        container.addView(
             label(
                 s("Akun (${accounts.size})", "Accounts (${accounts.size})"),
-                14f, bold = true, color = inkSecondary
-            ).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                )
-            }
+                13f, bold = true, color = inkSecondary
+            ).apply { setPadding(dp(4), 0, dp(4), dp(4)) }
         )
-        header.addView(addAccountButton())
-        container.addView(header)
-
-        val rows = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, 0)
-        }
         for (account in accounts) {
-            rows.addView(accountRow(account))
+            container.addView(accountRow(account))
         }
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                // Maks ~3 baris terlihat; sisanya scroll. WebView
-                // tidak boleh terdesak keluar layar oleh daftar akun.
-                if (accounts.size > 3) dp(176) else ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            addView(rows)
-        }
-        container.addView(scroll)
+        val add = addAccountButton()
+        addAccountBtn = add
+        container.addView(add)
         accountArea.addView(container)
+        updateActiveAccountLabel()
     }
 
     private fun addAccountButton(): Button {
-        val add = smallButton(s("+ Akun", "+ Account")) { addAccountDialog() }
-        add.setPadding(dp(14), dp(6), dp(14), dp(6))
+        val add = smallButton(s("+ Tambah akun", "+ Add account")) {
+            closeDrawer()
+            addAccountDialog()
+        }
+        add.textSize = 16f
+        add.minHeight = dp(52)
+        add.setPadding(dp(16), dp(6), dp(16), dp(6))
+        add.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) }
         add.isEnabled = multiProfileSupported
         add.alpha = if (multiProfileSupported) 1f else 0.4f
         return add
@@ -1067,6 +1170,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun switchAccount(id: String) {
+        closeDrawer()
         if (id == activeAccountId) {
             // Ketuk akun aktif yang tidur: bangunkan.
             val account = accounts.firstOrNull { it.id == id }
@@ -1510,12 +1614,12 @@ class MainActivity : AppCompatActivity() {
             message = s(
                 "Timezone/bahasa halaman mengikuti profil VPN (Auto). " +
                     "Ini yang dilihat website, terpisah dari bahasa tampilan " +
-                    "aplikasi (Pengaturan, lalu Bahasa). Timezone tersimpan di akun " +
+                    "aplikasi (☰, lalu Pengaturan, lalu Bahasa). Timezone tersimpan di akun " +
                     "Muse diubah di settings akun. Mikrofon/kamera hanya " +
                     "setelah dialog izin per akun; WebRTC tetap diblokir.",
                 "Page timezone/language follow the VPN profile (Auto). " +
                     "This is what websites see, separate from the app display " +
-                    "language (Settings, then Language). The timezone saved in your " +
+                    "language (☰, then Settings, then Language). The timezone saved in your " +
                     "Muse account is changed in account settings. " +
                     "Microphone/camera only after the per-account permission " +
                     "dialog; WebRTC stays blocked."
@@ -1775,6 +1879,9 @@ class MainActivity : AppCompatActivity() {
         uiLang = language
         if (!mainUiStarted) return
         popupDialog?.dismiss()
+        clearTourHighlight()
+        tourOverlay = null
+        tourOnDone = null
         for (web in webViews.values) {
             (web.parent as? ViewGroup)?.removeView(web)
         }
@@ -1799,10 +1906,10 @@ class MainActivity : AppCompatActivity() {
             message = s(
                 "Bahasa teks Muse Deck saja. Ini tidak mengubah bahasa " +
                     "halaman yang dilihat website — itu diatur terpisah di " +
-                    "Pengaturan, lalu Privasi (bahasa halaman).",
+                    "☰, lalu Pengaturan, lalu Privasi (bahasa halaman).",
                 "The language of Muse Deck's own text only. This does not " +
                     "change the page language websites see — that is set " +
-                    "separately in Settings, then Privacy (page language)."
+                    "separately in ☰, then Settings, then Privacy (page language)."
             ),
             choices = listOf(
                 mark(UiLanguage.INDONESIAN, "Bahasa Indonesia"),
@@ -1846,8 +1953,8 @@ class MainActivity : AppCompatActivity() {
         container.addView(
             label(
                 "Bahasa tampilan aplikasi. Bisa diganti kapan saja di " +
-                    "menu Pengaturan, lalu Bahasa. / App display language. " +
-                    "You can change it anytime in Settings, then Language.",
+                    "menu ☰, lalu Pengaturan, lalu Bahasa. / App display language. " +
+                    "You can change it anytime in ☰, then Settings, then Language.",
                 15f, color = inkSecondary
             ).apply {
                 gravity = Gravity.CENTER
@@ -1888,125 +1995,138 @@ class MainActivity : AppCompatActivity() {
         setContentView(scroll)
     }
 
+    /**
+     * Tour pertama: UI utama dibangun dulu, lalu kartu tour melayang
+     * di bawah dan menunjuk elemen NYATA (☰, daftar akun di drawer,
+     * + Tambah akun, switch VPN, Pengaturan). Drawer dibuka/ditutup
+     * mengikuti langkah. Lewati selalu ada.
+     */
     private fun showTourFirstRun() {
-        val view = buildTourView {
+        tourOnDone = {
             store.onboardingTourDone = true
-            startMainUi()
         }
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(canvas)
-            addView(view)
-        }
-        setContentView(scroll)
+        startMainUi()
+        showTourOverlay()
     }
 
-    /** Tour dari menu: dialog yang bisa dibatalkan, tidak mengunci. */
+    /** Tour dari menu ☰ → Pengaturan → Ulangi tour. */
     private fun showTourReplay() {
-        lateinit var dialog: AlertDialog
-        val view = buildTourView { dialog.dismiss() }
-        dialog = AlertDialog.Builder(this)
-            .setView(ScrollView(this).apply { addView(view) })
-            .setCancelable(true)
-            .show()
+        if (!mainUiStarted) return
+        tourOnDone = {}
+        closeDrawer()
+        // Tunggu drawer menutup supaya langkah 1 (☰) terlihat bersih.
+        mainHandler.postDelayed({ showTourOverlay() }, 350)
     }
 
     private data class TourStep(val title: String, val body: String)
 
     private fun tourSteps(): List<TourStep> = listOf(
         TourStep(
-            s("Selamat datang di Muse Deck", "Welcome to Muse Deck"),
+            s("1. Tombol menu ☰", "1. The ☰ menu button"),
             s(
-                "Aplikasi ini menampung banyak akun Muse sekaligus. " +
-                    "Tiap akun punya login sendiri dan tidak tercampur. " +
-                    "Di layar utama hanya ada tiga bagian: bar VPN dan " +
-                    "Pengaturan di atas, daftar akun di bawahnya, lalu " +
-                    "halaman Muse yang besar di tengah.",
-                "This app holds many Muse accounts at once. Each account " +
-                    "has its own login and they never mix. The main screen " +
-                    "has only three parts: the VPN and Settings bar at the " +
-                    "top, the account list under it, then the big Muse " +
-                    "page in the middle."
+                "Selamat datang! Layar utama sengaja bersih: halaman " +
+                    "Muse besar di tengah. Semua menu ada di balik tombol " +
+                    "garis tiga ☰ di kiri atas — yang sedang dilingkari " +
+                    "biru itu. Ketuk tombol itu kapan saja untuk membuka " +
+                    "menu, ketuk di luar menu untuk menutupnya.",
+                "Welcome! The main screen is clean on purpose: the Muse " +
+                    "page is big in the middle. Every menu lives behind " +
+                    "the three-line ☰ button at the top left — the one " +
+                    "circled in blue. Tap it anytime to open the menu, " +
+                    "tap outside the menu to close it."
             )
         ),
         TourStep(
-            s("Langkah 1: masuk ke akunmu", "Step 1: sign in to your account"),
+            s("2. Daftar akunmu", "2. Your account list"),
             s(
-                "Halaman Muse tampil di tengah layar. Masuk (login) di " +
-                    "sana seperti biasa. Status di baris akun akan berubah " +
-                    "menjadi \"Sudah login\". Mau akun kedua? Ketuk " +
-                    "\"+ Akun\" di atas daftar akun, lalu login lagi. " +
-                    "Ketuk nama akun untuk berpindah akun.",
-                "The Muse page shows in the middle of the screen. Sign in " +
-                    "there as usual. The status on the account row will " +
-                    "change to \"Signed in\". Want a second account? Tap " +
-                    "\"+ Account\" above the account list, then sign in " +
-                    "again. Tap an account name to switch accounts."
+                "Menu sudah terbuka. Di bagian Akun ada daftar akunmu. " +
+                    "Tiap akun login sendiri dan tidak tercampur. Status " +
+                    "di bawah nama jujur: \"Sudah login\" atau \"Belum " +
+                    "login\". Ketuk nama akun untuk berpindah — menu " +
+                    "langsung menutup. Switch hijau On/Off: On = bangun, " +
+                    "Off = tidur hemat RAM (login tetap tersimpan). " +
+                    "Tombol \"…\" membuka menu akun: email, cookie, ganti " +
+                    "nama, hapus.",
+                "The menu is open now. Under Accounts is your account " +
+                    "list. Each account signs in separately and they " +
+                    "never mix. The status under the name is honest: " +
+                    "\"Signed in\" or \"Not signed in\". Tap an account " +
+                    "name to switch — the menu closes right away. The " +
+                    "green On/Off switch: On = awake, Off = sleeping to " +
+                    "save RAM (the login stays saved). The \"…\" button " +
+                    "opens the account menu: e-mail, cookie, rename, delete."
             )
         ),
         TourStep(
-            s("Langkah 2: menu tiap akun", "Step 2: each account's menu"),
+            s("3. Tambah akun", "3. Add an account"),
             s(
-                "Di kanan tiap baris akun ada switch On/Off dan tombol " +
-                    "\"…\". On artinya akun bangun, Off artinya tidur " +
-                    "untuk hemat RAM (login tetap tersimpan). Tombol " +
-                    "\"…\" membuka menu akun: ganti nama, email login, " +
-                    "cookie sesi, dan hapus akun.",
-                "On the right of each account row there is an On/Off " +
-                    "switch and a \"…\" button. On means the account is " +
-                    "awake, Off means sleeping to save RAM (the login " +
-                    "stays saved). The \"…\" button opens the account " +
-                    "menu: rename, login email, session cookies, and " +
-                    "delete account."
+                "Mau akun kedua? Ketuk tombol \"+ Tambah akun\" yang " +
+                    "dilingkari biru, beri nama, lalu login di halaman " +
+                    "Muse seperti biasa. Ulangi untuk akun berikutnya — " +
+                    "semuanya tetap terpisah.",
+                "Want a second account? Tap the blue-circled " +
+                    "\"+ Add account\" button, give it a name, then sign " +
+                    "in on the Muse page as usual. Repeat for the next " +
+                    "account — they all stay separate."
             )
         ),
         TourStep(
-            s("Langkah 3: VPN (boleh dilewati)", "Step 3: VPN (you can skip this)"),
+            s("4. Switch VPN (boleh dilewati)", "4. The VPN switch (optional)"),
             s(
-                "VPN tidak wajib. Kalau mau memakai: ketuk \"⚙ Pengaturan\" " +
-                    "di kanan atas, pilih \"Impor file .conf\", lalu pilih " +
-                    "file .conf dari penyedia VPN-mu. Sesudah itu nyalakan " +
-                    "switch VPN di bar atas. Selama VPN menyambung atau " +
-                    "gagal, halaman diblokir supaya IP aslimu tidak bocor. " +
+                "Di bagian Jalur internet ada status, IP kamu, dan " +
+                    "switch VPN yang dilingkari biru. VPN tidak wajib. " +
+                    "Kalau mau memakai: ketuk \"Impor file .conf\", pilih " +
+                    "file .conf dari penyedia VPN-mu, lalu nyalakan " +
+                    "switch VPN. Selama VPN menyambung atau gagal, " +
+                    "halaman diblokir supaya IP aslimu tidak bocor. " +
                     "Android hanya mengizinkan satu VPN aktif.",
-                "The VPN is optional. To use it: tap \"⚙ Settings\" at " +
-                    "the top right, choose \"Import .conf file\", then pick " +
-                    "the .conf file from your VPN provider. Then turn on " +
-                    "the VPN switch in the top bar. While the VPN is " +
-                    "connecting or has failed, pages are blocked so your " +
-                    "real IP cannot leak. Android allows only one active VPN."
+                "Under Internet route you see the status, your IP, and " +
+                    "the blue-circled VPN switch. The VPN is optional. " +
+                    "To use it: tap \"Import .conf file\", pick the " +
+                    ".conf file from your VPN provider, then turn the " +
+                    "VPN switch on. While the VPN is connecting or has " +
+                    "failed, pages are blocked so your real IP cannot " +
+                    "leak. Android allows only one active VPN."
             )
         ),
         TourStep(
-            s("Langkah 4: semua pengaturan di satu tempat", "Step 4: all settings in one place"),
+            s("5. Pengaturan, lalu selesai", "5. Settings, then done"),
             s(
-                "Ketuk \"⚙ Pengaturan\" untuk semuanya: impor .conf, " +
-                    "profil VPN, privasi, tes kebocoran, bahasa, " +
-                    "pembaruan, diagnostik, folder unduhan, dan " +
-                    "notifikasi. Di bawah halaman ada tombol kembali, " +
-                    "maju, Muat ulang, dan Beranda. Selesai — selamat " +
-                    "memakai Muse Deck!",
-                "Tap \"⚙ Settings\" for everything: import .conf, VPN " +
-                    "profiles, privacy, leak test, language, updates, " +
-                    "diagnostics, download folder, and notifications. " +
-                    "Below the page are back, forward, Reload, and Home. " +
-                    "Done — enjoy Muse Deck!"
+                "Di bagian Pengaturan ada semuanya: Privasi, Tes " +
+                    "kebocoran, Bahasa, Pembaruan, Diagnostik, Folder " +
+                    "unduhan, Notifikasi, dan Ulangi tour kalau mau " +
+                    "melihat tour ini lagi. Di bawah halaman Muse ada " +
+                    "tombol kembali, maju, Muat ulang, dan Beranda. " +
+                    "Selesai — selamat memakai Muse Deck!",
+                "Under Settings is everything else: Privacy, Leak test, " +
+                    "Language, Updates, Diagnostics, Download folder, " +
+                    "Notifications, and Replay the tour if you want to " +
+                    "see this tour again. Below the Muse page are back, " +
+                    "forward, Reload, and Home. Done — enjoy Muse Deck!"
             )
         )
     )
 
-    /**
-     * Tour langkah demi langkah: Next/Back/Skip + progress. Skip
-     * selalu ada — tour tidak pernah mengunci pengguna.
-     */
-    private fun buildTourView(onDone: () -> Unit): View {
+    private fun showTourOverlay() {
+        val frame = rootFrame ?: return
+        if (tourOverlay != null) return
         val steps = tourSteps()
-        var step = 0
-        val container = LinearLayout(this).apply {
+        val overlay = FrameLayout(this)
+        // Kartu di bawah; area atas tetap tembus pandang supaya
+        // elemen yang ditunjuk terlihat. Kartu sendiri menangkap ketuk.
+        val cardView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), dp(28), dp(28), dp(28))
+            background = roundedBg(card, 20, hairline)
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            elevation = dp(8).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply { setMargins(dp(12), dp(12), dp(12), dp(12)) }
         }
         val progressText = label("", 13f, bold = true, color = inkSecondary)
-        val progressBar = ProgressBar(
+        val progress = ProgressBar(
             this, null, android.R.attr.progressBarStyleHorizontal
         ).apply {
             max = steps.size
@@ -2014,11 +2134,27 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(6)
             ).apply { topMargin = dp(8) }
         }
-        val titleText = label("", 24f, bold = true).apply {
-            setPadding(0, dp(20), 0, dp(10))
+        val titleText = label("", 21f, bold = true).apply {
+            setPadding(0, dp(14), 0, dp(8))
+            isSingleLine = false
+            ellipsize = null
         }
         val bodyText = label("", 16f, color = inkSecondary).apply {
             setLineSpacing(0f, 1.25f)
+            isSingleLine = false
+            ellipsize = null
+        }
+        // Isi bisa di-scroll pada font besar; tombol selalu terlihat.
+        val bodyScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(titleText)
+                addView(bodyText)
+            })
         }
         val backButton = smallButton(s("Kembali", "Back")).apply {
             textSize = 17f
@@ -2026,6 +2162,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             )
+            setOnClickListener { showTourStep(tourStepIndex - 1) }
         }
         val skipButton = smallButton(s("Lewati", "Skip")).apply {
             textSize = 17f
@@ -2033,6 +2170,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             ).apply { marginStart = dp(10) }
+            setOnClickListener { finishTour() }
         }
         val nextButton = smallButton(s("Lanjut", "Next")).apply {
             setTextColor(Color.WHITE)
@@ -2044,50 +2182,138 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
-        }
-        fun render() {
-            progressText.text = s(
-                "Langkah ${step + 1} dari ${steps.size}",
-                "Step ${step + 1} of ${steps.size}"
-            )
-            progressBar.progress = step + 1
-            titleText.text = steps[step].title
-            bodyText.text = steps[step].body
-            backButton.visibility = if (step == 0) View.GONE else View.VISIBLE
-            nextButton.text = if (step == steps.lastIndex) {
-                s("Selesai", "Finish")
-            } else {
-                s("Lanjut", "Next")
+            setOnClickListener {
+                if (tourStepIndex == steps.lastIndex) finishTour()
+                else showTourStep(tourStepIndex + 1)
             }
         }
-        backButton.setOnClickListener {
-            step = tourStepAfter(step, -1, steps.size)
-            render()
-        }
-        skipButton.setOnClickListener { onDone() }
-        nextButton.setOnClickListener {
-            if (step == steps.lastIndex) {
-                onDone()
-            } else {
-                step = tourStepAfter(step, 1, steps.size)
-                render()
-            }
-        }
-        container.addView(progressText)
-        container.addView(progressBar)
-        container.addView(titleText)
-        container.addView(bodyText)
+        cardView.addView(progressText)
+        cardView.addView(progress)
+        cardView.addView(bodyScroll)
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(28), 0, 0)
+            setPadding(0, dp(16), 0, 0)
         }
         buttons.addView(backButton)
         buttons.addView(skipButton)
-        container.addView(buttons)
-        container.addView(nextButton)
-        render()
-        return container
+        cardView.addView(buttons)
+        cardView.addView(nextButton)
+        overlay.addView(cardView)
+        // Simpan referensi render di tag supaya showTourStep bisa
+        // memperbarui kartu yang sama.
+        overlay.tag = TourCard(progressText, progress, titleText, bodyText,
+            backButton, nextButton, bodyScroll)
+        tourOverlay = overlay
+        frame.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        showTourStep(0)
+    }
+
+    private class TourCard(
+        val progressText: TextView,
+        val progress: ProgressBar,
+        val titleText: TextView,
+        val bodyText: TextView,
+        val backButton: Button,
+        val nextButton: Button,
+        val bodyScroll: ScrollView
+    )
+
+    private fun showTourStep(step: Int) {
+        val overlay = tourOverlay ?: return
+        val steps = tourSteps()
+        tourStepIndex = tourStepAfter(step, 0, steps.size)
+        val cardView = overlay.tag as TourCard
+        cardView.progressText.text = s(
+            "Langkah ${tourStepIndex + 1} dari ${steps.size}",
+            "Step ${tourStepIndex + 1} of ${steps.size}"
+        )
+        cardView.progress.progress = tourStepIndex + 1
+        cardView.titleText.text = steps[tourStepIndex].title
+        cardView.bodyText.text = steps[tourStepIndex].body
+        cardView.bodyScroll.scrollTo(0, 0)
+        cardView.backButton.visibility =
+            if (tourStepIndex == 0) View.GONE else View.VISIBLE
+        cardView.nextButton.text = if (tourStepIndex == steps.lastIndex) {
+            s("Selesai", "Finish")
+        } else {
+            s("Lanjut", "Next")
+        }
+        // Tunjuk elemen nyata: langkah 1 drawer tertutup (☰ terlihat),
+        // langkah lain drawer terbuka + scroll ke bagian terkait.
+        clearTourHighlight()
+        when (tourStepIndex) {
+            0 -> {
+                closeDrawer()
+                highlightTourTarget(menuButton)
+            }
+            1 -> {
+                openDrawer()
+                scrollDrawerTo(accountSection)
+                highlightTourTarget(accountSection)
+            }
+            2 -> {
+                openDrawer()
+                scrollDrawerTo(accountSection)
+                addAccountBtn?.let { highlightTourTarget(it) }
+            }
+            3 -> {
+                openDrawer()
+                scrollDrawerTo(vpnSection)
+                highlightTourTarget(vpnSwitch)
+            }
+            else -> {
+                openDrawer()
+                scrollDrawerTo(settingsSection)
+                highlightTourTarget(settingsSection)
+            }
+        }
+    }
+
+    private fun scrollDrawerTo(section: View) {
+        drawerScroll.post {
+            // Offset section di dalam konten drawer.
+            var y = 0
+            var v: View? = section
+            while (v != null && v !== drawerScroll) {
+                y += v.top
+                v = v.parent as? View
+            }
+            drawerScroll.smoothScrollTo(0, maxOf(0, y - dp(12)))
+        }
+    }
+
+    private fun highlightTourTarget(target: View) {
+        tourHighlighted = target to target.background
+        target.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(14).toFloat()
+            setColor(Color.argb(28, 0, 113, 227))
+            setStroke(dp(3), accent)
+        }
+    }
+
+    private fun clearTourHighlight() {
+        tourHighlighted?.let { (view, bg) -> view.background = bg }
+        tourHighlighted = null
+    }
+
+    private fun finishTour() {
+        clearTourHighlight()
+        tourOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        tourOverlay = null
+        closeDrawer()
+        val done = tourOnDone
+        tourOnDone = null
+        done?.invoke()
+        // Cek pembaruan yang ditunda selama tour pertama.
+        maybeAutoUpdateCheck()
     }
 
     private inner class DeckWebViewClient(
@@ -2370,7 +2596,7 @@ class MainActivity : AppCompatActivity() {
             message = s(
                 "Akun \"$accountName\" — ${pending.host} meminta akses " +
                     "$kindLower (mis. voice input). Pilihan selalu/blokir " +
-                    "tersimpan untuk akun ini dan bisa dicabut di Pengaturan, lalu Privasi. " +
+                    "tersimpan untuk akun ini dan bisa dicabut di ☰, lalu Pengaturan, lalu Privasi. " +
                     "WebRTC dan lokasi tetap diblokir.",
                 "Account \"$accountName\" — ${pending.host} is asking for " +
                     "$kindLower access (e.g. voice input). Always/block " +
@@ -2675,6 +2901,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun accountMenuDialog(account: Account? = accounts.firstOrNull { it.id == activeAccountId }) {
         if (account == null) return
+        closeDrawer()
         val index = accounts.indexOfFirst { it.id == account.id }
         val items = mutableListOf(
             s("Info akun", "Account info"),
@@ -3724,7 +3951,7 @@ class MainActivity : AppCompatActivity() {
                     "tanpa izin penyimpanan luas. Download ke folder " +
                     "custom berjalan di dalam aplikasi (tetap lewat " +
                     "VPN bila nyala) dan memberi notifikasi selesai " +
-                    "bila diizinkan di Pengaturan, lalu Notifikasi. Download " +
+                    "bila diizinkan di ☰, lalu Pengaturan, lalu Notifikasi. Download " +
                     "blob:/data: belum didukung di Android.",
                 "A custom folder is picked with Android's folder " +
                     "picker (SAF); the app can only write to that " +
@@ -3732,7 +3959,7 @@ class MainActivity : AppCompatActivity() {
                     "Downloads to a custom folder run inside the app " +
                     "(still through the VPN when it is on) and post " +
                     "a finished notification if allowed in " +
-                    "Settings, then Notifications. blob:/data: downloads are not " +
+                    "☰, then Settings, then Notifications. blob:/data: downloads are not " +
                     "supported on Android yet."
             ),
             choices = choices,
@@ -3864,7 +4091,7 @@ class MainActivity : AppCompatActivity() {
                         s(
                             "Tidak bisa mengunduh ke folder custom: " +
                                 (e.message ?: "alasan tidak dikenal") +
-                                ". Periksa folder di Pengaturan, lalu Folder unduhan, atau " +
+                                ". Periksa folder di ☰, lalu Pengaturan, lalu Folder unduhan, atau " +
                                 "kembali ke folder Downloads.",
                             "Could not download to the custom folder: " +
                                 localizeErrorMessage(e.message, uiLang) +
@@ -3884,12 +4111,12 @@ class MainActivity : AppCompatActivity() {
             message = s(
                 "Notifikasi sistem untuk peristiwa aplikasi. Suara " +
                     "bawaan mati. Notifikasi pembaruan berkala diatur " +
-                    "di Pengaturan, lalu Pembaruan. Semua butuh izin notifikasi " +
+                    "di ☰, lalu Pengaturan, lalu Pembaruan. Semua butuh izin notifikasi " +
                     "Android; menyalakan pilihan di sini akan " +
                     "memintanya bila belum diberikan.",
                 "System notifications for app events. Sound is off " +
                     "by default. Periodic update notifications are " +
-                    "set in Settings, then Updates. All of these need Android's " +
+                    "set in ☰, then Settings, then Updates. All of these need Android's " +
                     "notification permission; turning an option on " +
                     "here will ask for it if not yet granted."
             ),
@@ -4093,12 +4320,12 @@ class MainActivity : AppCompatActivity() {
                                 s(
                                     "Versi ${latest.version} tersedia, tapi " +
                                         "kamu melewati versi ini. Berhenti " +
-                                        "melewati di Pengaturan, lalu Pembaruan, " +
+                                        "melewati di ☰, lalu Pengaturan, lalu Pembaruan, " +
                                         "untuk diberitahu lagi.",
                                     "Version ${latest.version} is " +
                                         "available, but you skipped this " +
                                         "version. Stop skipping it in " +
-                                        "Settings, then Updates, to be " +
+                                        "☰, then Settings, then Updates, to be " +
                                         "notified again."
                                 )
                             } else {
@@ -4320,6 +4547,31 @@ class MainActivity : AppCompatActivity() {
             VpnStatus.CONNECTING -> s("Menyambung VPN…", "Connecting VPN…")
             VpnStatus.CONNECTED -> s("VPN terhubung", "VPN connected")
             VpnStatus.FAILED -> s("VPN gagal — trafik diblokir", "VPN failed — traffic blocked")
+        }
+        if (::topVpnText.isInitialized) {
+            topVpnText.text = when (state.status) {
+                VpnStatus.DIRECT -> s("● VPN mati", "● VPN off")
+                VpnStatus.CONNECTING -> s("● VPN menyambung…", "● VPN connecting…")
+                VpnStatus.CONNECTED -> s("● VPN terhubung", "● VPN connected")
+                VpnStatus.FAILED -> s("● VPN gagal", "● VPN failed")
+            }
+            topVpnText.setTextColor(
+                when (state.status) {
+                    VpnStatus.DIRECT -> inkSecondary
+                    VpnStatus.CONNECTING -> warning
+                    VpnStatus.CONNECTED -> success
+                    VpnStatus.FAILED -> danger
+                }
+            )
+        }
+        if (::manageProfilesButton.isInitialized) {
+            val selectedProfile =
+                profiles.firstOrNull { it.id == store.selectedProfileId }
+            manageProfilesButton.text =
+                s("Kelola profil VPN", "Manage VPN profiles") +
+                    (selectedProfile?.let {
+                        s(" (terpilih: ${it.name})", " (selected: ${it.name})")
+                    } ?: s(" (belum ada profil)", " (no profile yet)"))
         }
         statusText.setTextColor(
             when (state.status) {
