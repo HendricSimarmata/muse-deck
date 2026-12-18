@@ -2038,7 +2038,7 @@ class MainActivity : AppCompatActivity() {
             progressBar.progress = step + 1
             titleText.text = steps[step].title
             bodyText.text = steps[step].body
-            backButton.visibility = if (step == 0) View.INVISIBLE else View.VISIBLE
+            backButton.visibility = if (step == 0) View.GONE else View.VISIBLE
             nextButton.text = if (step == steps.lastIndex) {
                 s("Selesai", "Finish")
             } else {
@@ -4315,10 +4315,12 @@ class MainActivity : AppCompatActivity() {
             }
         )
         ipText.text = when {
+            // Singkat saja supaya tidak menimpa switch VPN di bar
+            // sempit: status di atasnya sudah bilang mati/terhubung.
             state.ipNow != null && state.status == VpnStatus.CONNECTED ->
-                s("IP sekarang: ${state.ipNow}", "Current IP: ${state.ipNow}") +
-                    (state.profileName?.let { "  ·  $it" } ?: "")
-            state.ipNow != null -> s("IP asli: ${state.ipNow}", "Real IP: ${state.ipNow}")
+                "IP: ${state.ipNow}" +
+                    (state.profileName?.let { "\n$it" } ?: "")
+            state.ipNow != null -> "IP: ${state.ipNow}"
             state.status == VpnStatus.CONNECTING -> s("IP: memeriksa…", "IP: checking…")
             else -> "IP: —"
         }
