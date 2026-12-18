@@ -686,9 +686,10 @@ def main():
     node, _ = wait_for("pilihan English di dialog", text="English")
     tap_node(node)
     wait_for("UI English: VPN off", contains="VPN off")
-    open_drawer()
-    wait_for("UI English: Internet route", text="Internet route")
-    wait_for("UI English: Settings section", text="Settings")
+    scroll_drawer_until(text="Internet route")
+    scroll_drawer_until(text="Replay the tour")
+    print("[ok] UI English: drawer Internet route + Settings rows",
+          flush=True)
     close_drawer()
     screenshot("ui-english")
     print("[ok] ganti bahasa ke English langsung tanpa restart", flush=True)
