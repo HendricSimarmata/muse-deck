@@ -1316,9 +1316,14 @@ class MainActivity : AppCompatActivity() {
         if (!isInAppHost(host)) return
         val script = """
             (function(){try{
+              // Form login Muse: field "Mobile number or email"
+              // (bukan type=email), jadi placeholder/autocomplete
+              // ikut dibaca. Tetap boolean saja yang keluar.
               var email=!!document.querySelector(
                 'input[type="email"],input[autocomplete="username"],' +
-                'input[name*="email" i]');
+                'input[autocomplete="email"],input[autocomplete="tel"],' +
+                'input[name*="email" i],input[placeholder*="email" i],' +
+                'input[placeholder*="mobile" i]');
               var pw=!!document.querySelector('input[type="password"]');
               var composer=!!document.querySelector(
                 'textarea,[contenteditable="true"]');
@@ -1329,6 +1334,13 @@ class MainActivity : AppCompatActivity() {
                   .trim().toLowerCase();
                 if(tx==='sign in'||tx==='log in'||tx==='login'||tx==='masuk'||
                    tx.indexOf('continue with')===0){signin=true;break;}
+              }
+              if(!signin){
+                var body=(document.body&&document.body.innerText||'')
+                  .slice(0,3000).toLowerCase();
+                signin=body.indexOf('log in or create an account')>=0||
+                  body.indexOf('sign in to continue')>=0||
+                  body.indexOf('masuk ke akun')>=0;
               }
               return [email?1:0,pw?1:0,signin?1:0,composer?1:0].join(',');
             }catch(e){return ''}})()

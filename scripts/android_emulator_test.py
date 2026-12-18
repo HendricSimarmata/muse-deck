@@ -351,11 +351,26 @@ def main():
         tap_node(node)
         wait_for("tetap di layar utama", text="⚙ Pengaturan")
     print("[ok] bar bawah back/forward/reload/home bisa diklik", flush=True)
+    # Beranda memuat muse.ai asli: halaman login harus terbaca
+    # "Belum login" di baris akun (bukti bug HP fisik beres),
+    # bukan "Sudah login".
+    wait_for("status Belum login di halaman login asli",
+             contains="Belum login", timeout=40)
+    screenshot("main-login-page-belum-login")
+    print("[ok] halaman login asli -> status Belum login", flush=True)
 
     # --- tambah akun ---
-    node, _ = wait_for("tombol + Akun", text="+ Akun")
-    tap_node(node)
-    wait_for("dialog Tambah akun", text="Tambah akun")
+    for attempt in range(3):
+        node, _ = wait_for("tombol + Akun", text="+ Akun")
+        tap_node(node)
+        try:
+            wait_for("dialog Tambah akun", text="Tambah akun", timeout=10)
+            break
+        except AssertionError:
+            if attempt == 2:
+                raise
+            print("[info] dialog Tambah akun belum tampil, ketuk lagi",
+                  flush=True)
     screenshot("add-account-dialog")
     node, _ = wait_for("tombol Tambah", text="Tambah")
     tap_node(node)
