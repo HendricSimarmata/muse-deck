@@ -442,12 +442,21 @@ def main():
     # buka lagi, tutup via Back, buka via geser tepi kiri.
     open_drawer()
     for row in ("Akun (1)", "+ Tambah akun", "Jalur internet",
-                "Impor file .conf", "Pengaturan", "Privasi",
-                "Tes kebocoran", "Bahasa", "Pembaruan", "Diagnostik",
-                "Folder unduhan", "Notifikasi", "Ulangi tour"):
+                "Impor file .conf", "Pengaturan", "Privasi"):
         wait_for(f"drawer berisi {row}", contains=row)
     assert_within_screen(dump_ui(), "drawer terbuka")
     screenshot("drawer-open")
+    # Baris Pengaturan bawah lipatan: scroll drawer, semua utuh.
+    for _ in range(4):
+        adb("shell", "input", "swipe", "300", "1400", "300", "600", "300")
+        time.sleep(1.0)
+        if find(dump_ui(), text="Ulangi tour") is not None:
+            break
+    for row in ("Tes kebocoran", "Bahasa", "Pembaruan", "Diagnostik",
+                "Folder unduhan", "Notifikasi", "Ulangi tour"):
+        wait_for(f"drawer berisi {row}", contains=row)
+    assert_within_screen(dump_ui(), "drawer terbuka (scroll)")
+    screenshot("drawer-open-scrolled")
     print("[ok] drawer terbuka berisi akun+VPN+Pengaturan", flush=True)
     adb("shell", "input", "tap", str(screen_width() - 40), "900")
     time.sleep(1.2)
