@@ -5,6 +5,7 @@ mod ip;
 mod isolation;
 mod leak;
 mod lock;
+mod media;
 mod route;
 mod store;
 mod tunnel;
@@ -133,6 +134,13 @@ struct AppState {
     lock_attempts: Mutex<u32>,
     lockout_until: Mutex<Option<std::time::Instant>>,
     last_activity: Mutex<std::time::Instant>,
+    /// "Allow once" microphone/camera grants, keyed by
+    /// (account, host, kind) with an expiry. Memory only: a once
+    /// grant must never survive an app restart.
+    media_once: Mutex<std::collections::HashMap<(String, String, String), std::time::Instant>>,
+    /// Last prompt emission per (account, host, kind), so a page
+    /// retrying in a loop cannot stack permission dialogs.
+    media_prompted: Mutex<std::collections::HashMap<(String, String, String), std::time::Instant>>,
     /// Identical Windows browser args for every webview, built once
     /// at startup (includes --accept-lang from isolation settings).
     #[cfg(target_os = "windows")]
@@ -175,6 +183,7 @@ struct Snapshot {
     lock_enabled: bool,
     auto_lock_minutes: u32,
     locked: bool,
+    media_permissions: Vec<media::MediaPermission>,
 }
 
 /// Effective isolation for the current store state (route + selected
@@ -186,6 +195,17 @@ fn current_effective(store: &Store) -> isolation::EffectiveIsolation {
         .as_ref()
         .and_then(|id| store.state.profiles.iter().find(|p| &p.id == id));
     isolation::effective(&store.state.isolation, &store.state.route, selected)
+}
+
+/// Effective isolation for one account: the global values plus that
+/// account's microphone/camera decision state for muse.ai.
+fn current_effective_for(store: &Store, account_id: &str) -> isolation::EffectiveIsolation {
+    let mut eff = current_effective(store);
+    eff.microphone =
+        media::script_state(&store.state.media_permissions, account_id, "microphone").to_string();
+    eff.camera =
+        media::script_state(&store.state.media_permissions, account_id, "camera").to_string();
+    eff
 }
 
 fn snapshot(app: &AppHandle) -> Snapshot {
@@ -229,6 +249,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         lock_enabled: store.state.lock_enabled,
         auto_lock_minutes: store.state.auto_lock_minutes,
         locked,
+        media_permissions: store.state.media_permissions.clone(),
     }
 }
 
@@ -341,6 +362,111 @@ fn apply_profile(
     }
 }
 
+/// Native permission policy for account/auth webviews.
+///
+/// Microphone and camera are decided per account+host from the stored
+/// decisions (`media.rs`); an unknown request is denied immediately —
+/// the handler is synchronous on the UI thread, so it cannot wait for
+/// a dialog — while the shell shows an Allow once / Always / Block
+/// prompt. After allowing, the user taps the mic again and the stored
+/// (or once) grant answers Allow. Only muse.ai hosts may prompt;
+/// identity-provider pages in the same profile are denied silently.
+/// Geolocation follows the isolation setting (native allow only for
+/// System; Block/Fake are answered by the isolation script).
+/// Everything else stays denied.
+fn handle_permission_request(
+    app: &AppHandle,
+    account_id: &str,
+    host: Option<&str>,
+    kind: PermissionKind,
+) -> PermissionResponse {
+    let media_kind = match kind {
+        PermissionKind::Microphone => Some("microphone"),
+        PermissionKind::Camera => Some("camera"),
+        PermissionKind::Geolocation => {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            return if store.state.isolation.geolocation == "system" {
+                PermissionResponse::Allow
+            } else {
+                PermissionResponse::Deny
+            };
+        }
+        _ => None,
+    };
+    let Some(media_kind) = media_kind else {
+        return PermissionResponse::Deny;
+    };
+    let Some(host) = host.and_then(media::sanitize_host) else {
+        return PermissionResponse::Deny;
+    };
+    // Loopback may prompt only under the local smoke-test home page
+    // (MUSE_DECK_HOME_URL), never in production.
+    let test_loopback = test_home_active() && matches!(host.as_str(), "127.0.0.1" | "localhost");
+    if !media::host_may_prompt(&host) && !test_loopback {
+        return PermissionResponse::Deny;
+    }
+    let state = app.state::<AppState>();
+    let stored = {
+        let store = state.store.lock().unwrap();
+        media::lookup(
+            &store.state.media_permissions,
+            account_id,
+            &host,
+            media_kind,
+        )
+        .map(str::to_string)
+    };
+    match stored.as_deref() {
+        Some("allow") => return PermissionResponse::Allow,
+        Some("block") => return PermissionResponse::Deny,
+        _ => {}
+    }
+    let key = (account_id.to_string(), host.clone(), media_kind.to_string());
+    let now = std::time::Instant::now();
+    {
+        let mut once = state.media_once.lock().unwrap();
+        once.retain(|_, expiry| *expiry > now);
+        if once.contains_key(&key) {
+            return PermissionResponse::Allow;
+        }
+    }
+    // Unknown: deny this attempt and ask in the shell (throttled so a
+    // retrying page cannot stack dialogs).
+    let should_prompt = {
+        let mut prompted = state.media_prompted.lock().unwrap();
+        let recent = prompted
+            .get(&key)
+            .is_some_and(|at| now.duration_since(*at) < std::time::Duration::from_secs(30));
+        if !recent {
+            prompted.insert(key, now);
+        }
+        !recent
+    };
+    if should_prompt {
+        let account_name = {
+            let store = state.store.lock().unwrap();
+            store
+                .state
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "Account".to_string())
+        };
+        let _ = app.emit(
+            "media-permission-request",
+            serde_json::json!({
+                "accountId": account_id,
+                "accountName": account_name,
+                "host": host,
+                "kind": media_kind,
+            }),
+        );
+    }
+    PermissionResponse::Deny
+}
+
 /// One download policy for account views and sign-in popups alike.
 ///
 /// The engine proposes a destination whose filename comes from the
@@ -409,7 +535,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     let (init_script, zoom) = {
         let store = state.store.lock().unwrap();
         (
-            isolation::init_script(&current_effective(&store)),
+            isolation::init_script(&current_effective_for(&store, &account.id)),
             store.state.zoom,
         )
     };
@@ -451,7 +577,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             let popup_init = {
                 let state = app_popup.state::<AppState>();
                 let store = state.store.lock().unwrap();
-                isolation::init_script(&current_effective(&store))
+                isolation::init_script(&current_effective_for(&store, &popup_account.id))
             };
             let mut window_builder = tauri::WebviewWindowBuilder::new(
                 &app_popup,
@@ -512,15 +638,41 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             window_builder = window_builder.on_download(move |_webview, event| {
                 handle_download_event(&app_popup_download, event)
             });
+            let app_popup_permission = app_popup.clone();
+            let popup_permission_account = popup_account.id.clone();
+            window_builder = window_builder.on_permission_request(move |webview, kind| {
+                let host = webview
+                    .url()
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_string));
+                handle_permission_request(
+                    &app_popup_permission,
+                    &popup_permission_account,
+                    host.as_deref(),
+                    kind,
+                )
+            });
             match window_builder.build() {
                 Ok(window) => NewWindowResponse::Create { window },
                 Err(_) => NewWindowResponse::Deny,
             }
         })
         .on_download(move |_webview, event| handle_download_event(&app_download, event))
-        .on_permission_request(|_webview, kind| match kind {
-            PermissionKind::ClipboardRead => PermissionResponse::Deny,
-            _ => PermissionResponse::Deny,
+        .on_permission_request({
+            let app_permission = app.clone();
+            let account_permission = account.id.clone();
+            move |webview, kind| {
+                let host = webview
+                    .url()
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_string));
+                handle_permission_request(
+                    &app_permission,
+                    &account_permission,
+                    host.as_deref(),
+                    kind,
+                )
+            }
         })
         .on_page_load(move |_webview, payload| {
             if matches!(payload.event(), PageLoadEvent::Finished) {
@@ -659,19 +811,28 @@ fn show_active_account_webview(app: &AppHandle) {
 /// for this; the init script reads the updated config from
 /// localStorage on reload.
 fn refresh_isolation(app: &AppHandle, reload: bool) {
-    let (script, accounts, traffic_allowed) = {
+    // Per account: microphone/camera state in the config differs by
+    // account, so each page gets its own script.
+    let (scripts, traffic_allowed) = {
         let state = app.state::<AppState>();
         let traffic_allowed = state.machine.lock().unwrap().traffic_allowed();
         let store = state.store.lock().unwrap();
-        (
-            isolation::update_script(&current_effective(&store)),
-            store.state.accounts.clone(),
-            traffic_allowed,
-        )
+        let scripts: Vec<(String, String)> = store
+            .state
+            .accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.id.clone(),
+                    isolation::update_script(&current_effective_for(&store, &account.id)),
+                )
+            })
+            .collect();
+        (scripts, traffic_allowed)
     };
-    for account in &accounts {
-        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
-            let _ = webview.eval(&script);
+    for (account_id, script) in &scripts {
+        if let Some(webview) = app.get_webview(&account_label(account_id)) {
+            let _ = webview.eval(script);
             if reload && traffic_allowed {
                 let _ = webview.reload();
             }
@@ -1150,6 +1311,10 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             return Err("That account no longer exists.".to_string());
         };
         let removed = store.state.accounts.remove(index);
+        store
+            .state
+            .media_permissions
+            .retain(|p| p.account_id != account_id);
         if store.state.active_account_id.as_deref() == Some(account_id.as_str()) {
             store.state.active_account_id = store.state.accounts.first().map(|a| a.id.clone());
         }
@@ -1578,6 +1743,105 @@ async fn set_isolation(
     Ok(snapshot(&app))
 }
 
+/// Record the user's answer to a microphone/camera prompt.
+/// `decision`: "once" (memory-only grant for a few minutes, so the
+/// retried voice click works), "always", or "block" (both stored).
+#[tauri::command]
+async fn set_media_permission(
+    app: AppHandle,
+    account_id: String,
+    host: String,
+    kind: String,
+    decision: String,
+) -> Result<Snapshot, String> {
+    let host = media::sanitize_host(&host).ok_or("Invalid site host.")?;
+    let test_loopback = test_home_active() && matches!(host.as_str(), "127.0.0.1" | "localhost");
+    if !media::valid_kind(&kind) || (!media::host_may_prompt(&host) && !test_loopback) {
+        return Err("That permission cannot be granted here.".to_string());
+    }
+    match decision.as_str() {
+        "once" => {
+            let state = app.state::<AppState>();
+            state.media_once.lock().unwrap().insert(
+                (account_id.clone(), host.clone(), kind.clone()),
+                std::time::Instant::now() + std::time::Duration::from_secs(300),
+            );
+            // A once grant overrides a stored block for its window;
+            // remove the block so the script state matches.
+            let mut store = state.store.lock().unwrap();
+            if media::lookup(&store.state.media_permissions, &account_id, &host, &kind)
+                == Some("block")
+            {
+                media::remove(
+                    &mut store.state.media_permissions,
+                    &account_id,
+                    &host,
+                    &kind,
+                );
+                store.save_state()?;
+            }
+        }
+        "always" | "block" => {
+            let state = app.state::<AppState>();
+            let mut store = state.store.lock().unwrap();
+            let stored = if decision == "always" {
+                "allow"
+            } else {
+                "block"
+            };
+            if !media::upsert(
+                &mut store.state.media_permissions,
+                &account_id,
+                &host,
+                &kind,
+                stored,
+            ) {
+                return Err("Could not store that permission.".to_string());
+            }
+            store.save_state()?;
+        }
+        _ => return Err("Unknown permission decision.".to_string()),
+    }
+    // Push the new script state (granted/denied/prompt) into pages
+    // without reloading: the isolation script reads it live.
+    refresh_isolation(&app, false);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Revoke a stored microphone/camera decision. The account page is
+/// reloaded so a live capture track cannot outlive the revocation.
+#[tauri::command]
+async fn revoke_media_permission(
+    app: AppHandle,
+    account_id: String,
+    host: String,
+    kind: String,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        state
+            .media_once
+            .lock()
+            .unwrap()
+            .remove(&(account_id.clone(), host.clone(), kind.clone()));
+        let mut store = state.store.lock().unwrap();
+        media::remove(
+            &mut store.state.media_permissions,
+            &account_id,
+            &host,
+            &kind,
+        );
+        store.save_state()?;
+    }
+    refresh_isolation(&app, false);
+    if let Some(webview) = app.get_webview(&account_label(&account_id)) {
+        let _ = webview.reload();
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
 #[tauri::command]
 async fn set_zoom(app: AppHandle, zoom: f64) -> Result<Snapshot, String> {
     let zoom = zoom.clamp(0.5, 1.5);
@@ -1928,7 +2192,7 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
             }
             let script = {
                 let store = state.store.lock().unwrap();
-                isolation::update_script(&current_effective(&store))
+                isolation::update_script(&current_effective_for(&store, &active_id))
             };
             if let Some(webview) = app_thread.get_webview(&account_label(&active_id)) {
                 let on_leak_page = webview.url().map(|u| u.path() == "/leak").unwrap_or(false);
@@ -2499,6 +2763,8 @@ pub fn run() {
                 lock_attempts: Mutex::new(0),
                 lockout_until: Mutex::new(None),
                 last_activity: Mutex::new(std::time::Instant::now()),
+                media_once: Mutex::new(std::collections::HashMap::new()),
+                media_prompted: Mutex::new(std::collections::HashMap::new()),
                 #[cfg(target_os = "windows")]
                 browser_args: browser_args.clone(),
             });
@@ -2636,6 +2902,8 @@ pub fn run() {
             set_view_bounds,
             nav_action,
             set_isolation,
+            set_media_permission,
+            revoke_media_permission,
             set_zoom,
             pick_conf_file,
             open_external,

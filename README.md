@@ -98,7 +98,8 @@ A VPN exit IP in Singapore next to a browser timezone of Asia/Jakarta is an obvi
 
 - **Timezone / language** — **Auto** (default) follows the selected VPN profile's location, detected from the profile name/endpoint (keep the country in the name, e.g. `NL-FREE` or `SG - Laksa`); unknown locations fall back to UTC. **Custom** lets you pick any listed timezone/language; **System** turns the spoof off. On Direct, Auto presents system values instead of inventing a mismatch.
 - **Geolocation** — **blocked by default**, can be faked to the VPN city, or set to System (real location, explicit opt-in only).
-- **WebRTC** — blocked by default so no IP can leak around the route. Camera/microphone/notification permissions are denied by default.
+- **WebRTC** — blocked by default so no IP can leak around the route, including while the microphone is in use.
+- **Microphone / camera** — pages must ask first. The first voice/camera attempt shows an in-app prompt (**Allow once** / **Always allow for this account** / **Block**); after allowing, tap the mic again. Always/Block decisions are stored per account and site and can be revoked in the Privacy isolation section. Only `muse.ai` may prompt; sign-in provider pages cannot. Notifications stay denied.
 
 Honest limits: this covers the browser-visible signals (Intl/Date timezone, `navigator.language`, geolocation, WebRTC; on Windows the Accept-Language header too, applied at app start). It cannot change the **timezone stored on your Muse account itself** — change that in each account's Muse settings. Hardware/screen fingerprint signals are deliberately not spoofed: inconsistent values are easier to detect than honest ones.
 

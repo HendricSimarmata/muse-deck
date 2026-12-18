@@ -103,9 +103,13 @@ wraps `Intl.DateTimeFormat` (including `resolvedOptions().timeZone`),
 `Date` local getters/`getTimezoneOffset`/`toString`/`toLocale*`,
 `navigator.language(s)`, `navigator.geolocation` (block default,
 fake = VPN city coordinates, system = real), `permissions.query`
-(geolocation/camera/mic/notifications denied, matching the native
-deny-by-default policy), `getUserMedia` (rejected), and
-`RTCPeerConnection` (blocked by default; Windows additionally
+(geolocation per setting, microphone/camera per the stored
+per-account decision, notifications denied), `getUserMedia`
+(rejected only when the stored decision is Block; otherwise the
+native permission handler decides), and
+`RTCPeerConnection` (blocked by default — granting the microphone
+never unblocks it, so voice input cannot leak IPs via WebRTC;
+Windows additionally
 disables non-proxied UDP via browser args). The script also handles
 Ctrl+R/F5/Alt+arrows inside the account page, where the shell never
 sees keystrokes.
@@ -159,7 +163,14 @@ for local smoke tests only; any other value is ignored.
   (v0.1.5 field bug). Names are sanitized (no path escape, no
   Windows reserved names) and de-duplicated without overwriting;
   failed downloads delete their partial file; executables are never
-  sniff-renamed to `.exe`. Permissions are denied by default.
+  sniff-renamed to `.exe`.
+- Microphone/camera permissions (`src-tauri/src/media.rs`): decided
+  per account+host+kind. The native handler is synchronous, so an
+  unknown request is denied once while the shell prompts (Allow once
+  = memory-only grant, Always/Block stored and revocable in Privacy
+  settings); the user retries the mic click after allowing. Only
+  `muse.ai` hosts may prompt. Geolocation native-allow only when
+  isolation geolocation is System. Everything else denied.
 - Capabilities: `capabilities/default.json` grants IPC to the `shell`
   webview only. Account webviews match no capability and cannot call
   Tauri commands.

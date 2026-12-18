@@ -23,6 +23,7 @@
 //! crashing.
 
 use crate::isolation::IsolationSettings;
+use crate::media::MediaPermission;
 use crate::route::RoutePref;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,10 @@ pub struct State {
     /// Auto-lock after this many idle minutes; 0 = never.
     #[serde(default)]
     pub auto_lock_minutes: u32,
+    /// Stored microphone/camera decisions per account+host+kind
+    /// ("allow" | "block"). Absent in older state files.
+    #[serde(default)]
+    pub media_permissions: Vec<MediaPermission>,
 }
 
 fn default_true() -> bool {

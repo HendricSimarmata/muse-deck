@@ -39,7 +39,16 @@ interface EffectiveIsolation {
   latitude: number | null;
   longitude: number | null;
   blockWebrtc: boolean;
+  microphone: string;
+  camera: string;
   source: string;
+}
+
+interface MediaPermission {
+  accountId: string;
+  host: string;
+  kind: string;
+  decision: string;
 }
 
 const TIMEZONES = [
@@ -86,6 +95,7 @@ interface Snapshot {
   lockEnabled: boolean;
   autoLockMinutes: number;
   locked: boolean;
+  mediaPermissions: MediaPermission[];
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -120,6 +130,11 @@ interface ModalOptions {
   input?: { value: string; placeholder: string; password?: boolean };
   okLabel?: string;
   cancelLabel?: string | null;
+  /** Optional third action button between Cancel and OK. */
+  extraLabel?: string;
+  onExtra?: () => void | Promise<void>;
+  /** Runs when Cancel is chosen, before the modal closes. */
+  onCancel?: () => void | Promise<void>;
   wide?: boolean;
   /** Return false to keep the modal open (e.g. file picker cancelled). */
   onOk?: (value: string) => void | boolean | Promise<void | boolean>;
@@ -171,6 +186,10 @@ function showModal(options: ModalOptions) {
   }
   const ok = $<HTMLButtonElement>("modal-ok");
   const cancel = $<HTMLButtonElement>("modal-cancel");
+  const extra = $<HTMLButtonElement>("modal-extra");
+  extra.disabled = false;
+  extra.classList.toggle("hidden", !options.extraLabel);
+  extra.textContent = options.extraLabel ?? "";
   // Always reset button state: a previous modal (e.g. import with an
   // unsupported provider) must never leave OK disabled for the next one.
   ok.disabled = false;
@@ -212,11 +231,29 @@ function showModal(options: ModalOptions) {
     window.removeEventListener("resize", fitModal);
     ok.onclick = null;
     cancel.onclick = null;
+    extra.onclick = null;
     backdrop.onclick = null;
     document.onkeydown = null;
     void setNativeViewsHiddenForModal(false);
   };
-  cancel.onclick = close;
+  cancel.onclick = async () => {
+    try {
+      await options.onCancel?.();
+    } catch {
+      // Closing must never be blocked by the cancel action.
+    }
+    close();
+  };
+  extra.onclick = async () => {
+    if (extra.disabled) return;
+    extra.disabled = true;
+    try {
+      await options.onExtra?.();
+      close();
+    } catch {
+      extra.disabled = false;
+    }
+  };
   backdrop.onclick = (event) => {
     if (event.target === backdrop) close();
   };
@@ -528,6 +565,7 @@ function render(snap: Snapshot) {
     `Pages currently see: ${effTz} · ${effLang} · location ${eff.geolocation}` +
     `${eff.blockWebrtc ? " · WebRTC blocked" : ""} (${eff.source}). ` +
     "Changing a setting reloads account pages.";
+  renderMediaPermissions(snap);
   $("zoom-reset").textContent = `${Math.round(snap.zoom * 100)}%`;
 
   // App settings + lock screen.
@@ -1162,10 +1200,88 @@ function wireEvents() {
   sendBounds();
 }
 
+function renderMediaPermissions(snap: Snapshot) {
+  const box = $("media-permissions");
+  if (snap.mediaPermissions.length === 0) {
+    box.innerHTML = '<p class="note">No stored microphone/camera decisions yet.</p>';
+    return;
+  }
+  box.innerHTML = snap.mediaPermissions
+    .map((perm) => {
+      const account = snap.accounts.find((a) => a.id === perm.accountId);
+      const label = `${perm.kind === "microphone" ? "Microphone" : "Camera"} · ${escapeHtml(perm.host)} · ${escapeHtml(account?.name ?? "Account")} — ${perm.decision === "allow" ? "always allowed" : "blocked"}`;
+      return `<div class="row-gap" style="align-items:center;justify-content:space-between">
+        <span class="note" style="margin:0">${label}</span>
+        <button class="btn btn-secondary" data-revoke="${escapeHtml(perm.accountId)}|${escapeHtml(perm.host)}|${escapeHtml(perm.kind)}">Revoke</button>
+      </div>`;
+    })
+    .join("");
+  box.querySelectorAll<HTMLButtonElement>("[data-revoke]").forEach((button) => {
+    button.onclick = async () => {
+      const [accountId, host, kind] = (button.dataset.revoke ?? "").split("|");
+      button.disabled = true;
+      try {
+        render(await invoke<Snapshot>("revoke_media_permission", { accountId, host, kind }));
+        toast("Permission revoked. The page will ask again next time.");
+      } catch {
+        button.disabled = false;
+        toast("Could not revoke that permission.");
+      }
+    };
+  });
+}
+
+interface MediaPermissionRequest {
+  accountId: string;
+  accountName: string;
+  host: string;
+  kind: string;
+}
+
+/**
+ * The native permission handler is synchronous, so the first mic/camera
+ * attempt is denied while this prompt asks. After allowing, the user
+ * taps the mic again and the stored/once grant answers.
+ */
+function promptMediaPermission(request: MediaPermissionRequest) {
+  if (modalOpen) return;
+  const device = request.kind === "microphone" ? "microphone" : "camera";
+  const decide = async (decision: string) => {
+    render(
+      await invoke<Snapshot>("set_media_permission", {
+        accountId: request.accountId,
+        host: request.host,
+        kind: request.kind,
+        decision,
+      }),
+    );
+    toast(
+      decision === "block"
+        ? `${device === "microphone" ? "Microphone" : "Camera"} blocked for this account. Change it in Privacy isolation.`
+        : `Allowed. Tap the ${device === "microphone" ? "mic" : "camera"} again to use it.`,
+    );
+  };
+  showModal({
+    title: `Allow ${device} access?`,
+    bodyHtml: `<p><strong>${escapeHtml(request.host)}</strong> (account ${escapeHtml(request.accountName)}) wants to use your ${device}.</p>
+      <p class="note">Allow once lasts a few minutes and is not stored. Always/Block are stored per account and can be revoked in Privacy isolation. WebRTC stays blocked, so this cannot leak your IP around the route.</p>`,
+    okLabel: "Always allow",
+    extraLabel: "Allow once",
+    cancelLabel: "Block",
+    onOk: () => decide("always"),
+    onExtra: () => decide("once"),
+    // Cancel means Block here, not "ask later".
+    onCancel: () => decide("block"),
+  });
+}
+
 async function main() {
   wireEvents();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
   await listen<string>("toast", (event) => toast(event.payload));
+  await listen<MediaPermissionRequest>("media-permission-request", (event) =>
+    promptMediaPermission(event.payload),
+  );
   const initial = await invoke<Snapshot>("get_snapshot");
   render(initial);
 }

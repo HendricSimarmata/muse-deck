@@ -97,6 +97,9 @@
           <span>Block WebRTC (stops IP leaks around the route)</span>
         </label>
         <p class="note" id="iso-effective"></p>
+        <label class="field-label">Microphone &amp; camera</label>
+        <p class="note">Pages ask first: you choose Allow once, Always allow for the account, or Block. WebRTC stays blocked either way, so voice input cannot leak your IP around the route.</p>
+        <div id="media-permissions"></div>
         <p class="note">Note: each Muse account also has its own timezone stored on Muse's servers. Change that in the account's Muse settings too — this app cannot change it for you.</p>
       </details>
     </section>
@@ -199,6 +202,7 @@
     <input id="modal-input" class="hidden" type="text" autocomplete="off">
     <div class="modal-actions">
       <button id="modal-cancel" class="btn btn-secondary">Cancel</button>
+      <button id="modal-extra" class="btn btn-secondary hidden">Extra</button>
       <button id="modal-ok" class="btn btn-primary">OK</button>
     </div>
   </div>

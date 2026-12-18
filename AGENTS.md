@@ -37,6 +37,11 @@ Everything in this repo is English: UI, docs, code comments, commits.
   explicitly picked System. Do not spoof hardware/screen fingerprint
   signals. Windows `--accept-lang` is part of the identical browser
   args built once at startup.
+- Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
+  decisions, prompt on first use (Allow once memory-only, Always/Block
+  stored + revocable), only `muse.ai` hosts may prompt. Granting the
+  mic must never unblock `RTCPeerConnection` or weaken geolocation
+  Block — voice input is not a WebRTC leak path.
 - Account-view bounds are clamped in Rust (`clamp_bounds`) inside the
   window and below the toolbar. Never apply a frontend-reported rect
   unclamped: that is how the account view covered the toolbar (dead

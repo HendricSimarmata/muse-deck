@@ -418,6 +418,11 @@ pub struct EffectiveIsolation {
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     pub block_webrtc: bool,
+    /// "granted" | "denied" | "prompt" for this account on muse.ai.
+    /// Filled per account by the caller; `effective()` defaults both
+    /// to "prompt" because it does not know the account.
+    pub microphone: String,
+    pub camera: String,
     /// Human-readable source, e.g. "Auto · SG - Laksa".
     pub source: String,
 }
@@ -493,6 +498,8 @@ pub fn effective(
         latitude,
         longitude,
         block_webrtc: settings.block_webrtc,
+        microphone: "prompt".to_string(),
+        camera: "prompt".to_string(),
         source,
     }
 }
@@ -505,6 +512,8 @@ fn config_json(eff: &EffectiveIsolation) -> String {
         "latitude": eff.latitude,
         "longitude": eff.longitude,
         "blockWebrtc": eff.block_webrtc,
+        "microphone": eff.microphone,
+        "camera": eff.camera,
     })
     .to_string()
 }
@@ -721,34 +730,49 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
     }});
   }} catch (e) {{}}
 
-  // --- Permissions + media devices: match the native deny-by-default
-  // policy so pages cannot probe camera/mic/notification state.
+  // --- Permissions + media devices. Microphone/camera follow the
+  // per-account decision the user made in the app prompt ("granted" /
+  // "denied" / "prompt" in the config); the native permission handler
+  // is the enforcement point and denies unknown requests while the
+  // shell asks. Granting the mic never unblocks RTCPeerConnection
+  // below, so voice input cannot become a WebRTC IP leak.
   try {{
+    function permissionStatus(state) {{
+      return Promise.resolve({{
+        state: state, onchange: null,
+        addEventListener: function () {{}}, removeEventListener: function () {{}},
+        dispatchEvent: function () {{ return false; }}
+      }});
+    }}
     if (navigator.permissions && navigator.permissions.query) {{
       var origQuery = navigator.permissions.query.bind(navigator.permissions);
       navigator.permissions.query = function (descriptor) {{
         var name = descriptor && descriptor.name;
         var c = conf();
         if (name === 'geolocation' && c.geolocation !== 'system') {{
-          return Promise.resolve({{
-            state: c.geolocation === 'fake' ? 'granted' : 'denied',
-            onchange: null, addEventListener: function () {{}},
-            removeEventListener: function () {{}}, dispatchEvent: function () {{ return false; }}
-          }});
+          return permissionStatus(c.geolocation === 'fake' ? 'granted' : 'denied');
         }}
-        if (name === 'notifications' || name === 'camera' || name === 'microphone') {{
-          return Promise.resolve({{
-            state: 'denied', onchange: null,
-            addEventListener: function () {{}}, removeEventListener: function () {{}},
-            dispatchEvent: function () {{ return false; }}
-          }});
+        if (name === 'microphone' || name === 'camera') {{
+          return permissionStatus(c[name] || 'prompt');
         }}
+        if (name === 'notifications') return permissionStatus('denied');
         return origQuery(descriptor);
       }};
     }}
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {{
-      navigator.mediaDevices.getUserMedia = function () {{
-        return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+      var origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = function (constraints) {{
+        var c = conf();
+        var wantsAudio = !!(constraints && constraints.audio);
+        var wantsVideo = !!(constraints && constraints.video);
+        if ((wantsAudio && c.microphone === 'denied') ||
+            (wantsVideo && c.camera === 'denied')) {{
+          return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+        }}
+        // Granted or not-yet-decided: let the native handler decide.
+        // Unknown requests are denied there while the app prompts, so
+        // the first click may fail and succeed after the user allows.
+        return origGUM(constraints);
       }};
     }}
   }} catch (e) {{}}
