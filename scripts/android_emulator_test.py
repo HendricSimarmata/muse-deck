@@ -198,23 +198,28 @@ def tap_account_row(name):
     tap_node(row)
 
 
-def scroll_drawer_until(desc=None, text=None, tries=8):
+def scroll_drawer_until(desc=None, text=None, contains=None, tries=8):
     open_drawer()
     for _ in range(tries):
         xml = dump_ui()
-        node = find(xml, desc=desc) if desc else find(xml, text=text)
+        if desc:
+            node = find(xml, desc=desc)
+        elif contains:
+            node = find(xml, contains=contains)
+        else:
+            node = find(xml, text=text)
         if node is not None and bounds_center(node)[1] <= 1500:
             return node
         adb("shell", "input", "swipe", "300", "1400", "300", "600", "300")
         time.sleep(1.0)
-    raise AssertionError(f"target drawer tidak terjangkau: {desc or text}")
+    raise AssertionError(f"target drawer tidak terjangkau: {desc or text or contains}")
 
 
 def open_settings_row(row_text, settings_text=None):
     # Semua menu sekarang baris di drawer \u2630 (Pengaturan/Jalur
     # internet). Buka drawer, scroll bila baris di bawah lipatan.
-    open_drawer()
-    row, xml = wait_for(f"baris drawer {row_text}", text=row_text)
+    row = scroll_drawer_until(text=row_text)
+    xml = dump_ui()
     assert row.get("clickable") == "true", f"baris {row_text} tidak clickable"
     assert_within_screen(xml, f"drawer sebelum {row_text}")
     for _ in range(4):
@@ -563,8 +568,8 @@ def main():
     time.sleep(3)
     screenshot("after-save-profile")
     # Profil terpilih tampil di baris Kelola profil VPN di drawer.
-    open_drawer()
-    wait_for("profil terpilih tampil", contains="terpilih: musedeck-dummy")
+    scroll_drawer_until(contains="terpilih: musedeck-dummy")
+    print("[ok] profil terpilih tampil di drawer", flush=True)
     screenshot("drawer-profile-selected")
     node, _ = wait_for("baris Kelola profil VPN",
                        contains="Kelola profil VPN")
@@ -661,8 +666,8 @@ def main():
     launch()
     screenshot("relaunch")
     wait_for("Akun 2 persisten (bar atas)", text="Akun 2")
-    open_drawer()
-    wait_for("profil persisten", contains="terpilih: musedeck-dummy")
+    scroll_drawer_until(contains="terpilih: musedeck-dummy")
+    print("[ok] profil persisten di drawer", flush=True)
     wait_for("Akun 1 persisten di drawer", text="Akun 1")
     close_drawer()
     wait_for("status tetap Direct setelah restart", contains="VPN mati")
