@@ -169,11 +169,14 @@ def open_drawer():
     node, _ = wait_for("tombol menu hamburger", text="\u2630")
     assert node.get("clickable") == "true", "tombol \u2630 tidak clickable"
     tap_node(node)
-    wait_for("drawer terbuka (Jalur internet)",
-             contains="Jalur internet", timeout=10) \
-        if find(dump_ui(), contains="Jalur internet") is not None \
-        else wait_for("drawer terbuka (Internet route)",
-                      contains="Internet route", timeout=10)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if drawer_open():
+            print("[ok] drawer terbuka", flush=True)
+            return
+        time.sleep(1.0)
+    save_debug("drawer-tidak-terbuka")
+    raise AssertionError("drawer tidak terbuka sesudah ketuk hamburger")
 
 
 def close_drawer():

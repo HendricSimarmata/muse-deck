@@ -865,6 +865,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(ink)
             setTypeface(typeface, Typeface.BOLD)
             minHeight = dp(52)
+            setPadding(dp(12), 0, dp(12), 0)
             contentDescription = s(
                 "Saklar VPN. Nyalakan untuk memakai VPN, matikan untuk " +
                     "koneksi biasa.",
@@ -2255,12 +2256,12 @@ class MainActivity : AppCompatActivity() {
             }
             1 -> {
                 openDrawer()
-                scrollDrawerTo(accountSection)
+                drawerScroll.post { drawerScroll.smoothScrollTo(0, 0) }
                 highlightTourTarget(accountSection)
             }
             2 -> {
                 openDrawer()
-                scrollDrawerTo(accountSection)
+                drawerScroll.post { drawerScroll.smoothScrollTo(0, 0) }
                 addAccountBtn?.let { highlightTourTarget(it) }
             }
             3 -> {
