@@ -685,6 +685,8 @@ def main():
     wait_for("Akun 2 persisten (bar atas)", text="Akun 2")
     scroll_drawer_until(contains="terpilih: musedeck-dummy")
     print("[ok] profil persisten di drawer", flush=True)
+    close_drawer()
+    open_drawer()  # kembali ke atas: daftar akun
     wait_for("Akun 1 persisten di drawer", text="Akun 1")
     close_drawer()
     wait_for("status tetap Direct setelah restart", contains="VPN mati")
