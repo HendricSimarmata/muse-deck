@@ -170,14 +170,18 @@ def open_drawer():
         return
     node, _ = wait_for("tombol menu hamburger", text="\u2630")
     assert node.get("clickable") == "true", "tombol \u2630 tidak clickable"
-    tap_node(node)
-    deadline = time.time() + 15
-    while time.time() < deadline:
-        if drawer_open():
-            time.sleep(1.2)  # tunggu animasi geser drawer selesai
-            print("[ok] drawer terbuka", flush=True)
-            return
-        time.sleep(1.0)
+    for attempt in range(3):
+        tap_node(node)
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            if drawer_open():
+                time.sleep(1.2)  # tunggu animasi geser drawer selesai
+                print("[ok] drawer terbuka", flush=True)
+                return
+            time.sleep(1.0)
+        print("[info] drawer belum terbuka, ketuk hamburger lagi",
+              flush=True)
+        node, _ = wait_for("tombol menu hamburger (ulang)", text="\u2630")
     save_debug("drawer-tidak-terbuka")
     raise AssertionError("drawer tidak terbuka sesudah ketuk hamburger")
 
