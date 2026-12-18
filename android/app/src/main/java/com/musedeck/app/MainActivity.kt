@@ -986,11 +986,29 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(6) }
         }
 
+    private fun updateManageProfilesLabel() {
+        if (!::manageProfilesButton.isInitialized) return
+        val selectedProfile =
+            profiles.firstOrNull { it.id == store.selectedProfileId }
+        manageProfilesButton.text = if (selectedProfile != null) {
+            s(
+                "Kelola profil VPN (terpilih: ${selectedProfile.name})",
+                "Manage VPN profiles (selected: ${selectedProfile.name})"
+            )
+        } else {
+            s(
+                "Kelola profil VPN (belum ada profil)",
+                "Manage VPN profiles (no profile yet)"
+            )
+        }
+    }
+
     private fun openDrawer() {
         if (::drawerLayout.isInitialized) {
             // Selalu mulai dari atas (daftar akun dulu), bukan sisa
             // scroll tour/pengaturan sebelumnya.
             if (::drawerScroll.isInitialized) drawerScroll.scrollTo(0, 0)
+            updateManageProfilesLabel()
             drawerLayout.openDrawer(GravityCompat.START)
         }
     }
@@ -3325,11 +3343,13 @@ class MainActivity : AppCompatActivity() {
                     when (action) {
                         0 -> {
                             store.selectedProfileId = profile.id
-                                                if (vpnState.vpnDesired) requestConnect(profile)
+                            updateManageProfilesLabel()
+                            if (vpnState.vpnDesired) requestConnect(profile)
                         }
                         1 -> nameInputDialog(s("Ganti nama profil", "Rename profile"), profile.name, s("Simpan", "Save")) { name ->
                             store.renameProfile(profile.id, name)
                             profiles = store.loadProfiles()
+                            updateManageProfilesLabel()
                                             }
                         2 -> confirmDeleteProfile(profile)
                     }
@@ -3362,6 +3382,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton(s("Hapus", "Delete")) { _, _ ->
                 store.deleteProfile(profile.id)
                 profiles = store.loadProfiles()
+                updateManageProfilesLabel()
                         toast(s("Profil dihapus.", "Profile deleted."))
             }
             .setNegativeButton(s("Batal", "Cancel"), null)
@@ -3393,6 +3414,7 @@ class MainActivity : AppCompatActivity() {
                                     if (!vpnState.vpnDesired) {
                                         store.selectedProfileId = profile.id
                                     }
+                                    updateManageProfilesLabel()
                                                                 toast(
                                         s(
                                             "Profil \"${profile.name}\" tersimpan " +
@@ -4573,21 +4595,7 @@ class MainActivity : AppCompatActivity() {
                 }
             )
         }
-        if (::manageProfilesButton.isInitialized) {
-            val selectedProfile =
-                profiles.firstOrNull { it.id == store.selectedProfileId }
-            manageProfilesButton.text = if (selectedProfile != null) {
-                s(
-                    "Kelola profil VPN (terpilih: ${selectedProfile.name})",
-                    "Manage VPN profiles (selected: ${selectedProfile.name})"
-                )
-            } else {
-                s(
-                    "Kelola profil VPN (belum ada profil)",
-                    "Manage VPN profiles (no profile yet)"
-                )
-            }
-        }
+        updateManageProfilesLabel()
         statusText.setTextColor(
             when (state.status) {
                 VpnStatus.DIRECT -> ink
