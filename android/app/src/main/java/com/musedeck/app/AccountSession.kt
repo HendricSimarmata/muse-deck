@@ -13,40 +13,82 @@ package com.musedeck.app
 
 enum class SessionStatus { NOT_OPENED, MUSE_LOADED, LOGIN_PAGE, OTHER_PAGE }
 
-/** Kategorikan URL terakhir akun tanpa menyimpan URL/query-nya. */
+/**
+ * Kategorikan URL terakhir akun tanpa menyimpan URL/query-nya.
+ *
+ * Akar bug "Sudah login padahal halaman login": beranda muse.ai
+ * (path "/") menampilkan form login untuk yang belum masuk, jadi
+ * host muse.ai saja BUKAN bukti sudah login. Root/landing tanpa
+ * sinyal halaman = belum diketahui; hanya path chat yang jelas
+ * (mis. /chat/...) atau sinyal halaman (sessionStatusForPage)
+ * yang boleh mengklaim sudah login.
+ */
 fun sessionStatusForUrl(host: String?, path: String?): SessionStatus {
     val h = host?.trim()?.lowercase() ?: return SessionStatus.NOT_OPENED
     if (h.isEmpty()) return SessionStatus.NOT_OPENED
     val segments = path?.lowercase().orEmpty()
         .split('/').filter { it.isNotEmpty() }
-    val looksLogin = h == "accounts.google.com" || segments.any {
-        it in setOf("login", "signin", "sign-in", "auth", "oauth", "authorize")
-    }
+    val looksLogin = h == "accounts.google.com" ||
+        h == "appleid.apple.com" ||
+        h == "login.microsoftonline.com" ||
+        segments.any {
+            it in setOf("login", "signin", "sign-in", "auth", "oauth", "authorize")
+        }
+    val isMuse = h == "muse.ai" || h.endsWith(".muse.ai")
     return when {
         looksLogin -> SessionStatus.LOGIN_PAGE
-        h == "muse.ai" || h.endsWith(".muse.ai") -> SessionStatus.MUSE_LOADED
+        isMuse && segments.firstOrNull() in setOf("chat", "chats", "c") ->
+            SessionStatus.MUSE_LOADED
+        isMuse && segments.isEmpty() -> SessionStatus.NOT_OPENED
+        isMuse -> SessionStatus.OTHER_PAGE
         else -> SessionStatus.OTHER_PAGE
     }
 }
 
+/**
+ * Sinyal halaman yang dibaca dari DOM secara sah: hanya boolean
+ * keberadaan form login / kotak chat, dihitung di dalam halaman.
+ * Tidak ada teks halaman, email, atau isi chat yang keluar.
+ */
+data class PageSignals(
+    val hasEmailInput: Boolean,
+    val hasPasswordInput: Boolean,
+    val hasSignInAction: Boolean,
+    val hasChatComposer: Boolean
+)
+
+/**
+ * Status dari URL + sinyal halaman. Form login menang atas segalanya
+ * (halaman login = "Belum login" walau URL-nya muse.ai/), kotak
+ * chat berarti sudah masuk, sisanya ikut kategori URL yang jujur.
+ */
+fun sessionStatusForPage(
+    host: String?,
+    path: String?,
+    signals: PageSignals?
+): SessionStatus {
+    if (signals != null) {
+        val loginForm = signals.hasPasswordInput ||
+            (signals.hasEmailInput && signals.hasSignInAction)
+        if (loginForm) return SessionStatus.LOGIN_PAGE
+        if (signals.hasChatComposer) return SessionStatus.MUSE_LOADED
+    }
+    return sessionStatusForUrl(host, path)
+}
+
 fun sessionStatusLabel(status: SessionStatus, language: UiLanguage): String {
     val id = language == UiLanguage.INDONESIAN
-    // Jujur soal batasnya: "Sudah login" berarti halaman Muse
-    // terakhir termuat (bukan halaman login), bukan janji sesi
-    // server masih valid. Belum dibuka = belum diketahui.
+    // Pendek dan jujur untuk baris akun: "Sudah login" hanya bila
+    // halaman chat/form terbukti, bukan sekadar host termuat.
     return when (status) {
         SessionStatus.NOT_OPENED ->
-            if (id) "Belum diketahui (belum dibuka)"
-            else "Unknown (not opened yet)"
+            if (id) "Belum diketahui" else "Not known yet"
         SessionStatus.MUSE_LOADED ->
-            if (id) "Sudah login (halaman Muse termuat)"
-            else "Signed in (Muse page loaded)"
+            if (id) "Sudah login" else "Signed in"
         SessionStatus.LOGIN_PAGE ->
-            if (id) "Belum login (halaman login)"
-            else "Not signed in (login page)"
+            if (id) "Belum login" else "Not signed in"
         SessionStatus.OTHER_PAGE ->
-            if (id) "Belum diketahui (halaman lain)"
-            else "Unknown (other page)"
+            if (id) "Belum diketahui" else "Not known yet"
     }
 }
 
@@ -71,6 +113,25 @@ fun relativeTimeLabel(lastActiveMs: Long, nowMs: Long, language: UiLanguage): St
             val days = diffMin / (24 * 60)
             if (id) "Terakhir aktif: $days hari lalu"
             else "Last active: $days d ago"
+        }
+    }
+}
+
+/** Versi pendek untuk baris akun: "baru saja" / "5 mnt lalu". */
+fun relativeTimeShort(lastActiveMs: Long, nowMs: Long, language: UiLanguage): String {
+    val id = language == UiLanguage.INDONESIAN
+    if (lastActiveMs <= 0L) return if (id) "belum pernah aktif" else "never active"
+    val diffMin = ((nowMs - lastActiveMs) / 60_000L).coerceAtLeast(0L)
+    return when {
+        diffMin < 1 -> if (id) "baru saja" else "just now"
+        diffMin < 60 -> if (id) "$diffMin mnt lalu" else "$diffMin min ago"
+        diffMin < 24 * 60 -> {
+            val hours = diffMin / 60
+            if (id) "$hours jam lalu" else "$hours h ago"
+        }
+        else -> {
+            val days = diffMin / (24 * 60)
+            if (id) "$days hari lalu" else "$days d ago"
         }
     }
 }

@@ -100,6 +100,55 @@ def tap_node(node, x_frac=0.5):
     time.sleep(1.2)
 
 
+def find_all(xml, desc=None, text=None):
+    out = []
+    for n in nodes(xml):
+        if desc is not None and desc not in n.get("content-desc", ""):
+            continue
+        if text is not None and n.get("text", "").lower() != text.lower():
+            continue
+        out.append(n)
+    return out
+
+
+def tap_desc(desc, index=0):
+    node, _ = wait_for(f"desc {desc}", desc=desc)
+    matches = find_all(dump_ui(), desc=desc)
+    assert len(matches) > index, f"desc {desc} index {index} tidak ada"
+    tap_node(matches[index])
+
+
+def screen_width():
+    out = adb("shell", "wm", "size")
+    m = re.search(r"(\d+)x(\d+)", out)
+    return int(m.group(1)) if m else 1080
+
+
+def assert_within_screen(xml, label):
+    width = screen_width()
+    bad = []
+    for n in nodes(xml):
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.get("bounds", ""))
+        if not m:
+            continue
+        x1, _y1, x2, _y2 = map(int, m.groups())
+        if x1 < 0 or x2 > width + 2:
+            bad.append((n.get("text", ""), n.get("bounds", "")))
+    assert not bad, f"{label}: node keluar layar {width}px: {bad[:5]}"
+    print(f"[ok] {label}: semua node di dalam lebar layar {width}px", flush=True)
+
+
+def open_settings_row(row_text, settings_text="⚙ Pengaturan"):
+    node, _ = wait_for("tombol Pengaturan", text=settings_text)
+    assert node.get("clickable") == "true", "tombol Pengaturan tidak clickable"
+    tap_node(node)
+    wait_for("dialog Pengaturan", text="Pengaturan" if "Pengaturan" in settings_text else "Settings")
+    row, xml = wait_for(f"baris Pengaturan {row_text}", text=row_text)
+    assert row.get("clickable") == "true", f"baris {row_text} tidak clickable"
+    assert_within_screen(xml, f"Pengaturan sebelum {row_text}")
+    tap_node(row)
+
+
 def dismiss_anr(xml):
     # Emulator CI kadang memunculkan dialog ANR sistem ("System UI isn't
     # responding") yang menutupi aplikasi. Ketuk Wait, jangan Close app.
@@ -270,10 +319,30 @@ def main():
     tap_node(node)
     print("[ok] pilih bahasa + tour Lanjut/Kembali/Lewati jalan", flush=True)
     screenshot("launch")
-    wait_for("layar awal: Jalur internet", contains="Jalur internet")
+    # Layar utama baru: bar ringkas + Pengaturan utuh, TANPA panel
+    # "Jalur internet" raksasa dan tanpa deretan tombol kepotong.
+    xml = dump_ui()
+    assert find(xml, contains="Jalur internet") is None, \
+        "panel Jalur internet lama masih tampil"
+    for clipped in ("Privasi…", "Bahasa…", "Pembaruan…", "Diagnostik…",
+                    "Unduhan…", "Notifikasi…", "Akun…"):
+        assert find(xml, text=clipped) is None, f"tombol lama {clipped} masih ada"
+    wait_for("tombol Pengaturan utuh", text="⚙ Pengaturan")
     wait_for("status awal VPN mati", text="VPN mati")
     wait_for("akun awal", text="Akun 1")
-    print("[ok] layar awal tampil", flush=True)
+    assert_within_screen(xml, "layar utama")
+    screenshot("main-screen")
+    print("[ok] layar utama ringkas tampil", flush=True)
+
+    # --- bar bawah: semua tombol bisa diklik nyata ---
+    for desc in ("Kembali ke halaman sebelumnya",
+                 "Maju ke halaman berikutnya",
+                 "Muat ulang halaman", "Ke beranda Muse"):
+        node, _ = wait_for(f"tombol bawah {desc}", desc=desc)
+        assert node.get("clickable") == "true", f"{desc} tidak clickable"
+        tap_node(node)
+        wait_for("tetap di layar utama", text="⚙ Pengaturan")
+    print("[ok] bar bawah back/forward/reload/home bisa diklik", flush=True)
 
     # --- tambah akun ---
     node, _ = wait_for("tombol + Akun", text="+ Akun")
@@ -286,9 +355,8 @@ def main():
     screenshot("account-added")
     print("[ok] tambah akun jalan", flush=True)
 
-    # --- import .conf dummy via SAF ---
-    node, _ = wait_for("tombol Import", contains="Import file .conf")
-    tap_node(node)
+    # --- import .conf dummy via SAF (Pengaturan -> Impor file .conf) ---
+    open_settings_row("Impor file .conf")
     time.sleep(2)
     screenshot("saf-picker")
     # File mungkin langsung di Recent, atau perlu buka root Downloads/Documents.
@@ -328,19 +396,30 @@ def main():
     tap_node(node)
     time.sleep(3)
     screenshot("after-save-profile")
-    wait_for("profil tersimpan di spinner", contains="musedeck-dummy")
+    # Profil terpilih tampil sebagai subjudul baris Kelola profil VPN.
+    node, _ = wait_for("tombol Pengaturan (profil)", text="⚙ Pengaturan")
+    tap_node(node)
+    wait_for("dialog Pengaturan (profil)", text="Pengaturan")
+    wait_for("profil terpilih tampil", contains="terpilih: musedeck-dummy")
+    screenshot("settings")
+    # Baris Kelola profil VPN membuka dialog profilnya.
+    node, _ = wait_for("baris Kelola profil VPN",
+                       contains="Kelola profil VPN")
+    tap_node(node)
+    wait_for("dialog Profil VPN", text="Profil VPN")
+    screenshot("manage-profiles")
+    node, _ = wait_for("tombol Tutup profil", text="Tutup")
+    tap_node(node)
     screenshot("profile-imported")
     print("[ok] import .conf dummy jalan", flush=True)
 
     # --- privacy isolation + tes kebocoran ---
-    node, _ = wait_for("tombol Privasi", contains="Privasi")
-    tap_node(node)
+    open_settings_row("Privasi")
     wait_for("dialog Privasi", contains="Privasi / isolasi")
     screenshot("privacy-dialog")
     node, _ = wait_for("tombol Tutup privasi", text="Tutup")
     tap_node(node)
-    node, _ = wait_for("tombol Tes kebocoran", text="Tes kebocoran")
-    tap_node(node)
+    open_settings_row("Tes kebocoran")
     wait_for("hasil tes kebocoran", contains="IP publik yang terlihat", timeout=30)
     wait_for("gps diblokir di tes", contains="Lokasi GPS: diblokir")
     screenshot("leak-test")
@@ -404,7 +483,11 @@ def main():
     launch()
     screenshot("relaunch")
     wait_for("Akun 2 persisten", text="Akun 2")
-    wait_for("profil persisten", contains="musedeck-dummy")
+    node, _ = wait_for("tombol Pengaturan (persisten)", text="⚙ Pengaturan")
+    tap_node(node)
+    wait_for("profil persisten", contains="terpilih: musedeck-dummy")
+    node, _ = wait_for("tombol Tutup Pengaturan", text="Tutup")
+    tap_node(node)
     wait_for("status tetap Direct setelah restart", text="VPN mati")
     print("[ok] akun + profil persisten setelah force-stop/restart", flush=True)
     assert_no_crash()
@@ -413,30 +496,26 @@ def main():
     xml = dump_ui()
     assert find(xml, contains="Pilih bahasa") is None, \
         "onboarding tampil lagi setelah restart"
-    node, _ = wait_for("tombol Bahasa", text="Bahasa…")
-    tap_node(node)
+    open_settings_row("Bahasa")
     wait_for("dialog Bahasa tampilan", contains="Bahasa tampilan")
     screenshot("language-dialog")
     node, _ = wait_for("pilihan English di dialog", text="English")
     tap_node(node)
-    wait_for("UI English: Internet route", contains="Internet route")
+    wait_for("UI English: Settings", text="⚙ Settings")
     wait_for("UI English: VPN off", text="VPN off")
-    wait_for("tombol Language", text="Language…")
     screenshot("ui-english")
     print("[ok] ganti bahasa ke English langsung tanpa restart", flush=True)
-    node, _ = wait_for("tombol Language (balik)", text="Language…")
-    tap_node(node)
+    open_settings_row("Language", settings_text="⚙ Settings")
     wait_for("dialog Display language", contains="Display language")
     node, _ = wait_for("pilihan Bahasa Indonesia di dialog",
                        text="Bahasa Indonesia")
     tap_node(node)
-    wait_for("UI Indonesia lagi", contains="Jalur internet")
+    wait_for("UI Indonesia lagi", text="⚙ Pengaturan")
     wait_for("status VPN mati lagi", text="VPN mati")
     print("[ok] ganti kembali ke Bahasa Indonesia langsung", flush=True)
 
     # --- putar ulang tour dari menu sampai Selesai ---
-    node, _ = wait_for("tombol Bahasa (tour)", text="Bahasa…")
-    tap_node(node)
+    open_settings_row("Bahasa")
     node, _ = wait_for("menu Lihat tour lagi", text="Lihat tour lagi")
     tap_node(node)
     wait_for("tour ulang langkah 1", contains="Langkah 1 dari 5")
@@ -448,7 +527,7 @@ def main():
     screenshot("tour-replay-last")
     node, _ = wait_for("tombol Selesai tour", text="Selesai")
     tap_node(node)
-    wait_for("kembali ke UI utama setelah tour", contains="Jalur internet")
+    wait_for("kembali ke UI utama setelah tour", text="⚙ Pengaturan")
     print("[ok] tour diputar ulang dari menu sampai Selesai", flush=True)
     assert_no_crash()
 
@@ -461,10 +540,44 @@ def main():
     assert find(xml, text="Grid") is None, "tombol Grid harus sudah hilang"
     screenshot("account-list-compact")
     print("[ok] daftar akun ringkas satu mode, tanpa Grid", flush=True)
-
-    node, _ = wait_for("tombol Akun menu", text="Akun…")
+    tap_desc("Menu akun Akun 2")
+    wait_for("menu akun tampil", text="Info akun")
+    screenshot("account-menu")
+    node, _ = wait_for("tombol Batal menu akun (screenshot)", text="Batal")
     tap_node(node)
-    node, _ = wait_for("menu Email login", text="Email login…")
+
+    # --- lebar 360dp + font besar: tidak ada teks keluar layar ---
+    adb("shell", "wm", "density", "480")  # 1080px / 480dpi = 360dp
+    adb("shell", "settings", "put", "system", "font_scale", "1.3")
+    adb("shell", "am", "force-stop", PKG)
+    time.sleep(1)
+    launch()
+    wait_for("layar utama 360dp font besar", text="⚙ Pengaturan")
+    assert_within_screen(dump_ui(), "layar utama 360dp font 1.3")
+    screenshot("main-360dp-font-besar")
+    node, _ = wait_for("tombol Pengaturan 360dp", text="⚙ Pengaturan")
+    tap_node(node)
+    for row in ("Impor file .conf", "Privasi", "Tes kebocoran", "Bahasa",
+                "Pembaruan", "Diagnostik", "Folder unduhan", "Notifikasi"):
+        wait_for(f"baris utuh 360dp {row}", text=row)
+    assert_within_screen(dump_ui(), "Pengaturan 360dp font 1.3")
+    screenshot("settings-360dp-font-besar")
+    # Baris tetap bisa diklik nyata pada font besar.
+    node, _ = wait_for("baris Bahasa 360dp", text="Bahasa")
+    tap_node(node)
+    wait_for("dialog Bahasa dari 360dp", contains="Bahasa tampilan")
+    node, _ = wait_for("tombol Tutup Bahasa 360dp", text="Tutup")
+    tap_node(node)
+    adb("shell", "wm", "density", "reset")
+    adb("shell", "settings", "put", "system", "font_scale", "1.0")
+    adb("shell", "am", "force-stop", PKG)
+    time.sleep(1)
+    launch()
+    wait_for("layar utama normal lagi", text="⚙ Pengaturan")
+    print("[ok] 360dp + font besar: teks utuh, baris bisa diklik", flush=True)
+
+    tap_desc("Menu akun Akun 2")
+    node, _ = wait_for("menu Email login", text="Email login")
     tap_node(node)
     wait_for("dialog Email login", text="Email login")
     wait_for("dialog email menyebut password tidak disimpan",
@@ -490,8 +603,7 @@ def main():
     tap_node(node)
     time.sleep(1.5)
     # Email tersimpan tampil di judul menu akun aktif.
-    node, _ = wait_for("tombol Akun menu (email)", text="Akun…")
-    tap_node(node)
+    tap_desc("Menu akun Akun 2")
     wait_for("email tampil di menu akun", contains="tes@example.com")
     screenshot("email-saved")
     node, _ = wait_for("tombol Batal menu akun", text="Batal")
@@ -500,8 +612,7 @@ def main():
 
     # --- pembaruan: dialog, cek manual jujur, notifikasi berkala ---
     adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS")
-    node, _ = wait_for("tombol Pembaruan", text="Pembaruan…")
-    tap_node(node)
+    open_settings_row("Pembaruan")
     wait_for("dialog Pembaruan versi saat ini", contains="Versi saat ini:")
     wait_for("dialog Pembaruan repo publik", contains="moccalatte/muse-deck")
     screenshot("updates-dialog")
@@ -547,8 +658,7 @@ def main():
         tap_node(node)
 
     # --- diagnostik: laporan tampil tanpa email akun ---
-    node, _ = wait_for("tombol Diagnostik", text="Diagnostik…")
-    tap_node(node)
+    open_settings_row("Diagnostik")
     wait_for("laporan diagnostik versi", contains="Versi aplikasi:")
     xml = dump_ui()
     assert "tes@example.com" not in xml, \
@@ -560,9 +670,8 @@ def main():
     assert_no_crash()
 
     # --- info akun: sesi + kuota jujur tidak dikarang ---
-    node, _ = wait_for("tombol Akun menu (info)", text="Akun…")
-    tap_node(node)
-    node, _ = wait_for("menu Info akun", text="Info akun…")
+    tap_desc("Menu akun Akun 2")
+    node, _ = wait_for("menu Info akun", text="Info akun")
     tap_node(node)
     wait_for("info sesi jujur", contains="diketahui")
     wait_for("info kuota jujur", contains="Kuota/kredit: tidak ditampilkan")
@@ -572,15 +681,14 @@ def main():
     print("[ok] info akun jujur soal kuota", flush=True)
 
     # --- cookie sesi: impor terenkripsi, status, hapus ---
-    node, _ = wait_for("tombol Akun menu (cookie)", text="Akun…")
-    tap_node(node)
-    node, _ = wait_for("menu Cookie sesi", text="Cookie sesi…")
+    tap_desc("Menu akun Akun 2")
+    node, _ = wait_for("menu Cookie sesi", text="Cookie sesi")
     tap_node(node)
     wait_for("peringatan cookie kunci masuk", contains="setara kunci masuk")
     wait_for("cookie awal 0", contains="0 cookie tersimpan")
     screenshot("cookie-dialog")
     node, _ = wait_for("tombol Impor cookie",
-                       text="Impor / perbarui cookie…")
+                       text="Impor / perbarui cookie")
     tap_node(node)
     wait_for("dialog Impor cookie", text="Impor cookie sesi")
     xml = dump_ui()
@@ -595,9 +703,8 @@ def main():
                        text="Simpan terenkripsi")
     tap_node(node)
     time.sleep(2)
-    node, _ = wait_for("tombol Akun menu (cookie tersimpan)", text="Akun…")
-    tap_node(node)
-    node, _ = wait_for("menu Cookie sesi (tersimpan)", text="Cookie sesi…")
+    tap_desc("Menu akun Akun 2")
+    node, _ = wait_for("menu Cookie sesi (tersimpan)", text="Cookie sesi")
     tap_node(node)
     wait_for("cookie tersimpan 1", contains="1 cookie tersimpan")
     xml = dump_ui()
@@ -607,9 +714,8 @@ def main():
                        text="Hapus cookie tersimpan")
     tap_node(node)
     time.sleep(1.5)
-    node, _ = wait_for("tombol Akun menu (cookie dihapus)", text="Akun…")
-    tap_node(node)
-    node, _ = wait_for("menu Cookie sesi (dihapus)", text="Cookie sesi…")
+    tap_desc("Menu akun Akun 2")
+    node, _ = wait_for("menu Cookie sesi (dihapus)", text="Cookie sesi")
     tap_node(node)
     wait_for("cookie kembali 0", contains="0 cookie tersimpan")
     node, _ = wait_for("tombol Tutup cookie", text="Tutup")
@@ -617,8 +723,7 @@ def main():
     print("[ok] cookie impor/status/hapus, nilai tidak tampil", flush=True)
 
     # --- unduhan: folder bawaan tampil ---
-    node, _ = wait_for("tombol Unduhan", text="Unduhan…")
-    tap_node(node)
+    open_settings_row("Folder unduhan")
     wait_for("folder bawaan Downloads", contains="Folder bawaan: Downloads")
     screenshot("downloads-dialog")
     node, _ = wait_for("tombol Tutup unduhan", text="Tutup")
@@ -626,8 +731,7 @@ def main():
     print("[ok] dialog unduhan tampil", flush=True)
 
     # --- notifikasi peristiwa: toggle suara ---
-    node, _ = wait_for("tombol Notifikasi", text="Notifikasi…")
-    tap_node(node)
+    open_settings_row("Notifikasi")
     wait_for("dialog Notifikasi", contains="Notifikasi sistem")
     node, _ = wait_for("toggle suara", contains="Suara notifikasi")
     tap_node(node)
@@ -652,6 +756,11 @@ def main():
         f"email tidak terisi otomatis: {result}"
     assert "password=empty" in result, \
         f"field password ikut terisi: {result}"
+    # Halaman form login = status akun "Belum login", bukan
+    # "Sudah login" (bug HP fisik).
+    wait_for("status Belum login di form login", text="Belum login · baru saja",
+             timeout=15)
+    screenshot("login-status-belum-login")
     print("[ok] autofill email terisi, password kosong", flush=True)
     assert_no_crash()
 
@@ -696,13 +805,12 @@ def main():
 
     # --- tidurkan akun: WebView mati, sesi tetap, bangun lagi ---
     # Akun aktif Akun 2 sesudah artifact. Switch On/Off di baris
-    # akun + status "Tidur — hemat RAM" adalah penandanya.
-    node, _ = wait_for("tombol Akun menu (tidur)", text="Akun…")
-    tap_node(node)
+    # akun + status "Tidur (hemat RAM)" adalah penandanya.
+    tap_desc("Menu akun Akun 2")
     node, _ = wait_for("menu Tidurkan akun",
                        text="Tidurkan akun (hemat RAM)")
     tap_node(node)
-    wait_for("status Akun 2 tidur", contains="Tidur — hemat RAM")
+    wait_for("status Akun 2 tidur", contains="Tidur (hemat RAM)")
     wait_for("switch Off tampil", text="Off")
     screenshot("account-sleeping")
     print("[ok] tidurkan akun: status tidur + switch Off", flush=True)
@@ -712,6 +820,16 @@ def main():
     wait_for("ketuk baris tidur membangunkan", text="On")
     screenshot("account-woken")
     print("[ok] ketuk baris tidur membangunkan akun", flush=True)
+    # Switch On/Off di baris akun diklik langsung (bukan lewat menu).
+    switches = find_all(dump_ui(), desc="Akun bangun")
+    assert len(switches) >= 2, "switch On akun tidak ketemu"
+    tap_node(switches[1], x_frac=0.85)
+    wait_for("switch Off menidurkan Akun 2", contains="Tidur (hemat RAM)")
+    screenshot("account-switch-off")
+    node, _ = wait_for("baris Akun 2 tidur (switch)", text="Akun 2")
+    tap_node(node)
+    wait_for("Akun 2 bangun lagi", text="On")
+    print("[ok] switch On/Off baris akun bisa diklik langsung", flush=True)
     assert_no_crash()
 
     # --- izin mikrofon: dialog aplikasi -> selalu izinkan -> izin Android ---
@@ -760,8 +878,7 @@ def main():
     adb("shell", "am", "force-stop", PKG)
     time.sleep(1)
     launch()
-    node, _ = wait_for("tombol Privasi (mic)", contains="Privasi")
-    tap_node(node)
+    open_settings_row("Privasi")
     node, _ = wait_for("izin tersimpan (1)",
                        contains="Izin mikrofon/kamera tersimpan (1)")
     tap_node(node)
@@ -800,8 +917,7 @@ def main():
     adb("shell", "am", "force-stop", PKG)
     time.sleep(1)
     launch()
-    node, _ = wait_for("tombol Privasi (blokir)", contains="Privasi")
-    tap_node(node)
+    open_settings_row("Privasi")
     node, _ = wait_for("izin tersimpan (1) blokir",
                        contains="Izin mikrofon/kamera tersimpan (1)")
     tap_node(node)

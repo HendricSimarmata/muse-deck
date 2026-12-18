@@ -40,6 +40,41 @@ Installing over an older version keeps your accounts.
 > will not install over it — uninstall Muse Deck once, install
 > the new APK, sign in again. After that, updates are normal.
 
+### Installing the Android APK safely (and the Play Protect warning)
+
+Muse Deck is **not on the Google Play Store**, so Android treats
+the APK as an app from an unknown source and **Play Protect will
+warn you** ("app not recognised", "blocked for your protection",
+or similar). That warning is normal for *every* APK installed
+outside the Play Store — it does not by itself mean the file is
+malicious, and no honest developer can promise it will not
+appear. What you *can* do is verify you got the real file:
+
+1. Download `MuseDeck-<version>-android.apk` **and**
+   `SHA256SUMS.txt` from this repository's
+   [releases](https://github.com/moccalatte/muse-deck/releases)
+   page only — never from a mirror or a chat link.
+2. Check the checksum before installing. On Windows PowerShell:
+   `Get-FileHash MuseDeck-<version>-android.apk` — the hash must
+   match the line for that file in `SHA256SUMS.txt`. On macOS /
+   Linux: `sha256sum MuseDeck-<version>-android.apk` (or
+   `shasum -a 256 ...`). If it does not match, delete the file
+   and download again.
+3. Open the APK on your phone. If Android asks, allow your
+   browser/files app to install apps (you can turn this off
+   again afterwards in Settings → Apps → Special access →
+   Install unknown apps).
+4. If Play Protect blocks the install, tap **More details →
+   Install anyway** only if step 2 matched. If you are not
+   comfortable with that, do not install it — that is a
+   reasonable choice, and the desktop app needs no such step.
+5. After installing, open Muse Deck, pick your language, and
+   follow the short tour. The app asks for microphone/camera
+   only when a Muse page requests them and you approve per
+   account; notifications are opt-in. It never asks for SMS,
+   contacts, accessibility, or device-admin access — if an
+   "Muse Deck" APK ever asks for those, it is not this app.
+
 ## How to use (5 steps)
 
 1. **Install and open Muse Deck.** Pick your language
@@ -66,6 +101,14 @@ Each account row is small on purpose: avatar, name, a status
 line (**Signed in / Not signed in**), a green **On/Off** switch
 (**On** = awake, **Off** = sleeping to save RAM, login kept),
 and a **…** menu (E-mail autofill, Cookie, Rename, Delete).
+
+On **Android** the main screen is deliberately plain: a slim
+top bar (VPN status + IP, the VPN switch, and a **⚙ Settings**
+button), the account list, the Muse page, and a small bottom
+bar (back / forward / Reload / Home). Everything else —
+import .conf, VPN profiles, privacy, leak test, language,
+updates, diagnostics, download folder, notifications — lives
+in **⚙ Settings** as full-text rows that never get cut off.
 
 ## Features
 
@@ -213,6 +256,30 @@ Android izinkan browser memasang aplikasi saat diminta.
 Khusus Android: kunci tanda tangan berganti sesudah v0.2.4 —
 rilis berikutnya perlu copot aplikasi sekali lalu pasang lagi
 (login ulang), sesudah itu pembaruan normal.
+
+**Pasang APK Android dengan aman (peringatan Play Protect):**
+Muse Deck **tidak ada di Google Play Store**, jadi Play Protect
+pasti memperingatkan APK dari luar Play Store ("aplikasi tidak
+dikenali" / "diblokir demi keamanan"). Itu normal untuk semua
+APK sideload dan tidak bisa dijanjikan hilang. Cara aman:
+1) Unduh APK + `SHA256SUMS.txt` hanya dari halaman
+[rilis repo ini](https://github.com/moccalatte/muse-deck/releases).
+2) Cek checksum sebelum pasang (Windows PowerShell:
+`Get-FileHash MuseDeck-<versi>-android.apk`; macOS/Linux:
+`sha256sum ...`) — harus sama persis dengan baris file itu di
+`SHA256SUMS.txt`. Tidak sama = hapus, unduh ulang.
+3) Buka APK; izinkan browser/file manager memasang aplikasi
+(bisa dimatikan lagi sesudahnya).
+4) Kalau Play Protect memblokir, ketuk **Detail lainnya →
+Tetap pasang** hanya bila checksum langkah 2 cocok. Ragu?
+Jangan pasang — itu pilihan yang wajar.
+5) Aplikasi ini tidak pernah meminta izin SMS, kontak,
+aksesibilitas, atau admin perangkat; mikrofon/kamera hanya
+saat halaman Muse memintanya dan kamu menyetujui per akun.
+Di Android, semua menu ada di tombol **⚙ Pengaturan** kanan
+atas (impor .conf, profil VPN, privasi, tes kebocoran, bahasa,
+pembaruan, diagnostik, folder unduhan, notifikasi) sebagai
+baris teks utuh yang tidak kepotong.
 
 **Cara pakai:** 1) Pasang dan buka, pilih bahasa, ikuti tur
 singkat. 2) Masuk akun pertama, **+ Tambah akun** untuk akun

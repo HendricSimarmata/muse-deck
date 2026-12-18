@@ -26,8 +26,8 @@ android {
         applicationId = "com.musedeck.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.2.5"
+        versionCode = 8
+        versionName = "0.2.6"
     }
 
     signingConfigs {
@@ -41,6 +41,11 @@ android {
                 storePassword = System.getenv("MUSEDECK_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("MUSEDECK_KEY_ALIAS") ?: "musedeck"
                 keyPassword = System.getenv("MUSEDECK_KEY_PASSWORD")
+                // Play Protect / installer modern: skema tanda tangan
+                // v2+v3 eksplisit (v1 lama tidak dipakai, minSdk 26).
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }

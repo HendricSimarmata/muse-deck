@@ -25,10 +25,77 @@ class AccountSessionTest {
             SessionStatus.OTHER_PAGE,
             sessionStatusForUrl("example.com", "/")
         )
-        // "auth" sebagai bagian kata lain bukan halaman login.
+        // "auth" sebagai bagian kata lain bukan halaman login, dan
+        // bukan bukti sudah login juga.
+        assertEquals(
+            SessionStatus.OTHER_PAGE,
+            sessionStatusForUrl("muse.ai", "/authors")
+        )
+        // Bug HP fisik: beranda muse.ai menampilkan form login,
+        // jadi root TIDAK boleh diklaim sudah login.
+        assertEquals(
+            SessionStatus.NOT_OPENED,
+            sessionStatusForUrl("muse.ai", "/")
+        )
+        assertEquals(
+            SessionStatus.NOT_OPENED,
+            sessionStatusForUrl("muse.ai", null)
+        )
+    }
+
+    @Test
+    fun `status login dari sinyal halaman`() {
+        // Form login di beranda muse.ai = Belum login.
+        assertEquals(
+            SessionStatus.LOGIN_PAGE,
+            sessionStatusForPage(
+                "muse.ai", "/",
+                PageSignals(
+                    hasEmailInput = true, hasPasswordInput = true,
+                    hasSignInAction = true, hasChatComposer = false
+                )
+            )
+        )
+        // Email + tombol masuk tanpa password (magic link) = login.
+        assertEquals(
+            SessionStatus.LOGIN_PAGE,
+            sessionStatusForPage(
+                "muse.ai", "/",
+                PageSignals(true, false, true, false)
+            )
+        )
+        // Kotak chat = sudah login, walau di root.
         assertEquals(
             SessionStatus.MUSE_LOADED,
-            sessionStatusForUrl("muse.ai", "/authors")
+            sessionStatusForPage(
+                "muse.ai", "/",
+                PageSignals(false, false, false, true)
+            )
+        )
+        // Form login menang atas kotak chat (mis. modal login).
+        assertEquals(
+            SessionStatus.LOGIN_PAGE,
+            sessionStatusForPage(
+                "muse.ai", "/chat/1",
+                PageSignals(true, true, true, true)
+            )
+        )
+        // Tanpa sinyal: kategori URL jujur, root belum diketahui.
+        assertEquals(
+            SessionStatus.NOT_OPENED,
+            sessionStatusForPage("muse.ai", "/", null)
+        )
+        assertEquals(
+            "Belum login",
+            sessionStatusLabel(SessionStatus.LOGIN_PAGE, UiLanguage.INDONESIAN)
+        )
+        assertEquals(
+            "Sudah login",
+            sessionStatusLabel(SessionStatus.MUSE_LOADED, UiLanguage.INDONESIAN)
+        )
+        assertEquals(
+            "baru saja",
+            relativeTimeShort(1_000L, 2_000L, UiLanguage.INDONESIAN)
         )
     }
 

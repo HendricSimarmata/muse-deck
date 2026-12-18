@@ -3,6 +3,42 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.2.6 (Android)
+
+- **Main screen rebuilt simple.** The giant "Internet route"
+  panel and its rows of clipped buttons ("Privacy…",
+  "Language…", "Updates…", …) are gone. The top is now one slim
+  bar: VPN status + IP, the VPN switch, and a full-text
+  **⚙ Settings** button. Below it the compact account list
+  (bounded height, scrolls), the Muse page as large as
+  possible, and a small bottom bar (back / forward / Reload /
+  Home). All other menus live in **⚙ Settings** as full-text
+  rows — import .conf, manage VPN profiles, privacy, leak
+  test, language, updates, diagnostics, download folder,
+  notifications — that wrap instead of being cut off, verified
+  at 360dp width with large font scale in the emulator test.
+- **Every main button is click-tested** in the emulator smoke
+  test (settings, every settings row, account switch, account
+  … menu, back/forward/reload/home, tour Next/Skip), with
+  on-screen bounds asserted so nothing can sit off-screen.
+- **Honest sign-in status.** The muse.ai home page shows a
+  login form when signed out, so it no longer counts as
+  "Signed in". Status now comes from page evidence (login form
+  = **Not signed in**, chat composer = **Signed in**) read as
+  booleans only — no page text leaves the page. Account rows
+  show the short status only.
+- **First-run tour rewritten** in plain numbered steps that
+  match the new layout, with large Next/Skip/Finish buttons.
+- **Play Protect, honestly:** the APK is sideloaded outside
+  the Play Store, so Play Protect warnings are expected and
+  cannot be promised away. The README now walks through
+  checksum verification and safe install step by step
+  (English + Bahasa Indonesia). Permissions audited and kept
+  minimal: Internet, network state, opt-in notifications, and
+  microphone/camera only on per-account approval — no SMS,
+  contacts, accessibility, or install-packages permission.
+  Release signing is explicitly v2+v3.
+
 ## v0.1.9 (desktop) / v0.2.5 (Android)
 
 - **Android moved into this repository** — one download door for
