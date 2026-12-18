@@ -411,7 +411,11 @@ fn sniff(head: &[u8]) -> Option<Kind> {
         .position(|b| !b.is_ascii_whitespace())
         .map(|i| &head[i..])
         .unwrap_or(&[]);
-    let lower: Vec<u8> = text.iter().take(15).map(|b| b.to_ascii_lowercase()).collect();
+    let lower: Vec<u8> = text
+        .iter()
+        .take(15)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
     if lower.starts_with(b"<!doctype html") || lower.starts_with(b"<html") {
         return Some(kind("html", "document", &["htm"]));
     }
@@ -633,12 +637,15 @@ mod tests {
         // archive, audio, text, data, HTML artifact. A generic
         // engine name must end with the right extension; a
         // meaningful name keeps its stem.
-        let dir = std::env::temp_dir()
-            .join(format!("muse-deck-dl-matrix-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("muse-deck-dl-matrix-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cases: &[(&str, &[u8], &str)] = &[
-            ("download.bin", &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A], "png"),
+            (
+                "download.bin",
+                &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+                "png",
+            ),
             ("download.bin", &[0xFF, 0xD8, 0xFF, 0xE0], "jpg"),
             ("download.bin", b"\x00\x00\x00\x18ftypisom", "mp4"),
             ("download.bin", b"%PDF-1.7 body", "pdf"),

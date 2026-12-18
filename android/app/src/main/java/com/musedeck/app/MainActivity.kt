@@ -120,6 +120,14 @@ class MainActivity : AppCompatActivity() {
     private var popupWebView: WebView? = null
     private val pendingBlobDownloads =
         java.util.concurrent.ConcurrentHashMap<String, PendingBlobDownload>()
+    // Download-attribute filenames captured from page clicks: the
+    // WebView download listener never sees the `download` name for
+    // blob:/data: URLs, so without this every photo would get a
+    // generic dated name instead of its real one.
+    private val pendingDownloadNames =
+        java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val downloadNameHandlers =
+        mutableMapOf<WebView, ScriptHandler>()
     private var testNoHome = false
     // Hanya build debug (emulator CI): halaman uji getUserMedia lokal
     // dengan origin https://muse.ai, supaya dialog izin native bisa
@@ -1513,6 +1521,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun profileName(accountId: String): String = "account-$accountId"
 
+    private fun installDownloadNameCapture(web: WebView) {
+        if (!WebViewFeature.isFeatureSupported(
+                WebViewFeature.DOCUMENT_START_SCRIPT
+            )
+        ) {
+            return
+        }
+        downloadNameHandlers.remove(web)?.remove()
+        downloadNameHandlers[web] = WebViewCompat
+            .addDocumentStartJavaScript(
+                web, DOWNLOAD_NAME_CAPTURE_SCRIPT, setOf("*")
+            )
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView(web: WebView, accountId: String) {
         web.settings.apply {
@@ -1544,6 +1566,7 @@ class MainActivity : AppCompatActivity() {
         web.addJavascriptInterface(
             BlobDownloadBridge(), "MuseDeckDownload"
         )
+        installDownloadNameCapture(web)
         applyIsolation(web)
     }
 
@@ -2779,6 +2802,16 @@ class MainActivity : AppCompatActivity() {
      */
     private inner class BlobDownloadBridge {
         @JavascriptInterface
+        fun name(url: String, fileName: String) {
+            if (pendingDownloadNames.size > 64) {
+                pendingDownloadNames.clear()
+            }
+            if (fileName.isNotBlank()) {
+                pendingDownloadNames[url] = fileName
+            }
+        }
+
+        @JavascriptInterface
         fun chunk(id: String, seq: Int, base64: String) {
             val pending = pendingBlobDownloads[id] ?: return
             synchronized(pending) {
@@ -2860,7 +2893,8 @@ class MainActivity : AppCompatActivity() {
                     "Download failed: empty address."))
                 return
             }
-            val suggested = contentDispositionFileName(contentDisposition)
+            val suggested = pendingDownloadNames.remove(url)
+                ?: contentDispositionFileName(contentDisposition)
                 ?: URLUtil.guessFileName(url, contentDisposition, mimetype)
             when {
                 url.startsWith("blob:") ->
@@ -5144,6 +5178,25 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val MAX_DOWNLOAD_BYTES = 1024L * 1024 * 1024
+
+        // Records the `download` attribute filename for the URL a
+        // click is about to download; the native listener pairs it
+        // back up by URL. Names are sanitised natively.
+        private const val DOWNLOAD_NAME_CAPTURE_SCRIPT = """
+            (function() {
+              if (window.__museDeckDownloadNames) return;
+              window.__museDeckDownloadNames = true;
+              document.addEventListener('click', function(e) {
+                var a = e.target && e.target.closest
+                  ? e.target.closest('a[download]') : null;
+                if (a && a.href && a.download) {
+                  try {
+                    MuseDeckDownload.name(a.href, a.download);
+                  } catch (err) {}
+                }
+              }, true);
+            })();
+        """
 
         private const val HOME_URL = "https://muse.ai"
         private const val CONNECT_TIMEOUT_MS = 30_000L
