@@ -695,38 +695,23 @@ def main():
     assert_no_crash()
 
     # --- tidurkan akun: WebView mati, sesi tetap, bangun lagi ---
-    # Akun aktif Akun 2 sesudah artifact.
+    # Akun aktif Akun 2 sesudah artifact. Switch On/Off di baris
+    # akun + status "Tidur — hemat RAM" adalah penandanya.
     node, _ = wait_for("tombol Akun menu (tidur)", text="Akun…")
     tap_node(node)
     node, _ = wait_for("menu Tidurkan akun",
                        text="Tidurkan akun (hemat RAM)")
     tap_node(node)
-    wait_for("chip Akun 2 tidur", contains="Akun 2 (tidur)")
-    wait_for("pindah ke Akun 1 bangun", text="Akun 1")
+    wait_for("status Akun 2 tidur", contains="Tidur — hemat RAM")
+    wait_for("switch Off tampil", text="Off")
     screenshot("account-sleeping")
-    print("[ok] tidurkan akun: chip tidur, pindah akun bangun", flush=True)
-    # Tekan lama chip tidur -> menu -> Bangunkan akun.
-    xml = dump_ui()
-    chip = find(xml, contains="Akun 2 (tidur)")
-    assert chip is not None, "chip tidur tidak ketemu untuk tekan lama"
-    x, y = bounds_center(chip)
-    adb("shell", "input", "swipe", str(x), str(y), str(x), str(y), "900")
-    time.sleep(1.5)
-    node, _ = wait_for("menu Bangunkan akun", text="Bangunkan akun")
+    print("[ok] tidurkan akun: status tidur + switch Off", flush=True)
+    # Ketuk baris akun tidur = bangun + pindah ke akun itu.
+    node, _ = wait_for("baris Akun 2 tidur", text="Akun 2")
     tap_node(node)
-    wait_for("chip Akun 2 bangun lagi", text="Akun 2")
-    print("[ok] bangunkan akun dari menu tekan lama", flush=True)
-    # Tidurkan lagi, lalu ketuk chip tidur = bangun + pindah.
-    node, _ = wait_for("tombol Akun menu (tidur lagi)", text="Akun…")
-    tap_node(node)
-    node, _ = wait_for("menu Tidurkan lagi",
-                       text="Tidurkan akun (hemat RAM)")
-    tap_node(node)
-    node, _ = wait_for("chip Akun 2 tidur lagi", contains="Akun 2 (tidur)")
-    tap_node(node)
-    wait_for("ketuk chip tidur membangunkan", text="Akun 2")
+    wait_for("ketuk baris tidur membangunkan", text="On")
     screenshot("account-woken")
-    print("[ok] ketuk chip tidur membangunkan akun", flush=True)
+    print("[ok] ketuk baris tidur membangunkan akun", flush=True)
     assert_no_crash()
 
     # --- izin mikrofon: dialog aplikasi -> selalu izinkan -> izin Android ---

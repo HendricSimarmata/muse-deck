@@ -869,7 +869,7 @@ class MainActivity : AppCompatActivity() {
         accountArea.removeAllViews()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(2), dp(12), dp(6))
+            setPadding(dp(12), dp(0), dp(12), dp(2))
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -898,7 +898,7 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                if (accounts.size > 3) dp(176) else ViewGroup.LayoutParams.WRAP_CONTENT
+                if (accounts.size > 1) dp(92) else ViewGroup.LayoutParams.WRAP_CONTENT
             )
             addView(rows)
         }
@@ -908,6 +908,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun addAccountButton(): Button {
         val add = smallButton(s("+ Akun", "+ Account")) { addAccountDialog() }
+        add.minHeight = dp(32)
+        add.setPadding(dp(12), dp(2), dp(12), dp(2))
         add.isEnabled = multiProfileSupported
         add.alpha = if (multiProfileSupported) 1f else 0.4f
         return add
@@ -921,7 +923,7 @@ class MainActivity : AppCompatActivity() {
             background = roundedBg(
                 if (selected) Color.argb(31, 0, 113, 227) else Color.TRANSPARENT, 14
             )
-            setPadding(dp(8), dp(5), dp(4), dp(5))
+            setPadding(dp(8), dp(3), dp(4), dp(3))
             isClickable = true
             isFocusable = true
             layoutParams = LinearLayout.LayoutParams(
@@ -939,7 +941,7 @@ class MainActivity : AppCompatActivity() {
             ).apply {
                 gravity = Gravity.CENTER
                 background = roundedBg(if (selected) accent else fillControl, 980)
-                layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
             }
         )
         val main = LinearLayout(this).apply {
@@ -977,7 +979,7 @@ class MainActivity : AppCompatActivity() {
                 .apply { setPadding(0, 0, dp(6), 0) }
         )
         row.addView(
-            android.widget.Switch(this).apply {
+            androidx.appcompat.widget.SwitchCompat(this).apply {
                 isChecked = on
                 showText = false
                 contentDescription = if (on) {
