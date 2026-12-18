@@ -4465,7 +4465,7 @@ class MainActivity : AppCompatActivity() {
             }
             throw e
         }
-        val actualName = queryDisplayName(uri) ?: uniqueName
+        val actualName = downloadDisplayName(uri) ?: uniqueName
         return SavedDownload(
             actualName,
             s("folder Downloads", "the Downloads folder")
@@ -4515,7 +4515,7 @@ class MainActivity : AppCompatActivity() {
             }
             throw e
         }
-        val actualName = queryDisplayName(target) ?: uniqueName
+        val actualName = downloadDisplayName(target) ?: uniqueName
         return SavedDownload(
             actualName,
             s("folder custom pilihanmu", "your custom folder")
@@ -4546,7 +4546,7 @@ class MainActivity : AppCompatActivity() {
         return SavedDownload(uniqueName, dir.absolutePath)
     }
 
-    private fun queryDisplayName(uri: Uri): String? = try {
+    private fun downloadDisplayName(uri: Uri): String? = try {
         contentResolver.query(
             uri,
             arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
