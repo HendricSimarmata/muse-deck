@@ -34,7 +34,9 @@ pub enum LeakVerdict {
     IpLeak,
     /// Timezone presented does not match the route location.
     TimezoneMismatch,
-    /// Direct route: values are the system values, as expected.
+    /// Direct route and the presented timezone matches what isolation
+    /// should present (the selected profile's, or system when there
+    /// is no profile / System mode): as expected.
     DirectAsExpected,
     /// Not enough data to judge.
     Unknown,
@@ -49,6 +51,14 @@ pub fn verdict(
     expected_timezone: Option<&str>,
 ) -> LeakVerdict {
     if !route_is_vpn_or_manual {
+        // Direct still presents the selected profile's timezone in
+        // Auto mode, so a mismatch here is the fingerprint leak the
+        // owner caught (system timezone next to a profile language).
+        if let (Some(presented), Some(expected)) = (presented_timezone, expected_timezone) {
+            if presented != expected {
+                return LeakVerdict::TimezoneMismatch;
+            }
+        }
         return LeakVerdict::DirectAsExpected;
     }
     match (exit_ip, direct_ip) {
@@ -137,7 +147,13 @@ let exitIp = null, geoDone = false, rtcDone = false;
 function verdict() {
   const el = document.getElementById('verdict');
   if (!exitIp) { el.textContent = 'Could not check the exit IP. If the route is blocked, that is the fail-closed protection working.'; el.className='warn'; return; }
-  if (route === 'direct') { el.textContent = 'Direct route: websites see your real IP and system values, as expected.'; el.className=''; return; }
+  if (route === 'direct') {
+    if (expectedTz && tz !== expectedTz) { el.textContent = 'Timezone leak: the page presents ' + tz + ' but Privacy isolation should present ' + expectedTz + ' (the selected VPN profile), even with the VPN off.'; el.className='bad'; return; }
+    el.textContent = expectedTz
+      ? 'Direct route: websites see your real IP, and the presented timezone matches the selected VPN profile (' + expectedTz + '), as expected.'
+      : 'Direct route: websites see your real IP and system timezone/language because Privacy isolation is set to System. In Auto mode this never happens.';
+    el.className=''; return;
+  }
   if (directIp && exitIp === directIp) { el.textContent = 'LEAK: the exit IP equals your direct IP while a VPN/proxy route is selected.'; el.className='bad'; return; }
   if (expectedTz && tz !== expectedTz) { el.textContent = 'IP is routed, but the presented timezone (' + tz + ') does not match the route location (' + expectedTz + '). Check Privacy isolation.'; el.className='warn'; return; }
   el.textContent = 'Matches the route: exit IP differs from direct and the presented timezone fits.';
@@ -219,6 +235,28 @@ mod tests {
                 Some("203.0.113.7"),
                 Some("Asia/Jakarta"),
                 None
+            ),
+            LeakVerdict::DirectAsExpected
+        );
+        // Direct with a selected SG profile must present Singapore
+        // even with the VPN off; the system timezone is a leak.
+        assert_eq!(
+            verdict(
+                false,
+                Some("203.0.113.7"),
+                Some("203.0.113.7"),
+                Some("Asia/Jakarta"),
+                Some("Asia/Singapore")
+            ),
+            LeakVerdict::TimezoneMismatch
+        );
+        assert_eq!(
+            verdict(
+                false,
+                Some("203.0.113.7"),
+                Some("203.0.113.7"),
+                Some("Asia/Singapore"),
+                Some("Asia/Singapore")
             ),
             LeakVerdict::DirectAsExpected
         );

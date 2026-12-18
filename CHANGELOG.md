@@ -3,6 +3,20 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.3.1 (unified release — all platforms)
+
+- **Timezone no longer leaks while the VPN is off.** Privacy
+  isolation in Auto mode now follows the selected VPN profile's
+  country at all times, including Direct/VPN-off, on desktop and
+  Android — timezone and language always come as a consistent pair
+  from the same profile (before, Direct presented the system
+  timezone next to the profile's language, e.g. Asia/Jakarta +
+  en-SG with a Singapore profile). With no profile at all, Auto
+  presents the neutral UTC + en-US pair — Auto never shows the
+  real system timezone/language. Custom is unchanged; System
+  (real values) remains explicit opt-in with a clear warning. The leak test now flags a presented timezone that
+  does not match the selected profile even on the Direct route.
+
 ## v0.3.0 (unified release — all platforms)
 
 - **One release for every platform from now on.** Desktop

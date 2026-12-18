@@ -429,33 +429,38 @@ pub struct EffectiveIsolation {
 
 pub fn effective(
     settings: &IsolationSettings,
-    route: &RoutePref,
+    // The route no longer influences Auto presentation: the selected
+    // profile (or the neutral pair) applies on every route, so pages
+    // cannot observe a fingerprint change when the VPN toggles.
+    _route: &RoutePref,
     selected_profile: Option<&VpnProfileMeta>,
 ) -> EffectiveIsolation {
     let settings = settings.clone().sanitized();
-    // Auto follows the VPN exit. On Direct there is no exit country to
-    // match, so Auto presents the system values instead of inventing a
-    // mismatch with the real IP; a manual proxy has an unknown country,
-    // so Auto falls back to UTC/en-US rather than leaking the system.
-    let (auto_place, auto_source): (Option<&Place>, String) = match route {
-        RoutePref::Vpn => match selected_profile.and_then(detect_place) {
-            Some(place) => (
-                Some(place),
-                format!(
-                    "Auto · {}",
-                    selected_profile.map(|p| p.name.as_str()).unwrap_or("VPN")
-                ),
-            ),
+    // Auto follows the *selected* VPN profile's country at all times,
+    // including while the VPN is off / route is Direct. Presenting the
+    // system timezone on Direct while the language (and the profile the
+    // user is about to connect) says Singapore is exactly the
+    // inconsistent fingerprint the owner caught in the leak test
+    // (Asia/Jakarta + en-SG): timezone and language must always come
+    // as a pair from the same profile. Auto NEVER presents the real
+    // system timezone/language (owner's hard rule: no leak before
+    // connecting, even with no profile at all) — with no profile, or
+    // a profile/route whose country is unknown, Auto presents the
+    // neutral built-in pair UTC + en-US until the user picks a
+    // profile. System values appear only when the user explicitly
+    // chooses System mode.
+    let (auto_place, auto_source): (Option<&Place>, String) = match selected_profile {
+        Some(profile) => match detect_place(profile) {
+            Some(place) => (Some(place), format!("Auto · {}", profile.name)),
             None => (
                 timezone_info("UTC"),
-                "Auto · location unknown, using UTC".to_string(),
+                "Auto · profile location unknown, neutral UTC".to_string(),
             ),
         },
-        RoutePref::Manual { .. } | RoutePref::Xray { .. } | RoutePref::Ssh { .. } => (
+        None => (
             timezone_info("UTC"),
-            "Auto · proxy location unknown, using UTC".to_string(),
+            "Auto · no VPN profile yet, neutral UTC".to_string(),
         ),
-        RoutePref::Direct => (None, "Auto · Direct route, system values".to_string()),
     };
 
     let timezone = match settings.timezone_mode.as_str() {
@@ -884,10 +889,34 @@ mod tests {
         let eff = effective(&settings, &RoutePref::Vpn, Some(&unknown));
         assert_eq!(eff.timezone.as_deref(), Some("UTC"));
 
-        // Direct + Auto = system values, no invented mismatch.
+        // Direct (VPN off) + Auto still follows the selected profile:
+        // timezone and language stay a consistent pair instead of
+        // leaking the system timezone next to a profile language
+        // (owner's v0.3.0 leak-test screenshot: Asia/Jakarta + en-SG).
         let eff = effective(&settings, &RoutePref::Direct, Some(&sg));
-        assert_eq!(eff.timezone, None);
-        assert_eq!(eff.language, None);
+        assert_eq!(eff.timezone.as_deref(), Some("Asia/Singapore"));
+        assert_eq!(eff.language.as_deref(), Some("en-SG"));
+
+        // Switching the selected profile switches the pair, VPN off too.
+        let tokyo = profile("JP - Tokyo", "nrt.example.invalid");
+        let eff = effective(&settings, &RoutePref::Direct, Some(&tokyo));
+        assert_eq!(eff.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(eff.language.as_deref(), Some("ja-JP"));
+
+        // No profile at all: Auto still never presents the real
+        // system pair — neutral UTC + en-US until a profile is picked.
+        let eff = effective(&settings, &RoutePref::Direct, None);
+        assert_eq!(eff.timezone.as_deref(), Some("UTC"));
+        assert_eq!(eff.language.as_deref(), Some("en-US"));
+        assert!(eff.source.contains("no VPN profile"));
+        assert_eq!(eff.geolocation, "block");
+        assert!(eff.block_webrtc);
+
+        // A selected profile with an unknown location never leaks the
+        // system pair, even on Direct.
+        let eff = effective(&settings, &RoutePref::Direct, Some(&unknown));
+        assert_eq!(eff.timezone.as_deref(), Some("UTC"));
+        assert_eq!(eff.language.as_deref(), Some("en-US"));
     }
 
     #[test]

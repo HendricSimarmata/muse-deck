@@ -1814,9 +1814,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun isolationModeDialog(isTimezone: Boolean) {
         val labels = arrayOf(
-            s("Auto — ikuti profil VPN", "Auto — follow the VPN profile"),
+            s(
+                "Auto — ikuti profil VPN (tidak pernah nilai asli HP)",
+                "Auto — follow the VPN profile (never real phone values)"
+            ),
             s("Custom — pilih sendiri", "Custom — choose yourself"),
-            s("System — apa adanya HP", "System — as the phone is")
+            s(
+                "System — nilai asli HP (hati-hati, bisa bocor)",
+                "System — real phone values (careful, can leak)"
+            )
         )
         AlertDialog.Builder(this)
             .setTitle(

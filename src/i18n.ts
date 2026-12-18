@@ -52,8 +52,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   privacyIsolation: { en: "Privacy isolation", id: "Isolasi privasi" },
   privacyNote: {
-    en: "What account pages see as your timezone, language and location. Auto follows the VPN location, so the browser never contradicts the exit IP.",
-    id: "Zona waktu, bahasa, dan lokasi yang dilihat halaman akun. Auto mengikuti lokasi VPN, jadi browser tidak pernah bertabrakan dengan IP keluar.",
+    en: "What account pages see as your timezone, language and location. Auto follows the selected VPN profile's location — even while the VPN is off, and never shows your real system values (neutral UTC until you pick a profile). System shows your real values: only pick it if you mean to.",
+    id: "Zona waktu, bahasa, dan lokasi yang dilihat halaman akun. Auto mengikuti lokasi profil VPN terpilih — bahkan saat VPN mati, dan tidak pernah menampilkan nilai sistem aslimu (netral UTC sampai kamu memilih profil). Sistem menampilkan nilai aslimu: pilih hanya kalau memang sengaja.",
   },
   timezone: { en: "Timezone", id: "Zona waktu" },
   autoFollowVpn: { en: "Auto — follow VPN location", id: "Auto — ikut lokasi VPN" },

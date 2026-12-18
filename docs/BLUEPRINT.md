@@ -97,7 +97,11 @@ an Asia/Jakarta browser timezone tells the site where the user really
 is. `isolation.rs` computes the effective presentation from settings
 (Auto/Custom/System per signal), the route, and the selected profile
 (place detected from profile name/endpoint tokens on word
-boundaries; unknown → UTC, Direct + Auto → system values). It is
+boundaries; unknown → UTC). Auto follows the selected profile at
+all times, including Direct/VPN-off, so timezone and language are
+always a consistent pair; with no profile at all Auto presents the
+neutral UTC + en-US pair — Auto never presents real system
+values; System mode is explicit opt-in only. It is
 applied by an initialization script on account/auth webviews that
 wraps `Intl.DateTimeFormat` (including `resolvedOptions().timeZone`),
 `Date` local getters/`getTimezoneOffset`/`toString`/`toLocale*`,

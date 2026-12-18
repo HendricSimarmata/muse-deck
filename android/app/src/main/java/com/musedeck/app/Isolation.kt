@@ -83,26 +83,32 @@ fun sanitizeLanguage(value: String, fallback: String = "en-US"): String =
     value.trim().takeIf { LANG_RE.matches(it) } ?: fallback
 
 /**
- * Nilai efektif. Auto + VPN diinginkan: ikut lokasi profil, tak terdeteksi
- * -> UTC/en-US (jangan bocorkan zona asli di balik IP asing).
- * Auto + Direct: sistem (null = tidak dispoof, tidak mengarang mismatch).
+ * Nilai efektif. Auto selalu ikut lokasi profil VPN terpilih — termasuk
+ * saat VPN mati/Direct — supaya timezone+bahasa selalu sepasang dari
+ * profil yang sama (bug v0.3.0: timezone sistem bocor di samping bahasa
+ * profil). Auto TIDAK PERNAH menampilkan timezone/bahasa sistem asli:
+ * tanpa profil sama sekali, atau lokasi tak terdeteksi, pakai pasangan
+ * netral UTC/en-US sampai user memilih profil. Nilai sistem hanya
+ * muncul bila user sengaja memilih mode System.
  */
 fun effectiveIsolation(
     settings: IsolationSettings,
-    vpnDesired: Boolean,
+    @Suppress("UNUSED_PARAMETER") vpnDesired: Boolean,
     profileName: String?,
     endpoint: String?
 ): EffectiveIsolation {
     val detected = detectLocation(profileName, endpoint)
+    val autoZone = detected?.first ?: "UTC"
+    val autoLang = detected?.second ?: "en-US"
     val zone = when (settings.tzMode) {
         IsolationMode.SYSTEM -> null
         IsolationMode.CUSTOM -> sanitizeZone(settings.tzCustom)
-        IsolationMode.AUTO -> if (vpnDesired) detected?.first ?: "UTC" else null
+        IsolationMode.AUTO -> autoZone
     }
     val lang = when (settings.langMode) {
         IsolationMode.SYSTEM -> null
         IsolationMode.CUSTOM -> sanitizeLanguage(settings.langCustom)
-        IsolationMode.AUTO -> if (vpnDesired) detected?.second ?: "en-US" else null
+        IsolationMode.AUTO -> autoLang
     }
     return EffectiveIsolation(zone, lang)
 }

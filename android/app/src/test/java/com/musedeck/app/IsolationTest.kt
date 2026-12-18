@@ -20,14 +20,29 @@ class IsolationTest {
     }
 
     @Test
-    fun `auto vpn ikut profil, direct sistem`() {
+    fun `auto selalu ikut profil terpilih termasuk direct`() {
         val s = IsolationSettings()
         val vpn = effectiveIsolation(s, true, "SG - Laksa", "sin-1.example.com:443")
         assertEquals("Asia/Singapore", vpn.timeZone)
         assertEquals("en-SG", vpn.language)
+        // VPN mati/Direct: pasangan timezone+bahasa tetap dari profil,
+        // timezone sistem tidak bocor (bug v0.3.0).
         val direct = effectiveIsolation(s, false, "SG - Laksa", null)
-        assertNull(direct.timeZone)
-        assertNull(direct.language)
+        assertEquals("Asia/Singapore", direct.timeZone)
+        assertEquals("en-SG", direct.language)
+        // Ganti profil negara lain ikut berubah walau VPN mati.
+        val tokyo = effectiveIsolation(s, false, "JP - Tokyo", null)
+        assertEquals("Asia/Tokyo", tokyo.timeZone)
+        assertEquals("ja-JP", tokyo.language)
+        // Belum ada profil sama sekali: Auto tetap tidak pernah
+        // menampilkan nilai sistem asli — netral UTC/en-US.
+        val noProfile = effectiveIsolation(s, false, null, null)
+        assertEquals("UTC", noProfile.timeZone)
+        assertEquals("en-US", noProfile.language)
+        // Profil ada tapi lokasi tak terdeteksi + Direct: UTC, bukan sistem.
+        val unknown = effectiveIsolation(s, false, "Profil saya", "vpn.example.org:51820")
+        assertEquals("UTC", unknown.timeZone)
+        assertEquals("en-US", unknown.language)
     }
 
     @Test
