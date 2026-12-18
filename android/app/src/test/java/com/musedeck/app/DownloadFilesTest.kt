@@ -90,7 +90,7 @@ class DownloadFilesTest {
                 "muse-audio-$ts.wav"
             ),
             Triple("notes.txt", "plain".toByteArray(), "notes.txt"),
-            Triple("data.json", "{\"a\":1}".toByteArray(), "data.json"),
+            Triple("muse-data.json", "{\"a\":1}".toByteArray(), "muse-data.json"),
             Triple("download.bin", "{\"a\":1}".toByteArray(), "muse-document-$ts.json"),
             Triple("table.csv", "a,b".toByteArray(), "table.csv"),
             Triple(
