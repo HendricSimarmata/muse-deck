@@ -603,7 +603,11 @@ def main():
     # Impor terlihat, switch tepat di atasnya.
     scroll_drawer_until(text="Impor file .conf")
     xml = dump_ui()
-    switch = find(xml, text="VPN", cls="Switch") or find(xml, cls="Switch")
+    # BUKAN `or`: Element daun bernilai falsy, fallback akan
+    # mengambil switch akun pertama (bug terbukti di CI).
+    switch = find(xml, text="VPN", cls="Switch")
+    if switch is None:
+        switch = find(xml, desc="Saklar VPN")
     if switch is None:
         save_debug("switch-vpn-tidak-ketemu")
         raise AssertionError("switch VPN tidak ketemu")
