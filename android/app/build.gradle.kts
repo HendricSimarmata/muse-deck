@@ -34,6 +34,10 @@ android {
         if (releaseKeystorePath != null) {
             create("release") {
                 storeFile = file(releaseKeystorePath)
+                // The current release keystore is PKCS12; a .jks path
+                // still works for anyone building with an old JKS file.
+                storeType = System.getenv("MUSEDECK_KEYSTORE_TYPE")
+                    ?: if (releaseKeystorePath.endsWith(".jks")) "JKS" else "PKCS12"
                 storePassword = System.getenv("MUSEDECK_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("MUSEDECK_KEY_ALIAS") ?: "musedeck"
                 keyPassword = System.getenv("MUSEDECK_KEY_PASSWORD")
