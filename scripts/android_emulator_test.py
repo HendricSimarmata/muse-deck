@@ -207,7 +207,7 @@ def tap_account_row(name):
     tap_node(row)
 
 
-def scroll_drawer_until(desc=None, text=None, contains=None, tries=8):
+def scroll_drawer_until(desc=None, text=None, contains=None, tries=14):
     open_drawer()
     for _ in range(tries):
         xml = dump_ui()
