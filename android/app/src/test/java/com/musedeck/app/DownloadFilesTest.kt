@@ -105,7 +105,7 @@ class DownloadFilesTest {
             )
         )
         for ((name, bytes, expected) in cases) {
-            assertEquals(expected, finalDownloadName(name, null, bytes, ts))
+            assertEquals(name, expected, finalDownloadName(name, null, bytes, ts))
         }
     }
 
