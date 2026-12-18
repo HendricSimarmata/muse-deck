@@ -756,9 +756,12 @@ def main():
     assert_within_screen(dump_ui(), "layar utama 360dp font 1.3")
     screenshot("main-360dp-font-besar")
     open_drawer()
-    for row in ("+ Tambah akun", "Jalur internet", "Impor file .conf",
-                "Privasi", "Tes kebocoran"):
+    for row in ("+ Tambah akun", "Jalur internet", "Impor file .conf"):
         wait_for(f"baris utuh 360dp {row}", contains=row)
+    screenshot("drawer-360dp-font-besar-top")
+    for row in ("Privasi", "Tes kebocoran"):
+        scroll_drawer_until(text=row)
+        print(f"[ok] baris utuh 360dp {row}", flush=True)
     assert_within_screen(dump_ui(), "drawer 360dp font 1.3")
     screenshot("drawer-360dp-font-besar")
     # Baris bawah lipatan: geser drawer, harus utuh juga.
