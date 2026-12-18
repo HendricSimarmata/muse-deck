@@ -50,7 +50,7 @@ Verify your download against `SHA256SUMS.txt` in the same release:
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
-> Installers are not code-signed yet, so Windows SmartScreen / macOS Gatekeeper may warn on first launch. On Windows choose **More info → Run anyway**; on macOS right-click the app and choose **Open**. Installing over an older version keeps your accounts and profiles.
+> Installers are not code-signed yet, so Windows SmartScreen / macOS Gatekeeper may warn on first launch. On Windows choose **More info → Run anyway**; on macOS right-click the app and choose **Open**. Installing over an older version keeps your accounts and profiles — on Windows the installer closes a running Muse Deck (including its tray icon and VPN engine) by itself, so you do not need to quit the app first.
 
 ## Quick start
 

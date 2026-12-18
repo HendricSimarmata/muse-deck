@@ -18,6 +18,75 @@ pub struct Tunnel {
     pub socks_port: u16,
     pub health_port: u16,
     config_path: PathBuf,
+    /// Windows job object with kill-on-close: if Muse Deck exits or
+    /// crashes without running `stop()` (tray Quit, process kill),
+    /// the OS terminates wireproxy with it. An orphaned sidecar
+    /// keeps `wireproxy.exe` locked, which made the next installer
+    /// fail with "Error opening file for writing" (v0.1.6 field
+    /// bug). Dropped after the child is reaped in `stop()`.
+    #[cfg(windows)]
+    job: Option<JobHandle>,
+}
+
+/// Owning wrapper for a Windows job-object HANDLE.
+#[cfg(windows)]
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: the handle is only closed on drop and passed to
+// AssignProcessToJobObject once at spawn; both are safe from any
+// thread, and the Tunnel lives behind a Mutex.
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        // SAFETY: handle came from CreateJobObjectW and is closed
+        // exactly once, here.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Put `child` in a kill-on-close job object. Best-effort: if the
+/// job cannot be created or assigned, the tunnel still runs and
+/// `stop()`/Drop remain the cleanup path.
+#[cfg(windows)]
+fn assign_kill_on_close(child: &Child) -> Option<JobHandle> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // SAFETY: null name/attributes create an unnamed job; the info
+    // struct is fully initialized before the call; the child handle
+    // is valid while `child` is alive.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let handle = JobHandle(job);
+        // No Default impl in windows-sys; all-zero is the documented
+        // "no limits" state, then we set the one flag we want.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if set == 0 {
+            return None;
+        }
+        if AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            return None;
+        }
+        Some(handle)
+    }
 }
 
 fn free_port() -> Result<u16, String> {
@@ -113,6 +182,12 @@ impl Tunnel {
         let mut child = command
             .spawn()
             .map_err(|e| format!("Could not start the VPN engine: {e}"))?;
+        // Bind the sidecar's lifetime to ours before anything else:
+        // every later exit path (quit, tray, crash) must take
+        // wireproxy down with the app. On the error returns below,
+        // dropping `job` kills the child even if kill() is missed.
+        #[cfg(windows)]
+        let job = assign_kill_on_close(&child);
 
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
@@ -133,6 +208,8 @@ impl Tunnel {
                     socks_port,
                     health_port,
                     config_path,
+                    #[cfg(windows)]
+                    job,
                 });
             }
             if Instant::now() > deadline {
@@ -166,6 +243,10 @@ impl Tunnel {
     pub fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Close the job only after the child is reaped, so
+        // kill-on-close never races a half-stopped sidecar.
+        #[cfg(windows)]
+        drop(self.job.take());
         let _ = std::fs::remove_file(&self.config_path);
     }
 }
@@ -200,4 +281,36 @@ fn health_ready(port: u16) -> bool {
 
 pub fn pick_socks_port() -> Result<u16, String> {
     free_port()
+}
+
+#[cfg(test)]
+mod tests {
+    /// The NSIS hooks are the only thing standing between an upgrade
+    /// over a running copy and the raw "Error opening file for
+    /// writing ... Abort/Retry/Ignore" dialog (v0.1.6 field bug).
+    /// Windows behaviour itself is proven on a real machine, but the
+    /// contract — both hooks present, only install-folder processes
+    /// targeted, plain-language fallback — is pinned here so a
+    /// refactor cannot silently drop it.
+    #[test]
+    fn installer_hooks_close_running_app_before_extract() {
+        let hooks = include_str!("../windows/installer-hooks.nsh");
+        assert!(hooks.contains("!macro NSIS_HOOK_PREINSTALL"));
+        assert!(hooks.contains("!macro NSIS_HOOK_PREUNINSTALL"));
+        // Both binaries that can hold install files open.
+        assert!(hooks.contains("muse-deck.exe"));
+        assert!(hooks.contains("wireproxy.exe"));
+        // Scoped to the install folder: another app's wireproxy
+        // must never be killed.
+        assert!(hooks.contains("StartsWith($$dir"));
+        assert!(hooks.contains("MUSE_DECK_INSTALL_DIRS"));
+        // Graceful first, force only after a wait.
+        assert!(hooks.contains("CloseMainWindow"));
+        assert!(hooks.contains("Stop-Process"));
+        // Failure speaks human, not file paths.
+        assert!(hooks.contains("Close Muse Deck (including its tray icon), then click Retry."));
+        // And the config actually wires the hooks in.
+        let config = include_str!("../tauri.conf.json");
+        assert!(config.contains("\"installerHooks\":\"windows/installer-hooks.nsh\""));
+    }
 }

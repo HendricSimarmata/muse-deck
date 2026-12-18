@@ -3,6 +3,24 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.1.7
+
+- **Fixed: Windows installer failed over a running copy** with "Error
+  opening file for writing: …\Muse Deck\wireproxy.exe — Abort / Retry /
+  Ignore". The app, its tray icon, or the wireproxy VPN engine still
+  held the install files open. The NSIS installer (and uninstaller)
+  now closes Muse Deck first — politely, then forcibly — targeting
+  only processes running from the install folder, so another app's
+  wireproxy is never touched. If closing still fails, setup asks in
+  plain language ("Close Muse Deck (including its tray icon), then
+  click Retry") instead of showing a raw file path. You no longer
+  need to quit the app before upgrading.
+- **The VPN engine can no longer outlive the app on Windows.**
+  wireproxy now runs in a kill-on-close job object, and every graceful
+  exit path (window close, tray Quit, OS shutdown) stops it
+  explicitly — an orphaned sidecar was what kept `wireproxy.exe`
+  locked for the next installer.
+
 ## v0.1.6
 
 - **Fixed: microphone (voice input) was always blocked.** Camera/microphone permissions were denied unconditionally, so Muse's voice input failed with "Microphone access is blocked". Now the first mic/camera attempt shows an in-app prompt — **Allow once** (a few minutes, never stored), **Always allow for this account**, or **Block** — stored per account and site, revocable in the Privacy isolation section, camera decided separately from microphone. Only `muse.ai` may prompt; sign-in provider pages cannot. Isolation is unchanged: geolocation stays blocked by default and WebRTC stays blocked even while the microphone is granted, so voice input cannot leak your IP around the route. Because the native permission handler must answer immediately, the first click is denied while the prompt shows — allow, then tap the mic again.

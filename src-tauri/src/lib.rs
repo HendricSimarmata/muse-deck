@@ -2918,8 +2918,27 @@ pub fn run() {
             export_backup,
             import_backup,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Muse Deck");
+        .build(tauri::generate_context!())
+        .expect("error while building Muse Deck")
+        .run(|app, event| {
+            // Every graceful exit path lands here: last window
+            // closed, tray Quit (app.exit), OS shutdown. Stop the
+            // wireproxy sidecar explicitly instead of relying on
+            // destructors running during process teardown — an
+            // orphaned sidecar locks wireproxy.exe and breaks the
+            // next installer (v0.1.6 field bug). On Windows the
+            // kill-on-close job object covers ungraceful exits.
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
+                        tunnel.stop();
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(test)]

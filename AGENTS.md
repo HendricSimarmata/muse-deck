@@ -68,6 +68,14 @@ Everything in this repo is English: UI, docs, code comments, commits.
   is tolerated and cross-checked with a TCP exit-IP probe. Never
   reintroduce drop-on-stale-pong (v0.1.4 "dropped after ~1 minute"
   loop). Auto-reconnect stays fail-closed with a capped budget.
+- Windows installer: `src-tauri/windows/installer-hooks.nsh` must
+  keep closing a running Muse Deck + wireproxy (install-folder
+  processes only) in PREINSTALL and PREUNINSTALL, with the
+  plain-language Retry prompt as the only failure dialog. Removing
+  it brings back the raw "Error opening file for writing …
+  Abort/Retry/Ignore" upgrade failure (v0.1.6 field bug). The
+  wireproxy sidecar stays in a Windows kill-on-close job object
+  (`tunnel.rs`) and is stopped explicitly on RunEvent exit.
 - **Release gate — restart persistence:** no release without a
   smoke that imports a profile, fully restarts the app, uses the
   profile again, and restarts once more. Same for settings
