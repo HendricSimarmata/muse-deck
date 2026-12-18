@@ -67,14 +67,19 @@ object EventNotifications {
         )
     }
 
-    fun notifyDownloadDone(context: Context, store: Store, fileName: String) {
+    fun notifyDownloadDone(
+        context: Context,
+        store: Store,
+        fileName: String,
+        location: String
+    ) {
         if (!store.notifyDownloads) return
         val id = indonesian(store)
         post(
             context, store, ID_DOWNLOAD, channelBase = "downloads",
             channelName = if (id) "Download" else "Downloads",
             title = if (id) "Download selesai" else "Download finished",
-            body = fileName,
+            body = "$fileName — $location",
             priority = NotificationCompat.PRIORITY_LOW,
             importance = NotificationManager.IMPORTANCE_LOW
         )

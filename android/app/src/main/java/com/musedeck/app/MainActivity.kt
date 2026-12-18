@@ -3,7 +3,7 @@ package com.musedeck.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
-import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -18,6 +18,8 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.util.Base64
 import android.provider.Settings
 import android.view.Gravity
 import android.view.KeyEvent
@@ -26,6 +28,7 @@ import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
@@ -59,6 +62,13 @@ import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -108,6 +118,8 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var popupDialog: AlertDialog? = null
     private var popupWebView: WebView? = null
+    private val pendingBlobDownloads =
+        java.util.concurrent.ConcurrentHashMap<String, PendingBlobDownload>()
     private var testNoHome = false
     // Hanya build debug (emulator CI): halaman uji getUserMedia lokal
     // dengan origin https://muse.ai, supaya dialog izin native bisa
@@ -1527,6 +1539,11 @@ class MainActivity : AppCompatActivity() {
         web.webViewClient = DeckWebViewClient(accountId)
         web.webChromeClient = DeckWebChromeClient(accountId)
         web.setDownloadListener(DeckDownloadListener(accountId))
+        // Blob downloads: the page can only stream bytes for a
+        // pending id the native download listener just created.
+        web.addJavascriptInterface(
+            BlobDownloadBridge(), "MuseDeckDownload"
+        )
         applyIsolation(web)
     }
 
@@ -2745,6 +2762,89 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
     }
 
+    private class PendingBlobDownload(
+        val suggestedName: String?,
+        val mime: String?,
+        val tempFile: File
+    ) {
+        var nextSeq = 0
+        var totalBytes = 0L
+        val out: OutputStream = FileOutputStream(tempFile)
+    }
+
+    /**
+     * Receives blob: download bytes streamed from the page. Only ids
+     * created by [DeckDownloadListener] are accepted, in order, with
+     * a size cap; the page cannot start a save on its own.
+     */
+    private inner class BlobDownloadBridge {
+        @JavascriptInterface
+        fun chunk(id: String, seq: Int, base64: String) {
+            val pending = pendingBlobDownloads[id] ?: return
+            synchronized(pending) {
+                if (seq != pending.nextSeq) return
+                val bytes = try {
+                    Base64.decode(base64, Base64.DEFAULT)
+                } catch (e: Exception) {
+                    failBlobDownload(id, "base64")
+                    return
+                }
+                pending.totalBytes += bytes.size
+                if (pending.totalBytes > MAX_DOWNLOAD_BYTES) {
+                    failBlobDownload(id, "too-large")
+                    return
+                }
+                pending.out.write(bytes)
+                pending.nextSeq++
+            }
+        }
+
+        @JavascriptInterface
+        fun done(id: String) {
+            val pending = pendingBlobDownloads.remove(id) ?: return
+            io.execute {
+                try {
+                    synchronized(pending) { pending.out.close() }
+                    val saved = saveDownloadStream(
+                        pending.suggestedName, pending.mime
+                    ) { pending.tempFile.inputStream() }
+                    onDownloadSaved(saved)
+                } catch (e: Exception) {
+                    onDownloadFailed(e)
+                } finally {
+                    pending.tempFile.delete()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun fail(id: String, reason: String) {
+            failBlobDownload(id, reason)
+        }
+    }
+
+    private fun failBlobDownload(id: String, reason: String) {
+        val pending = pendingBlobDownloads.remove(id) ?: return
+        try {
+            synchronized(pending) { pending.out.close() }
+        } catch (e: Exception) {
+            // Already closed; the temp file is deleted below.
+        }
+        pending.tempFile.delete()
+        AppLog.log("download_failed blob")
+        runOnUiThread {
+            errorDialog(
+                s("Download gagal", "Download failed"),
+                s(
+                    "File dari halaman tidak bisa diambil ($reason). " +
+                        "Coba lagi, atau buka di desktop untuk file ini.",
+                    "The file could not be read from the page " +
+                        "($reason). Try again, or open it on desktop."
+                )
+            )
+        }
+    }
+
     private inner class DeckDownloadListener(
         private val accountId: String
     ) : DownloadListener {
@@ -2755,62 +2855,224 @@ class MainActivity : AppCompatActivity() {
             mimetype: String?,
             contentLength: Long
         ) {
-            if (url == null || url.startsWith("blob:") || url.startsWith("data:")) {
-                toast(
-                    s(
-                        "Download jenis ini belum didukung di Android. " +
-                            "Buka di desktop untuk file ini.",
-                        "This kind of download is not supported on Android yet. " +
-                            "Open it on desktop for this file."
+            if (url.isNullOrEmpty()) {
+                toast(s("Download gagal: alamat kosong.",
+                    "Download failed: empty address."))
+                return
+            }
+            val suggested = contentDispositionFileName(contentDisposition)
+                ?: URLUtil.guessFileName(url, contentDisposition, mimetype)
+            when {
+                url.startsWith("blob:") ->
+                    startBlobDownload(accountId, url, suggested, mimetype)
+                url.startsWith("data:") ->
+                    startDataDownload(url, suggested, mimetype)
+                url.startsWith("http://") || url.startsWith("https://") -> {
+                    if (vpnState.blocked) {
+                        // Fail-closed: no traffic while the route is
+                        // unproven, downloads included.
+                        toast(s(
+                            "Download ditahan: VPN belum terbukti " +
+                                "tersambung (fail-closed).",
+                            "Download held: the VPN is not proven " +
+                                "connected yet (fail-closed)."
+                        ))
+                        return
+                    }
+                    startHttpDownload(
+                        accountId, url, userAgent, suggested, mimetype
                     )
-                )
-                return
+                }
+                else -> toast(s(
+                    "Download jenis ini belum didukung di Android.",
+                    "This kind of download is not supported on " +
+                        "Android yet."
+                ))
             }
-            val fileName = safeDownloadFileName(
-                URLUtil.guessFileName(url, contentDisposition, mimetype)
-            )
-            val customTree = store.downloadTreeUri
-            if (customTree != null) {
-                downloadToCustomFolder(
-                    accountId, url, userAgent, mimetype, fileName, customTree
-                )
-                return
+        }
+    }
+
+    private fun downloadTimestamp(): String =
+        SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+
+    private fun toastDownloadStarted(suggested: String?, mime: String?) {
+        val label = meaningfulDownloadName(suggested)
+            ?: "muse-${when {
+                mime?.startsWith("video/") == true -> "video"
+                mime?.startsWith("image/") == true -> "image"
+                else -> "download"
+            }}.${mimeToExt(mime) ?: "bin"}"
+        toast(s(
+            "Mengunduh $label…",
+            "Downloading $label…"
+        ))
+    }
+
+    private fun startBlobDownload(
+        accountId: String,
+        blobUrl: String,
+        suggested: String?,
+        mime: String?
+    ) {
+        val web = webViews[accountId] ?: popupWebView
+        if (web == null) {
+            toast(s("Download gagal: halaman tidak ditemukan.",
+                "Download failed: page not found."))
+            return
+        }
+        val id = UUID.randomUUID().toString()
+        val temp = File(cacheDir, "blob-download-$id.part")
+        pendingBlobDownloads[id] =
+            PendingBlobDownload(suggested, mime, temp)
+        toastDownloadStarted(suggested, mime)
+        // Stream the blob out of the page in 256 KiB base64 chunks.
+        val script = """
+            (function() {
+              var id = '$id';
+              fetch(${org.json.JSONObject.quote(blobUrl)})
+                .then(function(r) { return r.blob(); })
+                .then(function(blob) {
+                  var reader = blob.stream().getReader();
+                  var seq = 0;
+                  function pump() {
+                    reader.read().then(function(res) {
+                      if (res.done) {
+                        MuseDeckDownload.done(id);
+                        return;
+                      }
+                      var bytes = res.value;
+                      var bin = '';
+                      for (var i = 0; i < bytes.length; i += 8192) {
+                        bin += String.fromCharCode.apply(null,
+                          bytes.subarray(i, i + 8192));
+                      }
+                      MuseDeckDownload.chunk(id, seq++, btoa(bin));
+                      pump();
+                    }).catch(function(e) {
+                      MuseDeckDownload.fail(id, String(e));
+                    });
+                  }
+                  pump();
+                })
+                .catch(function(e) {
+                  MuseDeckDownload.fail(id, String(e));
+                });
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(script, null)
+        // A page that never answers must not leak the pending entry.
+        mainHandler.postDelayed({
+            if (pendingBlobDownloads.containsKey(id)) {
+                failBlobDownload(id, "timeout")
             }
+        }, 10 * 60_000L)
+    }
+
+    private fun startDataDownload(
+        dataUrl: String,
+        suggested: String?,
+        mime: String?
+    ) {
+        toastDownloadStarted(suggested, mime)
+        io.execute {
             try {
-                val request = DownloadManager.Request(Uri.parse(url)).apply {
-                    setMimeType(mimetype)
-                    addRequestHeader("User-Agent", userAgent ?: "")
-                    val cookies = cookieHeader(accountId, url)
-                    if (cookies != null) addRequestHeader("Cookie", cookies)
-                    setTitle(fileName)
-                    setDescription("Muse Deck")
-                    setNotificationVisibility(
-                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                    )
-                    setDestinationInExternalPublicDir(
-                        Environment.DIRECTORY_DOWNLOADS, fileName
-                    )
+                val comma = dataUrl.indexOf(',')
+                if (comma < 0) throw IllegalStateException("data URL")
+                val header = dataUrl.substring(5, comma)
+                val dataMime = header.substringBefore(';')
+                    .ifEmpty { mime }
+                val payload = dataUrl.substring(comma + 1)
+                val bytes = if (header.contains(";base64")) {
+                    Base64.decode(payload, Base64.DEFAULT)
+                } else {
+                    java.net.URLDecoder.decode(
+                        payload.replace("+", "%2B"), "UTF-8"
+                    ).toByteArray(Charsets.UTF_8)
                 }
-                val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-                dm.enqueue(request)
-                if (testArtifact) {
-                    // Penanda emulator: DownloadListener + enqueue DM
-                    // terbukti jalan (file server uji bisa 401).
-                    testResultText?.append(
-                        getString(R.string.test_download_started, fileName)
-                    )
+                if (bytes.size > MAX_DOWNLOAD_BYTES) {
+                    throw IllegalStateException("too-large")
                 }
-                toast(s("Mengunduh $fileName ke folder Downloads.",
-                    "Downloading $fileName to the Downloads folder."))
+                val saved = saveDownloadStream(suggested, dataMime) {
+                    ByteArrayInputStream(bytes)
+                }
+                onDownloadSaved(saved)
             } catch (e: Exception) {
-                toast(
-                    s(
-                        "Download gagal dimulai: ${e.message ?: "alasan tidak dikenal"}",
-                        "Download failed to start: " +
-                            localizeErrorMessage(e.message, uiLang)
-                    )
-                )
+                onDownloadFailed(e)
             }
+        }
+    }
+
+    private fun startHttpDownload(
+        accountId: String,
+        url: String,
+        userAgent: String?,
+        suggested: String?,
+        mime: String?
+    ) {
+        toastDownloadStarted(suggested, mime)
+        if (testArtifact) {
+            testResultText?.append(
+                getString(
+                    R.string.test_download_started,
+                    meaningfulDownloadName(suggested) ?: suggested ?: ""
+                )
+            )
+        }
+        io.execute {
+            try {
+                val saved = if (testArtifact &&
+                    url.endsWith("/artifact-download.txt")
+                ) {
+                    // Emulator only: the intercept-served test file
+                    // has no real server behind it.
+                    saveDownloadStream(suggested, mime) {
+                        ByteArrayInputStream(
+                            "artifact uji\n".toByteArray()
+                        )
+                    }
+                } else {
+                    downloadHttpToFolder(
+                        accountId, url, userAgent, suggested, mime
+                    )
+                }
+                onDownloadSaved(saved)
+            } catch (e: Exception) {
+                onDownloadFailed(e)
+            }
+        }
+    }
+
+    private data class SavedDownload(val fileName: String, val location: String)
+
+    private fun onDownloadSaved(saved: SavedDownload) {
+        AppLog.log("download_done")
+        EventNotifications.notifyDownloadDone(
+            this, store, saved.fileName, saved.location
+        )
+        runOnUiThread {
+            toast(s(
+                "Download selesai: ${saved.fileName} di ${saved.location}",
+                "Download finished: ${saved.fileName} in ${saved.location}"
+            ))
+        }
+    }
+
+    private fun onDownloadFailed(e: Exception) {
+        AppLog.log("download_failed")
+        runOnUiThread {
+            errorDialog(
+                s("Download gagal", "Download failed"),
+                s(
+                    "Tidak bisa mengunduh file: " +
+                        (e.message ?: "alasan tidak dikenal") +
+                        ". Periksa koneksi/VPN dan folder di ☰, " +
+                        "lalu Pengaturan, lalu Folder unduhan.",
+                    "Could not download the file: " +
+                        localizeErrorMessage(e.message, uiLang) +
+                        ". Check the connection/VPN and the folder " +
+                        "in ☰, then Settings, then Download folder."
+                )
+            )
         }
     }
 
@@ -3173,6 +3435,7 @@ class MainActivity : AppCompatActivity() {
             download>Unduh file uji</a></p>
           <p><a id="externalLink" href="https://example.com/"
             target="_blank" rel="noopener">Link keluar</a></p>
+          <p id="mediaLinks"></p>
         </div>
         <script>
           var results = [];
@@ -3221,6 +3484,71 @@ class MainActivity : AppCompatActivity() {
             reported = true;
             report(extra);
             document.getElementById('downloadLink').click();
+            // Media downloads: PNG blob (named + generic + duplicate),
+            // JPG data URL, MP4 blob. The emulator test verifies the
+            // saved files (name, size, magic bytes) in Downloads.
+            var pngBytes = new Uint8Array([
+              0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,0x0d,
+              0x49,0x48,0x44,0x52,0,0,0,1,0,0,0,1,8,6,0,0,0,0x1f,
+              0x15,0xc4,0x89,0,0,0,0x0a,0x49,0x44,0x41,0x54,0x78,
+              0x9c,0x63,0,1,0,0,0,5,0,1,0x0d,0x0a,0x2d,0xb4,0,0,
+              0,0,0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82]);
+            var jpgB64 = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////' +
+              '////////////////////////////////////////////////////////////////////' +
+              '////////////////2wBDAf//////////////////////////////////////////////////' +
+              '////////////////////////////////////////////////////////////wAARCAABAAEDASIA' +
+              'AhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/' +
+              'xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMR' +
+              'AD8AvwH/2Q==';
+            var mp4Bytes = new Uint8Array([
+              0,0,0,0x18,0x66,0x74,0x79,0x70,0x69,0x73,0x6f,0x6d,
+              0,0,0,0,0x69,0x73,0x6f,0x6d,0x69,0x73,0x6f,0x32,
+              0,0,0,0x08,0x66,0x72,0x65,0x65,0,0,0,0x08,0x6d,
+              0x64,0x61,0x74]);
+            function mediaLink(id, href, name) {
+              var a = document.createElement('a');
+              a.id = id; a.href = href; a.download = name;
+              a.textContent = name;
+              document.getElementById('mediaLinks').appendChild(a);
+              return a;
+            }
+            var pngUrl = URL.createObjectURL(
+              new Blob([pngBytes], {type: 'image/png'}));
+            var mp4Url = URL.createObjectURL(
+              new Blob([mp4Bytes], {type: 'video/mp4'}));
+            var links = [
+              mediaLink('dlPng', pngUrl, 'muse-test-photo.png'),
+              mediaLink('dlPngDup', pngUrl, 'muse-test-photo.png'),
+              mediaLink('dlGeneric', pngUrl, 'download'),
+              mediaLink('dlJpg', 'data:image/jpeg;base64,' + jpgB64,
+                'muse-test-photo.jpg'),
+              mediaLink('dlMp4', mp4Url, 'muse-test-video.mp4'),
+              mediaLink('dlPdf', URL.createObjectURL(new Blob(
+                ['%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF'],
+                {type: 'application/pdf'})), 'muse-test-doc.pdf'),
+              mediaLink('dlZip', URL.createObjectURL(new Blob(
+                [new Uint8Array([0x50,0x4b,0x03,0x04,20,0,0,0,0,0])],
+                {type: 'application/zip'})), 'muse-test-archive.zip'),
+              mediaLink('dlWav', URL.createObjectURL(new Blob(
+                [new Uint8Array([0x52,0x49,0x46,0x46,36,0,0,0,0x57,
+                  0x41,0x56,0x45,0x66,0x6d,0x74,0x20])],
+                {type: 'audio/wav'})), 'muse-test-audio.wav'),
+              mediaLink('dlTxt', URL.createObjectURL(new Blob(
+                ['catatan uji muse deck\n'],
+                {type: 'text/plain'})), 'muse-test-notes.txt'),
+              mediaLink('dlJson', URL.createObjectURL(new Blob(
+                ['{"muse":"deck","ok":true}'],
+                {type: 'application/json'})), 'muse-test-data.json'),
+              mediaLink('dlCsv', URL.createObjectURL(new Blob(
+                ['nama,nilai\ndeck,100\n'],
+                {type: 'text/csv'})), 'muse-test-table.csv'),
+              mediaLink('dlHtml', URL.createObjectURL(new Blob(
+                ['<!doctype html><html><body>artifact</body></html>'],
+                {type: 'text/html'})), 'muse-test-artifact.html')
+            ];
+            links.forEach(function(a, i) {
+              setTimeout(function() { a.click(); }, 700 * (i + 1));
+            });
           }
           if (navigator.permissions && navigator.permissions.query) {
             navigator.permissions.query({name: 'microphone'})
@@ -3982,16 +4310,20 @@ class MainActivity : AppCompatActivity() {
                     "tanpa izin penyimpanan luas. Download ke folder " +
                     "custom berjalan di dalam aplikasi (tetap lewat " +
                     "VPN bila nyala) dan memberi notifikasi selesai " +
-                    "bila diizinkan di ☰, lalu Pengaturan, lalu Notifikasi. Download " +
-                    "blob:/data: belum didukung di Android.",
+                    "bila diizinkan di ☰, lalu Pengaturan, lalu Notifikasi. Foto, " +
+                    "video, dan file artifact (termasuk blob:/data:) " +
+                    "tersimpan dengan nama dan ekstensi yang benar, " +
+                    "tidak menimpa file lama.",
                 "A custom folder is picked with Android's folder " +
                     "picker (SAF); the app can only write to that " +
                     "folder, with no broad storage permission. " +
                     "Downloads to a custom folder run inside the app " +
                     "(still through the VPN when it is on) and post " +
                     "a finished notification if allowed in " +
-                    "☰, then Settings, then Notifications. blob:/data: downloads are not " +
-                    "supported on Android yet."
+                    "☰, then Settings, then Notifications. Photos, videos " +
+                    "and artifact files (including blob:/data:) are " +
+                    "saved with the right name and extension and " +
+                    "never overwrite an older file."
             ),
             choices = choices,
             negativeLabel = s("Tutup", "Close")
@@ -4024,113 +4356,265 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Download ke folder SAF custom di dalam aplikasi: trafik ikut
-     * tunnel WireGuard aplikasi ini (fail-closed tetap berlaku karena
-     * WebView tidak bisa memicu download saat diblokir).
+     * Save one download stream to the chosen folder. The first
+     * bytes decide the real extension (magic bytes), the name never
+     * overwrites an existing file, and a failure deletes the
+     * partial file so no mystery `.bin` is left behind.
      */
-    private fun downloadToCustomFolder(
+    private fun saveDownloadStream(
+        suggested: String?,
+        mime: String?,
+        openInput: () -> InputStream
+    ): SavedDownload {
+        openInput().use { input ->
+            val head = ByteArray(8192)
+            var headLen = 0
+            while (headLen < head.size) {
+                val read = input.read(head, headLen, head.size - headLen)
+                if (read < 0) break
+                headLen += read
+            }
+            val headBytes = head.copyOf(headLen)
+            val kind = sniffDownload(headBytes)
+            val finalName = finalDownloadName(
+                suggested, mime, headBytes, downloadTimestamp()
+            )
+            val finalMime = kind?.mime ?: mime?.substringBefore(';')
+                ?.trim()?.takeIf { it.contains('/') }
+                ?: extToMime(
+                    splitDownloadName(finalName).second ?: ""
+                ) ?: "application/octet-stream"
+            val customTree = store.downloadTreeUri
+            return when {
+                customTree != null -> saveToCustomFolder(
+                    customTree, finalName, finalMime, headBytes, input
+                )
+                Build.VERSION.SDK_INT >= 29 -> saveToMediaStoreDownloads(
+                    finalName, finalMime, headBytes, input
+                )
+                else -> saveToLegacyDownloads(
+                    finalName, headBytes, input
+                )
+            }
+        }
+    }
+
+    private fun writeDownloadBody(
+        out: OutputStream,
+        headBytes: ByteArray,
+        input: InputStream
+    ) {
+        out.write(headBytes)
+        var total = headBytes.size.toLong()
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > MAX_DOWNLOAD_BYTES) {
+                throw IllegalStateException("too-large")
+            }
+            out.write(buffer, 0, read)
+        }
+        out.flush()
+    }
+
+    private fun saveToMediaStoreDownloads(
+        finalName: String,
+        finalMime: String,
+        headBytes: ByteArray,
+        input: InputStream
+    ): SavedDownload {
+        val collection =
+            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        fun exists(name: String): Boolean {
+            contentResolver.query(
+                collection,
+                arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.Downloads.DISPLAY_NAME} = ? AND " +
+                    "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
+                arrayOf(name, "%Download%"), null
+            )?.use { return it.moveToFirst() }
+            return false
+        }
+        val uniqueName = uniqueDownloadName(finalName) { exists(it) }
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
+            put(MediaStore.Downloads.MIME_TYPE, finalMime)
+            put(
+                MediaStore.Downloads.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS
+            )
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(collection, values)
+            ?: throw IllegalStateException("MediaStore insert")
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                writeDownloadBody(out, headBytes, input)
+            } ?: throw IllegalStateException("openOutputStream null")
+            val done = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, done, null, null)
+        } catch (e: Exception) {
+            try {
+                contentResolver.delete(uri, null, null)
+            } catch (ignored: Exception) {
+                // Partial cleanup is best-effort.
+            }
+            throw e
+        }
+        val actualName = queryDisplayName(uri) ?: uniqueName
+        return SavedDownload(
+            actualName,
+            s("folder Downloads", "the Downloads folder")
+        )
+    }
+
+    private fun saveToCustomFolder(
+        treeUri: String,
+        finalName: String,
+        finalMime: String,
+        headBytes: ByteArray,
+        input: InputStream
+    ): SavedDownload {
+        val tree = Uri.parse(treeUri)
+        val parentDoc = DocumentsContract.buildDocumentUriUsingTree(
+            tree, DocumentsContract.getTreeDocumentId(tree)
+        )
+        fun exists(name: String): Boolean {
+            val childrenUri = DocumentsContract
+                .buildChildDocumentsUriUsingTree(
+                    tree, DocumentsContract.getTreeDocumentId(tree)
+                )
+            contentResolver.query(
+                childrenUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null, null, null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(0) == name) return true
+                }
+            }
+            return false
+        }
+        val uniqueName = uniqueDownloadName(finalName) { exists(it) }
+        val target = DocumentsContract.createDocument(
+            contentResolver, parentDoc, finalMime, uniqueName
+        ) ?: throw IllegalStateException("createDocument null")
+        try {
+            contentResolver.openOutputStream(target)?.use { out ->
+                writeDownloadBody(out, headBytes, input)
+            } ?: throw IllegalStateException("openOutputStream null")
+        } catch (e: Exception) {
+            try {
+                DocumentsContract.deleteDocument(contentResolver, target)
+            } catch (ignored: Exception) {
+                // Partial cleanup is best-effort.
+            }
+            throw e
+        }
+        val actualName = queryDisplayName(target) ?: uniqueName
+        return SavedDownload(
+            actualName,
+            s("folder custom pilihanmu", "your custom folder")
+        )
+    }
+
+    /** Android 8/9: no MediaStore Downloads; app external folder. */
+    private fun saveToLegacyDownloads(
+        finalName: String,
+        headBytes: ByteArray,
+        input: InputStream
+    ): SavedDownload {
+        val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: filesDir
+        dir.mkdirs()
+        val uniqueName = uniqueDownloadName(finalName) {
+            File(dir, it).exists()
+        }
+        val file = File(dir, uniqueName)
+        try {
+            FileOutputStream(file).use { out ->
+                writeDownloadBody(out, headBytes, input)
+            }
+        } catch (e: Exception) {
+            file.delete()
+            throw e
+        }
+        return SavedDownload(uniqueName, dir.absolutePath)
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        contentResolver.query(
+            uri,
+            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+            null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * HTTP download inside the app, so traffic follows the app VPN
+     * tunnel (fail-closed included) instead of escaping through
+     * DownloadManager. Redirects are followed manually (max 5) and
+     * the session cookie only goes to the original host or muse.ai,
+     * never to a redirect CDN.
+     */
+    private fun downloadHttpToFolder(
         accountId: String,
         url: String,
         userAgent: String?,
-        mimetype: String?,
-        fileName: String,
-        treeUri: String
-    ) {
-        toast(
-            s(
-                "Mengunduh $fileName ke folder custom…",
-                "Downloading $fileName to the custom folder…"
-            )
-        )
-        io.execute {
+        suggested: String?,
+        mime: String?
+    ): SavedDownload {
+        var currentUrl = url
+        var redirects = 0
+        while (true) {
+            val connection = (java.net.URL(currentUrl).openConnection()
+                as java.net.HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 120_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", userAgent ?: "")
+                val host = java.net.URL(currentUrl).host
+                val originalHost = java.net.URL(url).host
+                if (host == originalHost || isAutofillHost(host)) {
+                    val cookies = cookieHeader(accountId, currentUrl)
+                    if (cookies != null) {
+                        setRequestProperty("Cookie", cookies)
+                    }
+                }
+            }
             try {
-                val tree = Uri.parse(treeUri)
-                val parentDoc = DocumentsContract.buildDocumentUriUsingTree(
-                    tree, DocumentsContract.getTreeDocumentId(tree)
+                val code = connection.responseCode
+                if (code in 300..399) {
+                    val location = connection.getHeaderField("Location")
+                    if (location.isNullOrEmpty() || redirects >= 5) {
+                        throw IllegalStateException("HTTP $code")
+                    }
+                    currentUrl = java.net.URL(
+                        java.net.URL(currentUrl), location
+                    ).toString()
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) {
+                    throw IllegalStateException("HTTP $code")
+                }
+                val headerName = contentDispositionFileName(
+                    connection.getHeaderField("Content-Disposition")
                 )
-                val target = DocumentsContract.createDocument(
-                    contentResolver, parentDoc,
-                    mimetype?.takeIf { it.contains('/') }
-                        ?: "application/octet-stream",
-                    fileName
-                ) ?: throw IllegalStateException("createDocument null")
-                // Redirect diikuti manual (maks 5): cookie sesi hanya
-                // dikirim ke host muse.ai atau host asal yang sama,
-                // tidak pernah bocor ke CDN/host redirect lain.
-                var currentUrl = url
-                var redirects = 0
-                while (true) {
-                    val connection = (java.net.URL(currentUrl).openConnection()
-                        as java.net.HttpURLConnection).apply {
-                        connectTimeout = 15_000
-                        readTimeout = 60_000
-                        instanceFollowRedirects = false
-                        setRequestProperty("User-Agent", userAgent ?: "")
-                        val host = java.net.URL(currentUrl).host
-                        val originalHost = java.net.URL(url).host
-                        if (host == originalHost || isAutofillHost(host)) {
-                            val cookies = cookieHeader(accountId, currentUrl)
-                            if (cookies != null) {
-                                setRequestProperty("Cookie", cookies)
-                            }
-                        }
-                    }
-                    try {
-                        val code = connection.responseCode
-                        if (code in 300..399) {
-                            val location = connection
-                                .getHeaderField("Location")
-                            if (location.isNullOrEmpty() || redirects >= 5) {
-                                throw IllegalStateException("HTTP $code")
-                            }
-                            currentUrl = java.net.URL(
-                                java.net.URL(currentUrl), location
-                            ).toString()
-                            redirects++
-                            continue
-                        }
-                        if (code !in 200..299) {
-                            throw IllegalStateException("HTTP $code")
-                        }
-                        connection.inputStream.use { input ->
-                            contentResolver.openOutputStream(target)?.use { out ->
-                                input.copyTo(out)
-                            } ?: throw IllegalStateException(
-                                "openOutputStream null"
-                            )
-                        }
-                        break
-                    } finally {
-                        connection.disconnect()
-                    }
-                }
-                AppLog.log("download_done custom")
-                EventNotifications.notifyDownloadDone(this, store, fileName)
-                runOnUiThread {
-                    toast(
-                        s(
-                            "Download selesai: $fileName",
-                            "Download finished: $fileName"
-                        )
-                    )
-                }
-            } catch (e: Exception) {
-                AppLog.log("download_failed custom")
-                runOnUiThread {
-                    errorDialog(
-                        s("Download gagal", "Download failed"),
-                        s(
-                            "Tidak bisa mengunduh ke folder custom: " +
-                                (e.message ?: "alasan tidak dikenal") +
-                                ". Periksa folder di ☰, lalu Pengaturan, lalu Folder unduhan, atau " +
-                                "kembali ke folder Downloads.",
-                            "Could not download to the custom folder: " +
-                                localizeErrorMessage(e.message, uiLang) +
-                                ". Check the folder in Settings, then Download folder, or " +
-                                "switch back to the Downloads folder."
-                        )
-                    )
-                }
+                val headerMime = connection.contentType ?: mime
+                return saveDownloadStream(
+                    headerName ?: suggested, headerMime
+                ) { connection.inputStream }
+            } finally {
+                connection.disconnect()
             }
         }
     }
@@ -4658,6 +5142,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val MAX_DOWNLOAD_BYTES = 1024L * 1024 * 1024
+
         private const val HOME_URL = "https://muse.ai"
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val MONITOR_INTERVAL_MS = 20_000L

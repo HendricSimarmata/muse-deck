@@ -403,6 +403,28 @@ fn sniff(head: &[u8]) -> Option<Kind> {
     if starts(b"BM") && head.len() >= 26 && head[6..10] == [0, 0, 0, 0] {
         return Some(kind("bmp", "image", &[]));
     }
+    // Text formats with an unambiguous opener: HTML artifacts and
+    // JSON exports. Plain text/CSV have no magic; their suggested
+    // extension is kept instead of guessing.
+    let text = head
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &head[i..])
+        .unwrap_or(&[]);
+    let lower: Vec<u8> = text.iter().take(15).map(|b| b.to_ascii_lowercase()).collect();
+    if lower.starts_with(b"<!doctype html") || lower.starts_with(b"<html") {
+        return Some(kind("html", "document", &["htm"]));
+    }
+    if text.starts_with(b"{") || text.starts_with(b"[") {
+        // Only call it JSON when the head also closes like JSON or
+        // carries a quoted key; a lone brace in prose stays unknown.
+        if head.windows(2).any(|w| w == b"\":" || w == b"\",")
+            || head.contains(&b'}')
+            || head.contains(&b']')
+        {
+            return Some(kind("json", "document", &[]));
+        }
+    }
     None
 }
 
@@ -602,6 +624,47 @@ mod tests {
 
         assert!(discard_partial(&renamed2));
         assert!(!renamed2.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_matrix_every_file_kind() {
+        // Every kind Muse can hand back: photo, video, document,
+        // archive, audio, text, data, HTML artifact. A generic
+        // engine name must end with the right extension; a
+        // meaningful name keeps its stem.
+        let dir = std::env::temp_dir()
+            .join(format!("muse-deck-dl-matrix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("download.bin", &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A], "png"),
+            ("download.bin", &[0xFF, 0xD8, 0xFF, 0xE0], "jpg"),
+            ("download.bin", b"\x00\x00\x00\x18ftypisom", "mp4"),
+            ("download.bin", b"%PDF-1.7 body", "pdf"),
+            ("download.bin", &[b'P', b'K', 0x03, 0x04, 1, 2], "zip"),
+            ("download.bin", b"RIFF\x24\x00\x00\x00WAVEfmt ", "wav"),
+            ("download.bin", b"ID3\x04\x00audio", "mp3"),
+            ("notes.txt", b"plain notes", "txt"),
+            ("data.json", b"{\"a\": 1}", "json"),
+            ("download.bin", b"{\"a\": 1}", "json"),
+            ("table.csv", b"a,b\n1,2\n", "csv"),
+            ("artifact.html", b"<!doctype html><html></html>", "html"),
+            ("download.bin", b"<!doctype html><html></html>", "html"),
+        ];
+        for (name, bytes, ext) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let renamed = finalize(&path);
+            assert_eq!(
+                renamed.extension().and_then(|e| e.to_str()),
+                Some(*ext),
+                "{name} should become .{ext}, got {renamed:?}"
+            );
+            assert!(renamed.exists());
+            assert_eq!(std::fs::read(&renamed).unwrap(), *bytes);
+            std::fs::remove_file(&renamed).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

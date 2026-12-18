@@ -1,0 +1,119 @@
+package com.musedeck.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class DownloadFilesTest {
+    private val png = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3
+    )
+    private val jpg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+    private val mp4 = "....ftypisom....".toByteArray(Charsets.US_ASCII)
+    private val ts = "20261218-221500"
+
+    @Test
+    fun meaningfulNameKeptWithSniffedExtension() {
+        assertEquals(
+            "sunset over the bay.png",
+            finalDownloadName("sunset over the bay.bin", "image/png", png, ts)
+        )
+        assertEquals(
+            "holiday.jpeg",
+            finalDownloadName("holiday.jpeg", null, jpg, ts)
+        )
+        assertEquals(
+            "clip.mp4",
+            finalDownloadName("clip", "video/mp4", mp4, ts)
+        )
+    }
+
+    @Test
+    fun genericNamesNeverBecomeDownloadBin() {
+        assertEquals(
+            "muse-image-$ts.png",
+            finalDownloadName("download.bin", "image/png", png, ts)
+        )
+        assertEquals(
+            "muse-video-$ts.mp4",
+            finalDownloadName("download", null, mp4, ts)
+        )
+        assertEquals(
+            "muse-image-$ts.jpg",
+            finalDownloadName(null, "image/jpeg", jpg, ts)
+        )
+        assertEquals(
+            "muse-download-$ts.bin",
+            finalDownloadName("download.bin", null, byteArrayOf(1, 2, 3), ts)
+        )
+    }
+
+    @Test
+    fun contentDispositionParsing() {
+        assertEquals(
+            "laporan akhir.pdf",
+            contentDispositionFileName(
+                "attachment; filename=\"laporan akhir.pdf\""
+            )
+        )
+        assertEquals(
+            "foto é.png",
+            contentDispositionFileName(
+                "attachment; filename*=UTF-8''foto%20%C3%A9.png"
+            )
+        )
+        assertNull(contentDispositionFileName("attachment"))
+        assertNull(contentDispositionFileName(null))
+    }
+
+    @Test
+    fun uniqueNameNeverOverwrites() {
+        val taken = setOf("photo.png", "photo (1).png")
+        assertEquals(
+            "photo (2).png",
+            uniqueDownloadName("photo.png") { it in taken }
+        )
+        assertEquals(
+            "video.mp4",
+            uniqueDownloadName("video.mp4") { false }
+        )
+    }
+
+    @Test
+    fun everyFileKindGetsRightExtension() {
+        val cases = listOf(
+            Triple("download.bin", "%PDF-1.7".toByteArray(), "muse-document-$ts.pdf"),
+            Triple("download.bin", byteArrayOf(0x50, 0x4B, 0x03, 0x04), "muse-archive-$ts.zip"),
+            Triple(
+                "download.bin",
+                "RIFF....WAVEfmt ".toByteArray(Charsets.US_ASCII),
+                "muse-audio-$ts.wav"
+            ),
+            Triple("notes.txt", "plain".toByteArray(), "notes.txt"),
+            Triple("data.json", "{\"a\":1}".toByteArray(), "data.json"),
+            Triple("download.bin", "{\"a\":1}".toByteArray(), "muse-document-$ts.json"),
+            Triple("table.csv", "a,b".toByteArray(), "table.csv"),
+            Triple(
+                "artifact.html",
+                "<!doctype html><html>".toByteArray(),
+                "artifact.html"
+            ),
+            Triple(
+                "download.bin",
+                "<!doctype html><html>".toByteArray(),
+                "muse-document-$ts.html"
+            )
+        )
+        for ((name, bytes, expected) in cases) {
+            assertEquals(expected, finalDownloadName(name, null, bytes, ts))
+        }
+    }
+
+    @Test
+    fun sniffKinds() {
+        assertEquals("png", sniffDownload(png)?.ext)
+        assertEquals("jpg", sniffDownload(jpg)?.ext)
+        assertEquals("mp4", sniffDownload(mp4)?.ext)
+        assertNull(sniffDownload(byteArrayOf(9, 9, 9)))
+    }
+}

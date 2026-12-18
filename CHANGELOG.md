@@ -29,6 +29,17 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   opening the drawer on the steps that live there — with large
   Next/Back/Skip buttons. Replay it anytime from
   ☰ → Settings → Replay the tour.
+- **Android media downloads fixed.** blob:/data: downloads
+  (previously refused on Android) and HTTP downloads now save
+  inside the app to the Downloads folder or the custom folder:
+  meaningful names kept, generic names become dated
+  `muse-image-…​.png` / `muse-video-…​.mp4`, extensions fixed
+  from magic bytes, collisions never overwrite, partial files
+  are deleted on failure, and the toast/notification name the
+  file and its location. HTTP downloads follow the VPN tunnel
+  (fail-closed) instead of escaping through DownloadManager.
+  Emulator-verified with real PNG/JPG/MP4/artifact files
+  (name, size, magic bytes).
 - All previous Android features kept: fail-closed VPN,
   .conf import, privacy isolation, leak test, cookie/e-mail
   per account, notifications, downloads, update check,

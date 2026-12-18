@@ -141,7 +141,10 @@ real buttons step by step.
   WireGuard stays the simple default.
 - **Comforts** — sleep accounts to save RAM, sign-in e-mail
   autofill (never a stored password), optional session-cookie
-  import, custom download folder, notifications for app events
+  import, media downloads that keep their real name and
+  extension (photos/videos/artifacts, never `download.bin`,
+  never silently overwriting), custom download folder,
+  notifications for app events
   (never chat content), encrypted backup, optional app lock,
   tray + VPN hotkey, update check with **Skip this version**,
   built-in leak test, dark/light themes.

@@ -219,8 +219,15 @@ def scroll_drawer_until(desc=None, text=None, contains=None, tries=14):
             node = find(xml, text=text)
         if node is not None and bounds_center(node)[1] <= 1750:
             return node
-        adb("shell", "input", "swipe", "300", "1400", "300", "600", "300")
+        size = adb("shell", "wm", "size")
+        m = re.search(r"(\d+)x(\d+)", size)
+        height = int(m.group(2)) if m else 1920
+        y1 = int(height * 0.73)
+        y2 = int(height * 0.31)
+        adb("shell", "input", "swipe", "300", str(y1), "300",
+            str(y2), "350")
         time.sleep(1.0)
+    screenshot("FAIL-scroll-drawer")
     raise AssertionError(f"target drawer tidak terjangkau: {desc or text or contains}")
 
 
@@ -1001,12 +1008,66 @@ def main():
         f"permission query artifact aneh: {result}"
     print(f"[ok] artifact render/tombol/permission/route: {result}",
           flush=True)
-    # Klik download di halaman memicu DownloadListener + enqueue
-    # DownloadManager (penanda native debug). File dari server uji
-    # bisa 401, jadi yang diasersi jalurnya, bukan isi file.
     wait_for("download artifact dimulai",
              contains="download-started:artifact-download.txt", timeout=20)
-    print("[ok] artifact download listener + DownloadManager jalan",
+    print("[ok] artifact download listener jalan", flush=True)
+    # Download media fatal: file NYATA di folder Downloads dengan
+    # nama+ekstensi benar, magic bytes cocok, duplikat tidak menimpa,
+    # nama generik tidak jadi download.bin.
+    expected_media = {
+        "artifact-download.txt": b"artifact",
+        "muse-test-photo.png": b"\x89PNG",
+        "muse-test-photo (1).png": b"\x89PNG",
+        "muse-test-photo.jpg": b"\xff\xd8\xff",
+        "muse-test-video.mp4": b"ftyp",
+        "muse-test-doc.pdf": b"%PDF-",
+        "muse-test-archive.zip": b"PK\x03\x04",
+        "muse-test-audio.wav": b"RIFF",
+        "muse-test-notes.txt": b"catatan",
+        "muse-test-data.json": b'{"muse"',
+        "muse-test-table.csv": b"nama,nilai",
+        "muse-test-artifact.html": b"<!doctype html>",
+    }
+    deadline = time.time() + 90
+    listing = ""
+    while time.time() < deadline:
+        listing = adb("shell", "ls", "/sdcard/Download")
+        names = set(listing.splitlines())
+        generic = [n for n in names
+                   if n.startswith("muse-image-") and n.endswith(".png")]
+        if all(name in names for name in expected_media) and generic:
+            break
+        time.sleep(3)
+    names = set(listing.splitlines())
+    assert "download.bin" not in names, \
+        f"download.bin muncul di Downloads: {sorted(names)}"
+    generic = sorted(n for n in names
+                     if n.startswith("muse-image-")
+                     and n.endswith(".png"))
+    assert generic, f"nama generik tidak jadi muse-image-*.png: {sorted(names)}"
+    expected_media[generic[0]] = b"\x89PNG"
+    dl_dir = os.path.join(OUT, "downloads")
+    os.makedirs(dl_dir, exist_ok=True)
+    for name, magic in sorted(expected_media.items()):
+        assert name in names, \
+            f"file download {name} tidak ada: {sorted(names)}"
+        local = os.path.join(dl_dir, name)
+        adb("pull", f"/sdcard/Download/{name}", local)
+        with open(local, "rb") as fh:
+            head = fh.read(16)
+        size = os.path.getsize(local)
+        assert size > 0, f"{name} kosong"
+        if name.endswith(".mp4"):
+            assert head[4:8] == magic, f"{name} magic salah: {head!r}"
+        else:
+            assert head.startswith(magic), \
+                f"{name} magic salah: {head!r}"
+        print(f"[ok] download {name}: {size} byte, "
+              f"magic={head[:8].hex()}", flush=True)
+    screenshot("download-media-selesai")
+    print("[ok] download matriks PNG/JPG/MP4/PDF/ZIP/WAV/TXT/"
+          "JSON/CSV/HTML-artifact terbukti di "
+          "folder Downloads, tanpa download.bin, tanpa overwrite",
           flush=True)
 
     tap_account_row("Akun 1")
@@ -1231,7 +1292,8 @@ def main():
     screenshot("drawer-landscape")
     close_drawer()
     adb("shell", "settings", "put", "system", "user_rotation", "0")
-    adb("shell", "settings", "put", "system", "accelerometer_rotation", "1")
+    # Tetap kunci portrait: sensor emulator bisa memutar balik ke
+    # landscape dan mengacaukan koordinat scroll berikutnya.
     time.sleep(3)
     wait_for("kembali portrait", text="\u2630")
     print("[ok] rotasi landscape + drawer, kembali portrait", flush=True)
