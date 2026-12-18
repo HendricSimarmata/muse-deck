@@ -161,7 +161,7 @@ def dismiss_anr(xml):
     return False
 
 
-def wait_for(desc, timeout=30, **kwargs):
+def wait_for(label, timeout=30, **kwargs):
     deadline = time.time() + timeout
     anr_extensions = 0
     last_xml = ""
@@ -175,11 +175,11 @@ def wait_for(desc, timeout=30, **kwargs):
             continue
         node = find(last_xml, **kwargs)
         if node is not None:
-            print(f"[ok] ketemu: {desc}", flush=True)
+            print(f"[ok] ketemu: {label}", flush=True)
             return node, last_xml
         time.sleep(1.5)
-    save_debug(desc)
-    raise AssertionError(f"timeout menunggu: {desc} ({kwargs})")
+    save_debug(label)
+    raise AssertionError(f"timeout menunggu: {label} ({kwargs})")
 
 
 def save_debug(tag):
