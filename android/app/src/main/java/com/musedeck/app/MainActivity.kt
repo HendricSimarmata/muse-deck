@@ -4419,6 +4419,7 @@ class MainActivity : AppCompatActivity() {
         out.flush()
     }
 
+    @androidx.annotation.RequiresApi(29)
     private fun saveToMediaStoreDownloads(
         finalName: String,
         finalMime: String,
