@@ -116,6 +116,10 @@ mod tests {
             name: "Work".into(),
             profile_id: "11111111-1111-4111-8111-111111111111".into(),
             last_url: None,
+            email: None,
+            email_autofill: true,
+            last_active_at: None,
+            sleeping: false,
         });
         state.profiles.push(VpnProfileMeta {
             id: "p1".into(),

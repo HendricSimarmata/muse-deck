@@ -3,6 +3,46 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.1.8
+
+- **New (optional): VLESS/VMess and SSH routes** under Internet
+  route → Other route options, collapsed by default so the
+  WireGuard VPN stays the clear default. Paste a `vless://` /
+  `vmess://` link (TCP/WebSocket + TLS, REALITY, or no TLS; other
+  transports refused with a plain-language EN/ID message) run by the
+  bundled Xray core (pinned v26.11.9, SHA-256-verified; installer
+  grows by tens of MB), or tunnel through your own VPS over SSH
+  (password or key file, host-key fingerprint trust-on-first-use,
+  changed key blocks with a warning). Links/logins are stored
+  encrypted in the vault; both routes use the existing forwarder,
+  so fail-closed IP proof, isolation, and the leak test apply
+  unchanged.
+- **Accounts**: sleep/wake per account (webview closed, RAM freed,
+  login kept in profile, wake in one click through the same
+  route/isolation, persisted across restarts), small Signed in /
+  Not signed in / Not opened yet status per account, list/grid
+  layout (persisted), tidy-up view
+  (possible duplicates, may-need-sign-in guess, confirmed clear
+  profile data; no quota numbers — no stable supported source, so
+  session status + last active instead), per-account sign-in e-mail
+  autofill (e-mail field only, no Muse password ever stored),
+  optional per-account session-cookie import (encrypted, injected
+  only into that account, deletable; muse.ai cookies only),
+  Ctrl+1…9 / Ctrl+Tab account switching.
+- **App**: update card with Download / Later / Skip this version
+  (persisted), custom download folder, system notifications +
+  optional sound for app events (route drop/reconnect, update,
+  download finished), startup failures written to
+  `startup-error.txt` in the data folder with the UI pointing at
+  it. Tour gained an optional-routes step.
+- **Docs/scripts**: one-command relay installer for your own Linux
+  VPS (`scripts/relay/install-relay.sh`, WireGuard and/or VLESS,
+  dry-run + clean uninstall) with EN/ID guides, plus an EN/ID guide
+  for running a relay inside an agent container — including when
+  that honestly cannot work. README gained a numbered step-by-step
+  guide (EN + Bahasa Indonesia) and FAQ entries for the new
+  options.
+
 ## v0.1.7
 
 - **Fixed: Windows installer failed over a running copy** with "Error

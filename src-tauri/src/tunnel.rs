@@ -1,10 +1,13 @@
-//! wireproxy sidecar management.
+//! Sidecar tunnel engines: wireproxy (WireGuard, the default route)
+//! and Xray (optional VLESS/VMess route), plus the `Engine` enum the
+//! route state machine holds regardless of which one is running.
 //!
 //! wireproxy is a userspace WireGuard client that exposes the tunnel as a
-//! SOCKS5 proxy on localhost. The binary is pinned and SHA-256 verified at
-//! fetch time (`scripts/fetch-wireproxy.mjs`), bundled as a Tauri sidecar,
-//! and never committed to git. The runtime config contains the private
-//! key, so it is written with restricted permissions and deleted on stop.
+//! SOCKS5 proxy on localhost. Both binaries are pinned and SHA-256
+//! verified at fetch time (`scripts/fetch-wireproxy.mjs`,
+//! `scripts/fetch-xray.mjs`), bundled as Tauri sidecars, and never
+//! committed to git. Runtime configs contain credentials, so they are
+//! written with restricted permissions and deleted on stop.
 
 use std::io::Read;
 use std::net::TcpListener;
@@ -96,37 +99,40 @@ fn free_port() -> Result<u16, String> {
     Ok(port)
 }
 
-/// Locate the bundled wireproxy binary across dev and packaged layouts.
-pub fn wireproxy_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+/// Locate a bundled sidecar binary across dev and packaged layouts.
+/// `name` is "wireproxy" or "xray"; `MUSE_DECK_<NAME>` may point at a
+/// local build for smoke tests.
+pub fn sidecar_path(app: &tauri::AppHandle, name: &str) -> Result<PathBuf, String> {
     use tauri::Manager;
-    if let Ok(from_env) = std::env::var("MUSE_DECK_WIREPROXY") {
+    let env_key = format!("MUSE_DECK_{}", name.to_ascii_uppercase());
+    if let Ok(from_env) = std::env::var(&env_key) {
         let p = PathBuf::from(from_env);
         if p.exists() {
             return Ok(p);
         }
     }
     let exe_name = if cfg!(windows) {
-        "wireproxy.exe"
+        format!("{name}.exe")
     } else {
-        "wireproxy"
+        name.to_string()
     };
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(exe_name));
-            candidates.push(dir.join("binaries").join(exe_name));
+            candidates.push(dir.join(&exe_name));
+            candidates.push(dir.join("binaries").join(&exe_name));
         }
     }
     if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(resource_dir.join(exe_name));
-        candidates.push(resource_dir.join("binaries").join(exe_name));
+        candidates.push(resource_dir.join(&exe_name));
+        candidates.push(resource_dir.join("binaries").join(&exe_name));
     }
     // Dev layout: src-tauri/binaries/wireproxy-<target-triple>[.exe]
     let triple = env!("MUSE_DECK_TARGET_TRIPLE");
     let dev_name = if cfg!(windows) {
-        format!("wireproxy-{triple}.exe")
+        format!("{name}-{triple}.exe")
     } else {
-        format!("wireproxy-{triple}")
+        format!("{name}-{triple}")
     };
     candidates.push(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -138,10 +144,13 @@ pub fn wireproxy_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
             return Ok(candidate.clone());
         }
     }
-    Err(
-        "The bundled VPN engine (wireproxy) was not found. Reinstall Muse Deck, or run `npm run fetch:wireproxy` in a source checkout."
-            .to_string(),
-    )
+    Err(format!(
+        "The bundled route engine ({name}) was not found. Reinstall Muse Deck, or run `npm run fetch:{name}` in a source checkout."
+    ))
+}
+
+pub fn wireproxy_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    sidecar_path(app, "wireproxy")
 }
 
 impl Tunnel {
@@ -283,6 +292,150 @@ pub fn pick_socks_port() -> Result<u16, String> {
     free_port()
 }
 
+/// Xray core sidecar for the optional VLESS/VMess route. Same
+/// lifetime rules as wireproxy: kill-on-close job on Windows, config
+/// (which contains the link UUID) restricted and deleted on stop.
+pub struct XrayTunnel {
+    child: Child,
+    #[allow(dead_code)] // kept for diagnostics
+    pub socks_port: u16,
+    config_path: PathBuf,
+    #[cfg(windows)]
+    job: Option<JobHandle>,
+}
+
+impl XrayTunnel {
+    /// Start Xray with the generated JSON config and wait until its
+    /// loopback SOCKS5 inbound accepts connections. That only proves
+    /// the core is up; the caller still proves the public IP changed
+    /// through it before unblocking account traffic.
+    pub fn start(
+        app: &tauri::AppHandle,
+        runtime_dir: &Path,
+        config_json: &str,
+        socks_port: u16,
+    ) -> Result<XrayTunnel, String> {
+        let binary = sidecar_path(app, "xray")?;
+        std::fs::create_dir_all(runtime_dir).map_err(|e| e.to_string())?;
+        let config_path = runtime_dir.join("xray.json");
+        std::fs::write(&config_path, config_json).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        }
+        let mut command = Command::new(&binary);
+        command
+            .arg("run")
+            .arg("-c")
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("Could not start the Xray engine: {e}"))?;
+        #[cfg(windows)]
+        let job = assign_kill_on_close(&child);
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                let _ = std::fs::remove_file(&config_path);
+                return Err(format!(
+                    "The Xray engine stopped immediately ({status}). {}",
+                    first_line(&stderr)
+                ));
+            }
+            if std::net::TcpStream::connect(("127.0.0.1", socks_port)).is_ok() {
+                return Ok(XrayTunnel {
+                    child,
+                    socks_port,
+                    config_path,
+                    #[cfg(windows)]
+                    job,
+                });
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&config_path);
+                return Err(
+                    "The Xray engine did not come up within 15 seconds. Check the link and try again."
+                        .to_string(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn process_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        #[cfg(windows)]
+        drop(self.job.take());
+        let _ = std::fs::remove_file(&self.config_path);
+    }
+}
+
+impl Drop for XrayTunnel {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Whichever route engine is currently running. The route machine,
+/// monitor, and fail-closed logic treat them uniformly; only
+/// wireproxy has an ICMP pong signal, the others rely on process
+/// exit + periodic exit-IP re-verification.
+pub enum Engine {
+    Wireproxy(Tunnel),
+    Xray(XrayTunnel),
+    Ssh(crate::sshroute::SshTunnel),
+}
+
+impl Engine {
+    pub fn stop(&mut self) {
+        match self {
+            Engine::Wireproxy(tunnel) => tunnel.stop(),
+            Engine::Xray(tunnel) => tunnel.stop(),
+            Engine::Ssh(tunnel) => tunnel.stop(),
+        }
+    }
+
+    pub fn process_exited(&mut self) -> bool {
+        match self {
+            Engine::Wireproxy(tunnel) => tunnel.process_exited(),
+            Engine::Xray(tunnel) => tunnel.process_exited(),
+            Engine::Ssh(tunnel) => tunnel.process_exited(),
+        }
+    }
+
+    pub fn pong_ready(&self) -> bool {
+        match self {
+            Engine::Wireproxy(tunnel) => tunnel.pong_ready(),
+            // No ICMP signal exists for these engines; "ready" here
+            // means "no suspicion", and the periodic exit-IP probe
+            // remains the cross-check.
+            Engine::Xray(_) | Engine::Ssh(_) => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The NSIS hooks are the only thing standing between an upgrade
@@ -300,6 +453,7 @@ mod tests {
         // Both binaries that can hold install files open.
         assert!(hooks.contains("muse-deck.exe"));
         assert!(hooks.contains("wireproxy.exe"));
+        assert!(hooks.contains("xray.exe"));
         // Scoped to the install folder: another app's wireproxy
         // must never be killed.
         assert!(hooks.contains("StartsWith($$dir"));

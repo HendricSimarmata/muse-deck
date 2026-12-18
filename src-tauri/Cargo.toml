@@ -1,6 +1,6 @@
 [package]
 name = "muse-deck"
-version = "0.1.7"
+version = "0.1.8"
 description = "Many Muse accounts in one lightweight window, with a one-click built-in VPN."
 authors = ["Muse Deck contributors"]
 edition = "2021"
@@ -20,6 +20,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
 argon2 = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,6 +37,13 @@ rand = "0.9"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 ureq = { version = "2", features = ["socks-proxy", "tls"] }
 url = "2"
+# SSH tunnel route (optional alternative to WireGuard). Feature flags
+# are load-bearing (see AGENTS.md): "ring" is the crypto backend —
+# the default aws-lc-rs needs a C toolchain/CMake on every CI runner.
+# The cipher/kex/key features cover what current OpenSSH servers
+# offer; dropping one silently breaks logins against some VPS images.
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri = { version = "2", features = ["macos-proxy"] }

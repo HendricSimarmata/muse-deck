@@ -27,7 +27,7 @@
   FileWrite $0 "  $$found = @()$\r$\n"
   FileWrite $0 "  foreach ($$proc in Get-CimInstance Win32_Process) {$\r$\n"
   FileWrite $0 "    if (-not $$proc.ExecutablePath) { continue }$\r$\n"
-  FileWrite $0 "    if ($$proc.Name -ne 'muse-deck.exe' -and $$proc.Name -ne 'wireproxy.exe') { continue }$\r$\n"
+  FileWrite $0 "    if ($$proc.Name -ne 'muse-deck.exe' -and $$proc.Name -ne 'wireproxy.exe' -and $$proc.Name -ne 'xray.exe') { continue }$\r$\n"
   FileWrite $0 "    $$path = [IO.Path]::GetFullPath($$proc.ExecutablePath)$\r$\n"
   FileWrite $0 "    foreach ($$dir in $$dirs) {$\r$\n"
   FileWrite $0 "      if ($$path.StartsWith($$dir + '\', [StringComparison]::OrdinalIgnoreCase)) { $$found += $$proc; break }$\r$\n"

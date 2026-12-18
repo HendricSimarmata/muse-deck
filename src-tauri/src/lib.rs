@@ -1,4 +1,8 @@
+mod altroute;
+mod autofill;
 mod backup;
+mod cookie;
+mod diag;
 mod download;
 mod forwarder;
 mod ip;
@@ -7,6 +11,7 @@ mod leak;
 mod lock;
 mod media;
 mod route;
+mod sshroute;
 mod store;
 mod tunnel;
 mod update;
@@ -20,7 +25,7 @@ use route::{
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use store::{Account, Store, VpnProfileMeta, MANUAL_PASSWORD_KEY};
+use store::{Account, AltProfileMeta, Store, VpnProfileMeta, MANUAL_PASSWORD_KEY};
 use tauri::webview::{
     DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
     WebviewBuilder,
@@ -113,7 +118,7 @@ impl Default for Bounds {
 struct AppState {
     store: Mutex<Store>,
     machine: Mutex<RouteMachine>,
-    tunnel: Mutex<Option<tunnel::Tunnel>>,
+    engine: Mutex<Option<tunnel::Engine>>,
     bounds: Mutex<Bounds>,
     public_ip: Mutex<Option<String>>,
     direct_ip: Mutex<Option<String>>,
@@ -159,8 +164,20 @@ struct ProfileSnapshot {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct AccountSnapshot {
+    #[serde(flatten)]
+    account: Account,
+    has_stored_cookie: bool,
+    /// "active" | "may-need-sign-in" | "never-opened" — derived from
+    /// the last page seen. Honest session signal; no quota numbers
+    /// exist to show (no stable supported source).
+    session_status: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Snapshot {
-    accounts: Vec<Account>,
+    accounts: Vec<AccountSnapshot>,
     active_account_id: Option<String>,
     profiles: Vec<ProfileSnapshot>,
     selected_profile_id: Option<String>,
@@ -187,6 +204,15 @@ struct Snapshot {
     ui_language: Option<String>,
     tour_done: bool,
     needs_onboarding: bool,
+    alt_profiles: Vec<AltProfileMeta>,
+    account_view: String,
+    skipped_update_version: Option<String>,
+    /// Path of startup-error.txt when a previous startup failure
+    /// left one, so the UI can point at the file.
+    startup_error_file: Option<String>,
+    download_dir: Option<String>,
+    notifications_enabled: bool,
+    notification_sound: bool,
 }
 
 /// Effective isolation for the current store state (route + selected
@@ -220,7 +246,28 @@ fn snapshot(app: &AppHandle) -> Snapshot {
     let locked = *state.locked.lock().unwrap();
     let store = state.store.lock().unwrap();
     Snapshot {
-        accounts: store.state.accounts.clone(),
+        accounts: store
+            .state
+            .accounts
+            .iter()
+            .map(|account| AccountSnapshot {
+                has_stored_cookie: store.vault_entry_status(&cookie::vault_key(&account.id))
+                    == store::VaultEntryStatus::Ok,
+                session_status: match &account.last_url {
+                    None => "never-opened".to_string(),
+                    Some(url)
+                        if url.contains("/login")
+                            || url.contains("/signin")
+                            || url.contains("/sign-in")
+                            || url.contains("/auth") =>
+                    {
+                        "may-need-sign-in".to_string()
+                    }
+                    Some(_) => "active".to_string(),
+                },
+                account: account.clone(),
+            })
+            .collect(),
         active_account_id: store.state.active_account_id.clone(),
         profiles: store
             .state
@@ -256,6 +303,14 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         ui_language: store.state.ui_language.clone(),
         tour_done: store.state.tour_done,
         needs_onboarding: store.fresh_install || store.state.onboarded == Some(false),
+        alt_profiles: store.state.alt_profiles.clone(),
+        account_view: store.state.account_view.clone(),
+        skipped_update_version: store.state.skipped_update_version.clone(),
+        startup_error_file: diag::existing_startup_error(store.data_dir())
+            .map(|p| p.to_string_lossy().to_string()),
+        download_dir: store.state.download_dir.clone(),
+        notifications_enabled: store.state.notifications_enabled,
+        notification_sound: store.state.notification_sound,
     }
 }
 
@@ -268,10 +323,11 @@ fn emit_state(app: &AppHandle) {
             match snap.phase {
                 Phase::Connected => format!(
                     "Muse Deck — {} connected{}",
-                    if snap.route.kind_is_manual() {
-                        "proxy"
-                    } else {
-                        "VPN"
+                    match snap.route.kind_label() {
+                        "manual" => "proxy",
+                        "xray" => "VLESS/VMess",
+                        "ssh" => "SSH tunnel",
+                        _ => "VPN",
                     },
                     snap.public_ip
                         .as_deref()
@@ -290,6 +346,29 @@ fn emit_state(app: &AppHandle) {
 
 fn toast(app: &AppHandle, text: &str) {
     let _ = app.emit("toast", text.to_string());
+}
+
+/// System notification for app events only (route drop/reconnect,
+/// update available, download finished) — never chat content.
+/// Respects the user's toggle; the optional sound is played by the
+/// shell on the emitted event.
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let (enabled, sound) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        (
+            store.state.notifications_enabled,
+            store.state.notification_sound,
+        )
+    };
+    if !enabled {
+        return;
+    }
+    let _ = app.notification().builder().title(title).body(body).show();
+    if sound {
+        let _ = app.emit("notification-sound", ());
+    }
 }
 
 fn user_agent() -> &'static str {
@@ -484,10 +563,16 @@ fn handle_permission_request(
 fn handle_download_event(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
     match event {
         DownloadEvent::Requested { url, destination } => {
-            let dir = app
-                .path()
-                .download_dir()
-                .unwrap_or_else(|_| std::env::temp_dir());
+            let custom = {
+                let state = app.state::<AppState>();
+                let store = state.store.lock().unwrap();
+                store.state.download_dir.clone()
+            };
+            let dir = custom
+                .map(std::path::PathBuf::from)
+                .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+                .or_else(|| app.path().download_dir().ok())
+                .unwrap_or_else(std::env::temp_dir);
             let suggested = destination
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -500,6 +585,14 @@ fn handle_download_event(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
                 (true, Some(path)) => {
                     let final_path = download::finalize(&path);
                     toast(app, &format!("Downloaded to {}", final_path.display()));
+                    notify(
+                        app,
+                        "Muse Deck — download finished",
+                        &final_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "File".to_string()),
+                    );
                 }
                 (false, Some(path)) if download::discard_partial(&path) => {
                     toast(app, "Download failed — partial file removed.");
@@ -533,6 +626,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .unwrap_or_else(|| Url::parse(&home_url()).unwrap());
 
     let account_id = account.id.clone();
+    let app_nav = app.clone();
     let app_popup = app.clone();
     let app_download = app.clone();
     let app_load = app.clone();
@@ -541,7 +635,11 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     let (init_script, zoom) = {
         let store = state.store.lock().unwrap();
         (
-            isolation::init_script(&current_effective_for(&store, &account.id)),
+            format!(
+                "{}{}",
+                isolation::init_script(&current_effective_for(&store, &account.id)),
+                autofill::init_script(account.email.as_deref(), account.email_autofill)
+            ),
             store.state.zoom,
         )
     };
@@ -550,6 +648,43 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .initialization_script(init_script)
         .zoom_hotkeys_enabled(true)
         .on_navigation(move |url| {
+            // Account-switch signal from the init script
+            // (Ctrl+1..9 / Ctrl+Tab inside the page): intercept,
+            // deny the navigation, switch in the shell instead.
+            if let Some(target) = url.path().strip_prefix("/__muse-deck-switch/") {
+                let target = target.to_string();
+                let app_switch = app_nav.clone();
+                tauri::async_runtime::spawn(async move {
+                    let next_id = {
+                        let state = app_switch.state::<AppState>();
+                        let store = state.store.lock().unwrap();
+                        let accounts = &store.state.accounts;
+                        if accounts.is_empty() {
+                            None
+                        } else if let Ok(n) = target.parse::<usize>() {
+                            accounts.get(n.saturating_sub(1)).map(|a| a.id.clone())
+                        } else {
+                            let current = store
+                                .state
+                                .active_account_id
+                                .as_ref()
+                                .and_then(|id| accounts.iter().position(|a| &a.id == id))
+                                .unwrap_or(0);
+                            let len = accounts.len();
+                            let index = if target == "prev" {
+                                (current + len - 1) % len
+                            } else {
+                                (current + 1) % len
+                            };
+                            accounts.get(index).map(|a| a.id.clone())
+                        }
+                    };
+                    if let Some(next_id) = next_id {
+                        let _ = switch_account(app_switch, next_id).await;
+                    }
+                });
+                return false;
+            }
             if navigation_allowed(url) {
                 true
             } else {
@@ -583,7 +718,14 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             let popup_init = {
                 let state = app_popup.state::<AppState>();
                 let store = state.store.lock().unwrap();
-                isolation::init_script(&current_effective_for(&store, &popup_account.id))
+                format!(
+                    "{}{}",
+                    isolation::init_script(&current_effective_for(&store, &popup_account.id)),
+                    autofill::init_script(
+                        popup_account.email.as_deref(),
+                        popup_account.email_autofill
+                    )
+                )
             };
             let mut window_builder = tauri::WebviewWindowBuilder::new(
                 &app_popup,
@@ -693,6 +835,11 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     }
                 }
                 drop(store);
+                // Re-assert the live autofill value after every
+                // load: the init script's baked seed can be stale
+                // (webviews outlive e-mail changes), and this eval
+                // is what makes save -> reload -> filled reliable.
+                refresh_autofill(&app_load);
                 emit_state(&app_load);
             }
         });
@@ -746,6 +893,9 @@ fn ensure_account_webviews(app: &AppHandle) -> Result<Vec<String>, String> {
     };
     let mut existing = Vec::new();
     for account in &accounts {
+        if account.sleeping {
+            continue; // no webview, no memory; profile stays on disk
+        }
         if app.get_webview(&account_label(&account.id)).is_some() {
             existing.push(account_label(&account.id));
         } else {
@@ -846,6 +996,32 @@ fn refresh_isolation(app: &AppHandle, reload: bool) {
     }
 }
 
+/// Push the current per-account e-mail autofill value into loaded
+/// pages. Same delivery as isolation: eval + the init script reads
+/// localStorage on reload; webviews are never recreated.
+fn refresh_autofill(app: &AppHandle) {
+    let scripts: Vec<(String, String)> = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.id.clone(),
+                    autofill::update_script(account.email.as_deref(), account.email_autofill),
+                )
+            })
+            .collect()
+    };
+    for (account_id, script) in &scripts {
+        if let Some(webview) = app.get_webview(&account_label(account_id)) {
+            let _ = webview.eval(script);
+        }
+    }
+}
+
 fn set_phase(app: &AppHandle, event: Event) -> Phase {
     let state = app.state::<AppState>();
     let phase = state.machine.lock().unwrap().apply(event);
@@ -855,6 +1031,50 @@ fn set_phase(app: &AppHandle, event: Event) -> Phase {
 fn set_message(app: &AppHandle, message: Option<String>) {
     let state = app.state::<AppState>();
     *state.message.lock().unwrap() = message;
+}
+
+/// App UI language for backend messages that follow it ("en" | "id").
+fn ui_lang(store: &Store) -> &'static str {
+    match store.state.ui_language.as_deref() {
+        Some("id") => "id",
+        _ => "en",
+    }
+}
+
+/// Prove a loopback SOCKS5 upstream (Xray/SSH) actually carries
+/// traffic and changed the public IP — the same fail-closed proof
+/// the WireGuard route requires before unblocking.
+fn verify_local_socks_route(
+    state: &AppState,
+    socks_port: u16,
+    what: &str,
+) -> Result<(Upstream, Option<String>), String> {
+    let proxy_url = format!("socks5://127.0.0.1:{socks_port}");
+    let route_ip = ip::probe_public_ip(Some(&proxy_url))
+        .map_err(|e| format!("The {what} is up but traffic does not flow through it yet. {e}"))?;
+    let direct_ip = state.direct_ip.lock().unwrap().clone();
+    if !route::ip_proves_route_change(direct_ip.as_deref(), &route_ip) {
+        return Err(format!(
+            "The public IP did not change ({route_ip}), so the {what} is not actually carrying traffic. Account traffic stays blocked."
+        ));
+    }
+    Ok((
+        Upstream::Socks5 {
+            host: "127.0.0.1".to_string(),
+            port: socks_port,
+            username: String::new(),
+            password: String::new(),
+        },
+        Some(route_ip),
+    ))
+}
+
+fn ensure_direct_baseline(state: &AppState) {
+    if state.direct_ip.lock().unwrap().is_none() {
+        if let Ok(direct) = ip::probe_public_ip(None) {
+            *state.direct_ip.lock().unwrap() = Some(direct);
+        }
+    }
 }
 
 /// Apply a route end to end. Runs on a blocking thread; serialized by
@@ -900,7 +1120,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
     let result: Result<(Upstream, Option<String>), String> = (|| {
         match &pref {
             RoutePref::Direct => {
-                if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
+                if let Some(mut tunnel) = state.engine.lock().unwrap().take() {
                     tunnel.stop();
                 }
                 let direct = ip::probe_public_ip(None).ok();
@@ -953,7 +1173,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 if superseded(&state) {
                     return Err("__superseded__".to_string());
                 }
-                if let Some(mut old) = state.tunnel.lock().unwrap().take() {
+                if let Some(mut old) = state.engine.lock().unwrap().take() {
                     old.stop();
                 }
                 let socks_port = tunnel::pick_socks_port()?;
@@ -986,7 +1206,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                         "The public IP did not change ({route_ip}), so the VPN is not actually carrying traffic. Account traffic stays blocked."
                     ));
                 }
-                *state.tunnel.lock().unwrap() = Some(tunnel);
+                *state.engine.lock().unwrap() = Some(tunnel::Engine::Wireproxy(tunnel));
                 Ok((
                     Upstream::Socks5 {
                         host: "127.0.0.1".to_string(),
@@ -1003,7 +1223,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 port,
                 username,
             } => {
-                if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
+                if let Some(mut tunnel) = state.engine.lock().unwrap().take() {
                     tunnel.stop();
                 }
                 if state.direct_ip.lock().unwrap().is_none() {
@@ -1063,6 +1283,141 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 };
                 Ok((upstream, Some(route_ip)))
             }
+            RoutePref::Xray { profile_id } => {
+                let (meta, link_text, lang) = {
+                    let store = state.store.lock().unwrap();
+                    let Some(meta) = store
+                        .state
+                        .alt_profiles
+                        .iter()
+                        .find(|p| &p.id == profile_id)
+                        .cloned()
+                    else {
+                        return Err(
+                            "That VLESS/VMess profile no longer exists. Add it again under Other route options."
+                                .to_string(),
+                        );
+                    };
+                    let link_text = match store.vault_get(profile_id) {
+                        Ok(Some(text)) => text,
+                        _ => {
+                            return Err(format!(
+                                "The stored link for \u{201c}{}\u{201d} is missing or can no longer be decrypted. Delete that profile and paste the link again.",
+                                meta.name
+                            ));
+                        }
+                    };
+                    (meta, link_text, ui_lang(&store))
+                };
+                let parsed = altroute::parse_link(&link_text, lang)?;
+                ensure_direct_baseline(&state);
+                if superseded(&state) {
+                    return Err("__superseded__".to_string());
+                }
+                if let Some(mut old) = state.engine.lock().unwrap().take() {
+                    old.stop();
+                }
+                let socks_port = tunnel::pick_socks_port()?;
+                let config = altroute::build_xray_config(&parsed, socks_port).to_string();
+                let runtime_dir = {
+                    let store = state.store.lock().unwrap();
+                    store.runtime_dir()
+                };
+                let mut engine = tunnel::XrayTunnel::start(app, &runtime_dir, &config, socks_port)?;
+                if superseded(&state) {
+                    engine.stop();
+                    return Err("__superseded__".to_string());
+                }
+                match verify_local_socks_route(&state, socks_port, &meta.summary) {
+                    Ok(result) => {
+                        *state.engine.lock().unwrap() = Some(tunnel::Engine::Xray(engine));
+                        Ok(result)
+                    }
+                    Err(message) => {
+                        engine.stop();
+                        Err(message)
+                    }
+                }
+            }
+            RoutePref::Ssh { profile_id } => {
+                let (meta, secret_text, lang) = {
+                    let store = state.store.lock().unwrap();
+                    let Some(meta) = store
+                        .state
+                        .alt_profiles
+                        .iter()
+                        .find(|p| &p.id == profile_id)
+                        .cloned()
+                    else {
+                        return Err(
+                            "That SSH profile no longer exists. Add it again under Other route options."
+                                .to_string(),
+                        );
+                    };
+                    let secret_text = match store.vault_get(profile_id) {
+                        Ok(Some(text)) => text,
+                        _ => {
+                            return Err(format!(
+                                "The stored SSH login for \u{201c}{}\u{201d} is missing or can no longer be decrypted. Delete that profile and add it again.",
+                                meta.name
+                            ));
+                        }
+                    };
+                    (meta, secret_text, ui_lang(&store))
+                };
+                let secret: sshroute::SshSecret =
+                    serde_json::from_str(&secret_text).map_err(|_| {
+                        "The stored SSH login is damaged. Delete that profile and add it again."
+                            .to_string()
+                    })?;
+                let username = meta.username.clone().unwrap_or_default();
+                ensure_direct_baseline(&state);
+                if superseded(&state) {
+                    return Err("__superseded__".to_string());
+                }
+                if let Some(mut old) = state.engine.lock().unwrap().take() {
+                    old.stop();
+                }
+                let socks_port = tunnel::pick_socks_port()?;
+                let (mut engine, fingerprint) =
+                    tauri::async_runtime::block_on(sshroute::connect_ssh(
+                        &meta.host,
+                        meta.port,
+                        &username,
+                        &secret,
+                        meta.host_key_fingerprint.clone(),
+                        socks_port,
+                        lang,
+                    ))?;
+                if superseded(&state) {
+                    engine.stop();
+                    return Err("__superseded__".to_string());
+                }
+                // Trust on first use: remember the fingerprint so a
+                // later change blocks loudly instead of passing.
+                if meta.host_key_fingerprint.is_none() {
+                    let mut store = state.store.lock().unwrap();
+                    if let Some(stored) = store
+                        .state
+                        .alt_profiles
+                        .iter_mut()
+                        .find(|p| &p.id == profile_id)
+                    {
+                        stored.host_key_fingerprint = Some(fingerprint);
+                        let _ = store.save_state();
+                    }
+                }
+                match verify_local_socks_route(&state, socks_port, "SSH tunnel") {
+                    Ok(result) => {
+                        *state.engine.lock().unwrap() = Some(tunnel::Engine::Ssh(engine));
+                        Ok(result)
+                    }
+                    Err(message) => {
+                        engine.stop();
+                        Err(message)
+                    }
+                }
+            }
         }
     })();
 
@@ -1085,8 +1440,22 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
         return;
     }
 
+    let was_reconnecting = state
+        .message
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map(|m| m.starts_with("Reconnecting"))
+        .unwrap_or(false);
     match result {
         Ok((upstream, public_ip)) => {
+            if was_reconnecting && !pref.is_direct() {
+                notify(
+                    app,
+                    "Muse Deck — reconnected",
+                    "The route is verified again and account pages are back.",
+                );
+            }
             *state.public_ip.lock().unwrap() = public_ip;
             if pref.is_direct() {
                 set_phase(app, Event::DirectReady);
@@ -1239,6 +1608,10 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
             name: wgconf::sanitize_name(&name, "Account"),
             profile_id: uuid::Uuid::new_v4().to_string(),
             last_url: None,
+            email: None,
+            email_autofill: true,
+            last_active_at: None,
+            sleeping: false,
         };
         store.state.accounts.push(account.clone());
         store.state.active_account_id = Some(account.id.clone());
@@ -1277,6 +1650,15 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             return Err("That account no longer exists.".to_string());
         }
         store.state.active_account_id = Some(account_id.clone());
+        if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
+            account.sleeping = false; // switching to it wakes it
+            account.last_active_at = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            );
+        }
         store.save_state()?;
         store.state.accounts.clone()
     };
@@ -1285,6 +1667,57 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
     if let Some(account) = accounts.iter().find(|a| a.id == account_id) {
         create_account_webview(&app, account)?;
     }
+    show_active_account_webview(&app);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Sleep/wake one account. Sleeping closes its webview so the OS
+/// reclaims the memory; the isolated profile with the login session
+/// stays on disk, so waking needs no sign-in again. Waking goes
+/// through create_account_webview, i.e. the same forwarder route,
+/// isolation init script, and fail-closed visibility as any account.
+/// Sleeping the active account moves the view to the next awake
+/// account when one exists.
+#[tauri::command]
+async fn set_account_sleeping(
+    app: AppHandle,
+    account_id: String,
+    sleeping: bool,
+) -> Result<Snapshot, String> {
+    let (account, next_active) = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return Err("That account no longer exists.".to_string());
+        };
+        account.sleeping = sleeping;
+        let account = account.clone();
+        let mut next_active = None;
+        if sleeping && store.state.active_account_id.as_deref() == Some(account_id.as_str()) {
+            let next = store.state.accounts.iter().find(|a| !a.sleeping).cloned();
+            if let Some(next) = next {
+                store.state.active_account_id = Some(next.id.clone());
+                next_active = Some(next);
+            }
+        }
+        store.save_state()?;
+        (account, next_active)
+    };
+    if sleeping {
+        if let Some(webview) = app.get_webview(&account_label(&account_id)) {
+            let _ = webview.close();
+        }
+        if let Some(next) = &next_active {
+            if app.get_webview(&account_label(&next.id)).is_none() {
+                create_account_webview(&app, next)?;
+            }
+        }
+    } else {
+        // Wake = open it: same path as switching to the account.
+        return switch_account(app, account_id).await;
+    }
+    let _ = account;
     show_active_account_webview(&app);
     emit_state(&app);
     Ok(snapshot(&app))
@@ -1321,6 +1754,7 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             .state
             .media_permissions
             .retain(|p| p.account_id != account_id);
+        let _ = store.vault_remove(&cookie::vault_key(&account_id));
         if store.state.active_account_id.as_deref() == Some(account_id.as_str()) {
             store.state.active_account_id = store.state.accounts.first().map(|a| a.id.clone());
         }
@@ -1594,6 +2028,573 @@ async fn set_manual_password(app: AppHandle, password: String) -> Result<Snapsho
     }
     drop(store);
     Ok(snapshot(&app))
+}
+
+// ------------------------------------------------- alternative routes
+// (optional VLESS/VMess + SSH; WireGuard stays the default route)
+
+/// Import a pasted vless:// or vmess:// link. The link text (which
+/// contains a UUID credential) goes to the encrypted vault; only
+/// non-secret metadata is kept in state and shown in the UI.
+#[tauri::command]
+async fn import_alt_link(app: AppHandle, name: String, link: String) -> Result<Snapshot, String> {
+    let lang = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        ui_lang(&store)
+    };
+    let parsed = altroute::parse_link(&link, lang)?;
+    let hash = config_hash(link.trim());
+    let profile_id = uuid::Uuid::new_v4().to_string();
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if let Some(existing) = store
+            .state
+            .alt_profiles
+            .iter()
+            .find(|p| p.config_hash.as_deref() == Some(hash.as_str()))
+        {
+            return Err(if lang == "id" {
+                format!(
+                    "Link yang sama persis sudah ada sebagai \u{201c}{}\u{201d}. Pakai profil itu saja.",
+                    existing.name
+                )
+            } else {
+                format!(
+                    "This exact link is already saved as \u{201c}{}\u{201d}. Use that profile instead.",
+                    existing.name
+                )
+            });
+        }
+        store.vault_put(&profile_id, link.trim())?;
+        let fallback = if parsed.name.trim().is_empty() {
+            format!("{} {}", parsed.summary(), parsed.host)
+        } else {
+            parsed.name.clone()
+        };
+        store.state.alt_profiles.push(AltProfileMeta {
+            id: profile_id,
+            name: wgconf::sanitize_name(
+                if name.trim().is_empty() {
+                    &fallback
+                } else {
+                    &name
+                },
+                "Route profile",
+            ),
+            kind: parsed.protocol.clone(),
+            host: parsed.host.clone(),
+            port: parsed.port,
+            summary: parsed.summary(),
+            config_hash: Some(hash),
+            username: None,
+            host_key_fingerprint: None,
+        });
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Save an SSH tunnel profile. Password / private-key text goes to
+/// the encrypted vault; the key file is read here in Rust so its
+/// contents never pass through the frontend.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SshProfileInput {
+    name: String,
+    host: String,
+    port: u16,
+    username: String,
+    password: Option<String>,
+    key_path: Option<String>,
+    key_passphrase: Option<String>,
+}
+
+#[tauri::command]
+async fn save_ssh_profile(app: AppHandle, input: SshProfileInput) -> Result<Snapshot, String> {
+    let SshProfileInput {
+        name,
+        host,
+        port,
+        username,
+        password,
+        key_path,
+        key_passphrase,
+    } = input;
+    let lang = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        ui_lang(&store)
+    };
+    sshroute::validate_ssh_fields(&host, port, &username, lang)?;
+    let secret = if let Some(path) = key_path.filter(|p| !p.trim().is_empty()) {
+        let key_text = std::fs::read_to_string(&path).map_err(|_| {
+            if lang == "id" {
+                "File private key itu tidak bisa dibaca. Pilih file private key OpenSSH (bukan .pub).".to_string()
+            } else {
+                "That private key file could not be read. Pick the OpenSSH private key (not the .pub file).".to_string()
+            }
+        })?;
+        if key_text.len() > 64 * 1024 || !key_text.contains("PRIVATE KEY") {
+            return Err(if lang == "id" {
+                "File itu sepertinya bukan private key SSH. Pilih file private key OpenSSH (bukan .pub).".to_string()
+            } else {
+                "That file does not look like an SSH private key. Pick the OpenSSH private key (not the .pub file).".to_string()
+            });
+        }
+        sshroute::SshSecret {
+            password: None,
+            key_text: Some(key_text),
+            key_passphrase: key_passphrase.filter(|p| !p.is_empty()),
+        }
+    } else {
+        let password = password.unwrap_or_default();
+        if password.is_empty() {
+            return Err(if lang == "id" {
+                "Isi password SSH, atau pilih file private key.".to_string()
+            } else {
+                "Enter the SSH password, or pick a private key file.".to_string()
+            });
+        }
+        sshroute::SshSecret {
+            password: Some(password),
+            key_text: None,
+            key_passphrase: None,
+        }
+    };
+    let secret_text = serde_json::to_string(&secret).map_err(|e| e.to_string())?;
+    let host = host.trim().to_string();
+    let username = username.trim().to_string();
+    let profile_id = uuid::Uuid::new_v4().to_string();
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.vault_put(&profile_id, &secret_text)?;
+        let display_name = if name.trim().is_empty() {
+            format!("SSH {host}")
+        } else {
+            name.clone()
+        };
+        store.state.alt_profiles.push(AltProfileMeta {
+            id: profile_id,
+            name: wgconf::sanitize_name(&display_name, "SSH profile"),
+            kind: "ssh".to_string(),
+            summary: format!("SSH · {username}@{host}"),
+            host,
+            port,
+            config_hash: None,
+            username: Some(username),
+            host_key_fingerprint: None,
+        });
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn delete_alt_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
+    let reapply = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let was_active = store.state.route.alt_profile_id() == Some(profile_id.as_str());
+        store.state.alt_profiles.retain(|p| p.id != profile_id);
+        store.vault_remove(&profile_id)?;
+        if was_active {
+            store.state.route = RoutePref::Direct;
+        }
+        store.save_state()?;
+        was_active
+    };
+    emit_state(&app);
+    if reapply {
+        // Never keep a tunnel running on a deleted profile.
+        request_route(app.clone(), RoutePref::Direct);
+    }
+    Ok(snapshot(&app))
+}
+
+/// Forget the trusted SSH host key (after rebuilding a VPS). The
+/// next connection records the new fingerprint trust-on-first-use.
+#[tauri::command]
+async fn reset_ssh_host_key(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(profile) = store
+            .state
+            .alt_profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+        else {
+            return Err("That SSH profile no longer exists.".to_string());
+        };
+        profile.host_key_fingerprint = None;
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Pick an SSH private key file (path only; contents are read in
+/// Rust by save_ssh_profile and never reach the frontend).
+#[tauri::command]
+async fn pick_ssh_key_file(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Choose the SSH private key file");
+    if let Some(window) = app.get_window("main") {
+        builder = builder.set_parent(&window);
+    }
+    builder.pick_file(move |file| {
+        let path = file
+            .and_then(|f| f.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string());
+        let _ = tx.send(path);
+    });
+    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+        .await
+        .map_err(|e| format!("File picker failed: {e}"))
+}
+
+// ------------------------------------------------- account e-mail /
+// layout / profile-data cleanup
+
+/// Set, pause, or delete an account's sign-in e-mail. Only the
+/// e-mail field is ever autofilled; no Muse password is stored.
+#[tauri::command]
+async fn set_account_email(
+    app: AppHandle,
+    account_id: String,
+    email: Option<String>,
+    autofill: bool,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let lang = ui_lang(&store);
+        let cleaned = email
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty());
+        if let Some(email) = &cleaned {
+            if !autofill::valid_email(email) {
+                return Err(if lang == "id" {
+                    "Alamat email itu sepertinya belum benar. Cek lagi, contoh: nama@example.com."
+                        .to_string()
+                } else {
+                    "That e-mail address does not look right. Check it, e.g. name@example.com."
+                        .to_string()
+                });
+            }
+        }
+        let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return Err("That account no longer exists.".to_string());
+        };
+        account.email = cleaned;
+        account.email_autofill = autofill;
+        store.save_state()?;
+    }
+    refresh_autofill(&app);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn set_account_view(app: AppHandle, view: String) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.account_view = if view == "grid" {
+            "grid".to_string()
+        } else {
+            "list".to_string()
+        };
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Delete one account's isolated browser profile data (cookies,
+/// storage, cache) while keeping the account itself. The account
+/// will need to sign in again. Confirmation is the caller's job and
+/// must say exactly that.
+#[tauri::command]
+async fn clear_account_data(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    let account = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?
+    };
+    if let Some(webview) = app.get_webview(&account_label(&account_id)) {
+        let _ = webview.close();
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let _ = app.remove_profile(profile_bytes(&account)).await;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let dir = {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            store.account_data_dir(&account_id)
+        };
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if let Some(stored) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
+            stored.last_url = None;
+        }
+        store.save_state()?;
+    }
+    // Recreate the permanent webview with a clean profile. It stays
+    // hidden while the route is blocked or a modal is open.
+    create_account_webview(&app, &account)?;
+    show_active_account_webview(&app);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Remember "Skip this version" for the update card. The next newer
+/// release is offered again; a manual check always shows its result.
+#[tauri::command]
+async fn skip_update_version(app: AppHandle, version: String) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.skipped_update_version = update::parse_version(&version)
+            .map(|_| version.trim().trim_start_matches('v').to_string());
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Frontend-reported startup/panel failure: persist it to
+/// startup-error.txt so the user has a file to attach to a report.
+#[tauri::command]
+async fn report_startup_error(app: AppHandle, stage: String, error: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let store = state.store.lock().unwrap();
+    let stage: String = stage.chars().take(80).collect();
+    let error: String = error.chars().take(500).collect();
+    diag::write_startup_error(store.data_dir(), env!("CARGO_PKG_VERSION"), &stage, &error);
+    Ok(())
+}
+
+// ------------------------------------------------- session cookie
+// import (user's own cookie, encrypted, per account)
+
+fn apply_cookies_to_webview(
+    app: &AppHandle,
+    account_id: &str,
+    cookies: &[cookie::StoredCookie],
+) -> Result<(), String> {
+    let webview = app.get_webview(&account_label(account_id)).ok_or_else(|| {
+        "That account view is not ready yet. Open the account once, then try again.".to_string()
+    })?;
+    for stored in cookies {
+        let cookie =
+            tauri::webview::cookie::Cookie::build((stored.name.clone(), stored.value.clone()))
+                .domain(stored.domain.clone())
+                .path(stored.path.clone())
+                .secure(true)
+                .http_only(true)
+                .same_site(tauri::webview::cookie::SameSite::Lax)
+                .build();
+        webview
+            .set_cookie(cookie)
+            .map_err(|e| format!("Could not set the cookie in that account: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Import a pasted Muse session cookie for one account: stored
+/// encrypted in the vault, injected into that account's webview
+/// only, then the page reloads so the session takes effect.
+#[tauri::command]
+async fn import_cookie(
+    app: AppHandle,
+    account_id: String,
+    paste: String,
+) -> Result<Snapshot, String> {
+    let (cookies, lang) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        if !store.state.accounts.iter().any(|a| a.id == account_id) {
+            return Err("That account no longer exists.".to_string());
+        }
+        (
+            cookie::parse_cookie_paste(&paste, ui_lang(&store))?,
+            ui_lang(&store),
+        )
+    };
+    let _ = lang;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let text = serde_json::to_string(&cookies).map_err(|e| e.to_string())?;
+        store.vault_put(&cookie::vault_key(&account_id), &text)?;
+    }
+    // Make sure the permanent webview exists before injecting.
+    let account = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+    };
+    if let Some(account) = account {
+        create_account_webview(&app, &account)?;
+    }
+    apply_cookies_to_webview(&app, &account_id, &cookies)?;
+    if app
+        .state::<AppState>()
+        .machine
+        .lock()
+        .unwrap()
+        .traffic_allowed()
+    {
+        if let Some(webview) = app.get_webview(&account_label(&account_id)) {
+            let _ = webview.navigate(Url::parse(&home_url()).unwrap());
+        }
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Re-apply the stored cookie (e.g. after clearing profile data).
+/// Never happens automatically: signing out in the page must stick
+/// until the user explicitly re-applies.
+#[tauri::command]
+async fn apply_stored_cookie(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    let cookies: Vec<cookie::StoredCookie> = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        match store.vault_get(&cookie::vault_key(&account_id)) {
+            Ok(Some(text)) => serde_json::from_str(&text).map_err(|_| {
+                "The stored cookie is damaged. Remove it and import again.".to_string()
+            })?,
+            _ => return Err("No cookie is stored for this account.".to_string()),
+        }
+    };
+    apply_cookies_to_webview(&app, &account_id, &cookies)?;
+    if app
+        .state::<AppState>()
+        .machine
+        .lock()
+        .unwrap()
+        .traffic_allowed()
+    {
+        if let Some(webview) = app.get_webview(&account_label(&account_id)) {
+            let _ = webview.navigate(Url::parse(&home_url()).unwrap());
+        }
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Delete the stored cookie copy and the cookies themselves from
+/// that account's webview.
+#[tauri::command]
+async fn remove_stored_cookie(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    let cookies: Vec<cookie::StoredCookie> = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let cookies = match store.vault_get(&cookie::vault_key(&account_id)) {
+            Ok(Some(text)) => serde_json::from_str(&text).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        store.vault_remove(&cookie::vault_key(&account_id))?;
+        cookies
+    };
+    if let Some(webview) = app.get_webview(&account_label(&account_id)) {
+        for stored in &cookies {
+            let cookie = tauri::webview::cookie::Cookie::build((stored.name.clone(), ""))
+                .domain(stored.domain.clone())
+                .path(stored.path.clone())
+                .build();
+            let _ = webview.delete_cookie(cookie);
+        }
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+// ------------------------------------------------- download folder /
+// notifications
+
+#[tauri::command]
+async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let mut builder = app.dialog().file().set_title("Choose the download folder");
+    if let Some(window) = app.get_window("main") {
+        builder = builder.set_parent(&window);
+    }
+    builder.pick_folder(move |folder| {
+        let path = folder
+            .and_then(|f| f.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string());
+        let _ = tx.send(path);
+    });
+    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+        .await
+        .map_err(|e| format!("Folder picker failed: {e}"))
+}
+
+#[tauri::command]
+async fn set_download_dir(app: AppHandle, path: Option<String>) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.download_dir = path.filter(|p| !p.trim().is_empty());
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn set_notification_settings(
+    app: AppHandle,
+    enabled: bool,
+    sound: bool,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.notifications_enabled = enabled;
+        store.state.notification_sound = sound;
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Frontend-originated app-event notification (update available).
+/// Title/body are app strings, never chat content.
+#[tauri::command]
+async fn send_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    let title: String = title.chars().take(80).collect();
+    let body: String = body.chars().take(200).collect();
+    notify(&app, &title, &body);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2105,7 +3106,7 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
     }
     {
         let state = app.state::<AppState>();
-        if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
+        if let Some(mut tunnel) = state.engine.lock().unwrap().take() {
             tunnel.stop();
         }
         let mut store = state.store.lock().unwrap();
@@ -2115,6 +3116,10 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
             name: "Account 1".to_string(),
             profile_id: uuid::Uuid::new_v4().to_string(),
             last_url: None,
+            email: None,
+            email_autofill: true,
+            last_active_at: None,
+            sleeping: false,
         };
         store.state.active_account_id = Some(account.id.clone());
         store.state.accounts.push(account);
@@ -2129,10 +3134,13 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
 
 #[tauri::command]
 async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::UpdateInfo>, String> {
-    let enabled = {
+    let (enabled, skipped) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
-        store.state.check_updates
+        (
+            store.state.check_updates,
+            store.state.skipped_update_version.clone(),
+        )
     };
     if !manual && !enabled {
         return Ok(None);
@@ -2143,7 +3151,17 @@ async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::Upd
     .await
     .map_err(|e| e.to_string())?;
     match result {
-        Ok(info) => Ok(info),
+        Ok(info) => {
+            // "Skip this version": automatic checks stay quiet for
+            // exactly that release; a manual check still shows it,
+            // and any newer release is offered again.
+            if let Some(info) = &info {
+                if !update::should_offer(&info.latest_version, skipped.as_deref(), manual) {
+                    return Ok(None);
+                }
+            }
+            Ok(info)
+        }
         Err(e) => {
             if manual {
                 Err(e)
@@ -2171,10 +3189,11 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
         let store = state.store.lock().unwrap();
         let eff = current_effective(&store);
         (
-            match store.state.route {
-                RoutePref::Direct => "direct",
-                RoutePref::Vpn => "vpn",
-                RoutePref::Manual { .. } => "manual proxy",
+            match store.state.route.kind_label() {
+                "manual" => "manual proxy",
+                "xray" => "VLESS/VMess",
+                "ssh" => "SSH tunnel",
+                other => other,
             },
             state.direct_ip.lock().unwrap().clone().unwrap_or_default(),
             eff.timezone.unwrap_or_default(),
@@ -2340,6 +3359,25 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
             )
         })?;
     }
+    for profile in &payload.state.alt_profiles {
+        let Some(secret) = payload.vault_entries.get(&profile.id) else {
+            return Err(format!(
+                "Backup is incomplete: profile \u{201c}{}\u{201d} has no stored login. Nothing was changed.",
+                profile.name
+            ));
+        };
+        let valid = if profile.kind == "ssh" {
+            serde_json::from_str::<sshroute::SshSecret>(secret).is_ok()
+        } else {
+            altroute::parse_link(secret, "en").is_ok()
+        };
+        if !valid {
+            return Err(format!(
+                "Backup profile \u{201c}{}\u{201d} is invalid. Nothing was changed.",
+                profile.name
+            ));
+        }
+    }
     let old_accounts = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -2426,8 +3464,13 @@ const MAX_AUTO_RECONNECTS: u32 = 3;
 /// state once the attempt budget is spent. Pages stay hidden/blocked
 /// for the whole reconnect; nothing ever falls back to the real IP.
 fn handle_route_drop(app: &AppHandle, reason: &str) {
+    notify(
+        app,
+        "Muse Deck — route dropped",
+        "Account traffic is blocked (fail-closed) while Muse Deck reconnects.",
+    );
     let state = app.state::<AppState>();
-    if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
+    if let Some(mut tunnel) = state.engine.lock().unwrap().take() {
         tunnel.stop();
     }
     state.forwarder.set_mode(Upstream::Blocked);
@@ -2532,7 +3575,7 @@ fn monitor_loop(app: AppHandle) {
                 // cross-checked with a TCP exit-IP probe through the
                 // tunnel before the route is dropped.
                 let (has_tunnel, process_exited, pong_ready) = {
-                    let mut tunnel_guard = state.tunnel.lock().unwrap();
+                    let mut tunnel_guard = state.engine.lock().unwrap();
                     match tunnel_guard.as_mut() {
                         Some(tunnel) => (true, tunnel.process_exited(), tunnel.pong_ready()),
                         None => (false, false, true), // manual proxy: no tunnel
@@ -2541,7 +3584,7 @@ fn monitor_loop(app: AppHandle) {
                 if has_tunnel && process_exited {
                     let _ = health.observe_process_exited();
                     reverify.reset();
-                    handle_route_drop(&app, "The VPN engine stopped.");
+                    handle_route_drop(&app, "The route engine stopped.");
                     continue;
                 }
                 if has_tunnel && health.observe_pong(pong_ready) == HealthAction::CrossCheck {
@@ -2633,10 +3676,10 @@ fn monitor_loop(app: AppHandle) {
                                 // dead; otherwise the echo services
                                 // are the problem, not the route.
                                 let tunnel_dead = {
-                                    let mut tunnel_guard = state.tunnel.lock().unwrap();
+                                    let mut tunnel_guard = state.engine.lock().unwrap();
                                     match tunnel_guard.as_mut() {
-                                        Some(tunnel) => {
-                                            tunnel.process_exited() || !tunnel.pong_ready()
+                                        Some(engine) => {
+                                            engine.process_exited() || !engine.pong_ready()
                                         }
                                         None => true,
                                     }
@@ -2727,6 +3770,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -2744,7 +3788,23 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().expect("app data dir must exist");
+            // Startup diagnostics: any panel/webview failure below is
+            // written to startup-error.txt in the data folder and the
+            // UI points at that file instead of dying silently.
+            let data_dir = match app.path().app_data_dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    let fallback = std::env::temp_dir().join("muse-deck");
+                    diag::write_startup_error(
+                        &fallback,
+                        env!("CARGO_PKG_VERSION"),
+                        "app data dir",
+                        &e.to_string(),
+                    );
+                    return Err(Box::new(e));
+                }
+            };
+            let diag_dir = data_dir.clone();
             let mut store = Store::load(data_dir);
             if store.state.accounts.is_empty() {
                 let account = Account {
@@ -2752,6 +3812,10 @@ pub fn run() {
                     name: "Account 1".to_string(),
                     profile_id: uuid::Uuid::new_v4().to_string(),
                     last_url: None,
+                    email: None,
+                    email_autofill: true,
+                    last_active_at: None,
+                    sleeping: false,
                 };
                 store.state.active_account_id = Some(account.id.clone());
                 store.state.accounts.push(account);
@@ -2763,7 +3827,18 @@ pub fn run() {
             let leak_port = leak::start_server().unwrap_or(0);
             // The forwarder starts Blocked; the restored route must be
             // verified before any account traffic flows.
-            let forwarder = Forwarder::start().expect("local route forwarder must start");
+            let forwarder = match Forwarder::start() {
+                Ok(forwarder) => forwarder,
+                Err(e) => {
+                    diag::write_startup_error(
+                        &diag_dir,
+                        env!("CARGO_PKG_VERSION"),
+                        "route forwarder",
+                        &e,
+                    );
+                    return Err(e.into());
+                }
+            };
             let mut machine = RouteMachine::default();
             machine.apply(Event::BeginConnect);
             #[cfg(target_os = "windows")]
@@ -2780,7 +3855,7 @@ pub fn run() {
             app.manage(AppState {
                 store: Mutex::new(store),
                 machine: Mutex::new(machine),
-                tunnel: Mutex::new(None),
+                engine: Mutex::new(None),
                 bounds: Mutex::new(Bounds::default()),
                 public_ip: Mutex::new(None),
                 direct_ip: Mutex::new(None),
@@ -2801,11 +3876,23 @@ pub fn run() {
                 browser_args: browser_args.clone(),
             });
 
-            let window = WindowBuilder::new(app, "main")
+            let window = match WindowBuilder::new(app, "main")
                 .title("Muse Deck")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0)
-                .build()?;
+                .build()
+            {
+                Ok(window) => window,
+                Err(e) => {
+                    diag::write_startup_error(
+                        &diag_dir,
+                        env!("CARGO_PKG_VERSION"),
+                        "main window",
+                        &e.to_string(),
+                    );
+                    return Err(Box::new(e));
+                }
+            };
             // On Windows the shell must use the exact same proxy +
             // browser args as the account webviews: WebView2 rejects
             // webviews whose environment options differ within the
@@ -2830,11 +3917,22 @@ pub fn run() {
                 }
                 shell = shell.additional_browser_args(&browser_args);
             }
-            window.add_child(
+            if let Err(e) = window.add_child(
                 shell,
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(1280.0, 800.0),
-            )?;
+            ) {
+                // Most often a missing/broken WebView2 runtime on
+                // Windows. The installer ships the bootstrapper;
+                // this file is what support asks for first.
+                diag::write_startup_error(
+                    &diag_dir,
+                    env!("CARGO_PKG_VERSION"),
+                    "shell webview",
+                    &e.to_string(),
+                );
+                return Err(Box::new(e));
+            }
             // The shell viewport must always equal the visible window:
             // refit explicitly on resize and DPI change instead of
             // trusting auto_resize proportions (see fit_shell).
@@ -2872,7 +3970,19 @@ pub fn run() {
             // route is verified (fail-closed startup), and are never
             // recreated for route changes again.
             if let Err(e) = ensure_account_webviews(app.handle()) {
-                set_message(app.handle(), Some(e));
+                diag::write_startup_error(
+                    &diag_dir,
+                    env!("CARGO_PKG_VERSION"),
+                    "account webview",
+                    &e,
+                );
+                set_message(
+                    app.handle(),
+                    Some(format!(
+                        "{e} Details were written to {} — attach that file when reporting this.",
+                        diag::startup_error_path(&diag_dir).display()
+                    )),
+                );
             }
             hide_account_webviews(app.handle());
 
@@ -2921,6 +4031,7 @@ pub fn run() {
             check_ip,
             add_account,
             switch_account,
+            set_account_sleeping,
             rename_account,
             delete_account,
             set_modal_open,
@@ -2930,6 +4041,23 @@ pub fn run() {
             rename_profile,
             delete_profile,
             set_manual_password,
+            import_alt_link,
+            save_ssh_profile,
+            delete_alt_profile,
+            reset_ssh_host_key,
+            pick_ssh_key_file,
+            set_account_email,
+            set_account_view,
+            clear_account_data,
+            skip_update_version,
+            report_startup_error,
+            import_cookie,
+            apply_stored_cookie,
+            remove_stored_cookie,
+            pick_download_dir,
+            set_download_dir,
+            set_notification_settings,
+            send_notification,
             set_theme,
             set_ui_language,
             complete_onboarding,
@@ -2967,7 +4095,7 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 if let Some(state) = app.try_state::<AppState>() {
-                    if let Some(mut tunnel) = state.tunnel.lock().unwrap().take() {
+                    if let Some(mut tunnel) = state.engine.lock().unwrap().take() {
                         tunnel.stop();
                     }
                 }

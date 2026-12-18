@@ -23,6 +23,16 @@ pub enum RoutePref {
         port: u16,
         username: String,
     },
+    /// Optional VLESS/VMess route via the bundled Xray core.
+    /// `profile_id` points at an alt profile in the store; the link
+    /// itself stays in the encrypted vault.
+    Xray {
+        profile_id: String,
+    },
+    /// Optional SSH tunnel route to the user's own VPS.
+    Ssh {
+        profile_id: String,
+    },
 }
 
 impl RoutePref {
@@ -30,8 +40,25 @@ impl RoutePref {
         matches!(self, RoutePref::Direct)
     }
 
-    pub fn kind_is_manual(&self) -> bool {
-        matches!(self, RoutePref::Manual { .. })
+    /// Short stable kind label for status/diagnostics ("direct",
+    /// "vpn", "manual", "xray", "ssh"). Never contains secrets.
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            RoutePref::Direct => "direct",
+            RoutePref::Vpn => "vpn",
+            RoutePref::Manual { .. } => "manual",
+            RoutePref::Xray { .. } => "xray",
+            RoutePref::Ssh { .. } => "ssh",
+        }
+    }
+
+    pub fn alt_profile_id(&self) -> Option<&str> {
+        match self {
+            RoutePref::Xray { profile_id } | RoutePref::Ssh { profile_id } => {
+                Some(profile_id.as_str())
+            }
+            _ => None,
+        }
     }
 }
 

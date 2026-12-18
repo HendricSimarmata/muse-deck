@@ -36,6 +36,14 @@ pub fn parse_version(tag: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// Whether an available update should be offered. "Skip this
+/// version" silences automatic checks for exactly that release; a
+/// manual check always answers, and any newer release is offered
+/// again because it no longer equals the skipped version.
+pub fn should_offer(latest_version: &str, skipped: Option<&str>, manual: bool) -> bool {
+    manual || skipped != Some(latest_version)
+}
+
 pub fn is_newer(current: &str, latest_tag: &str) -> bool {
     match (parse_version(current), parse_version(latest_tag)) {
         (Some(current), Some(latest)) => latest > current,
@@ -118,5 +126,12 @@ mod tests {
         let pre = r#"{"tag_name":"v0.2.0","prerelease":true}"#;
         assert!(parse_release_json(pre).is_none());
         assert!(parse_release_json("not json").is_none());
+    }
+    #[test]
+    fn skip_this_version_silences_only_that_release() {
+        assert!(should_offer("0.1.9", None, false));
+        assert!(!should_offer("0.1.9", Some("0.1.9"), false));
+        assert!(should_offer("0.1.9", Some("0.1.9"), true));
+        assert!(should_offer("0.2.0", Some("0.1.9"), false));
     }
 }

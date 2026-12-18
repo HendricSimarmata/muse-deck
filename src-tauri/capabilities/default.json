@@ -1,1 +1,1 @@
-{"$schema":"../gen/schemas/desktop-schema.json","description":"Shell webview only. Account webviews get no Tauri IPC access at all.","identifier":"default","permissions":["core:default","dialog:allow-open","dialog:allow-save"],"webviews":["shell"]}
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Shell webview only. Account webviews get no Tauri IPC access at all.","identifier":"default","permissions":["core:default","dialog:allow-open","dialog:allow-save","notification:default"],"webviews":["shell"]}

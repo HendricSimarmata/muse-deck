@@ -142,7 +142,7 @@ html[data-theme="dark"] .btn-primary { color: #fff; }
 }
 .profile-list .p-name { font-weight: 600; }
 .profile-list .p-meta { color: var(--ink-2); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mini-btn { background: none; border: none; color: var(--accent-link); font-size: 13px; font-weight: 600; padding: 6px 4px; }
+.mini-btn { background: none; border: none; color: var(--accent-link); font-size: 13px; font-weight: 600; padding: 6px 4px; white-space: nowrap; }
 .mini-btn.danger { color: var(--danger); }
 
 details { margin-top: 14px; border-top: 1px solid var(--hairline); padding-top: 12px; }
@@ -424,3 +424,42 @@ details { margin-top: 10px; padding-top: 10px; }
 .tour-bar span { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width 240ms var(--ease-out); }
 .tour-actions { display: flex; align-items: center; gap: 8px; margin-top: 18px; }
 .tour-spacer { flex: 1; }
+
+/* ---------- v0.1.8: alt routes, account grid, update card ---------- */
+.head-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+.segmented-small { padding: 2px; }
+.segmented-small .seg { height: 26px; padding: 0 10px; font-size: 12px; flex: none; }
+#alt-link {
+  width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+  padding: 10px; border-radius: 12px; border: 1px solid var(--hairline);
+  background: var(--fill); color: var(--ink); resize: vertical;
+}
+.alt-meta { display: block; color: var(--ink-2); font-size: 12px; word-break: break-all; }
+.profile-list li.alt-item { align-items: flex-start; flex-wrap: wrap; }
+.profile-list li.alt-item .p-main { flex: 1; min-width: 140px; }
+.account-list.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.account-list.grid li {
+  flex-direction: column; align-items: flex-start; min-height: 92px;
+  border: 1px solid var(--hairline); border-radius: 16px; padding: 12px;
+  min-width: 0; overflow: hidden;
+}
+.account-list.grid .account-actions { flex-wrap: wrap; }
+.account-list.grid .account-name { flex: none; max-width: 100%; }
+.account-list.grid .account-sub {
+  color: var(--ink-2); font-size: 12px; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.account-sub { color: var(--ink-2); font-size: 12px; }
+.account-list:not(.grid) .account-sub { display: none; }
+.update-card {
+  margin-top: 12px; padding: 14px; border-radius: 16px;
+  background: rgba(0, 113, 227, 0.10); border: 1px solid rgba(0, 113, 227, 0.25);
+}
+.update-card .note { margin-top: 4px; }
+.tidy-item { padding: 10px 0; border-top: 1px solid var(--hairline); }
+.tidy-item:first-child { border-top: none; }
+
+.account-list li.sleeping { opacity: 0.55; }
+.account-list li.sleeping .avatar { filter: grayscale(1); }
+
+.note { overflow-wrap: anywhere; }

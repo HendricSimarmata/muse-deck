@@ -7,6 +7,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Platforms: Windows, macOS, Linux" src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey">
   <img alt="Built with Rust and Tauri" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri-orange">
+  <a href="https://github.com/moccalatte/muse-deck/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/moccalatte/muse-deck/total?style=flat-square"></a>
 </p>
 
 **Muse Deck** keeps several [muse.ai](https://muse.ai) accounts signed in side by side — each in its own isolated browser profile — and routes the whole app through a built-in WireGuard VPN with a single toggle. Only Muse Deck's traffic uses the VPN; your system IP and every other app stay untouched.
@@ -25,12 +26,16 @@ It is a native Rust app (Tauri 2 + your OS webview), so the installer is a few m
 - **Bring your own VPN** — works with any provider that offers manual WireGuard configs (see the table below), including Proton VPN Free. Your config is stored encrypted with your OS keychain and never leaves your machine except to your VPN server.
 - **Privacy isolation** — account pages present the VPN location's timezone and language (Auto), or your custom choice, instead of your system values. Geolocation is blocked by default (or faked to the VPN city), and WebRTC is blocked so no IP can leak around the route.
 - **Manual proxy too** — SOCKS5/HTTP proxy route, or plain Direct, with the same fail-closed verification.
+- **Other route options (optional)** — collapsed under the Internet route card so WireGuard stays the clear default: paste a **VLESS/VMess link** (TCP/WebSocket + TLS, REALITY, or no TLS) run by the bundled, checksum-verified Xray core, or open an **SSH tunnel to your own VPS** (password or key file, host-key fingerprint remembered on first connect and a changed key blocks the route). Links and logins are stored encrypted; both routes get the same fail-closed IP proof, isolation, and leak test as WireGuard.
+- **Sleep accounts to save RAM** — **Sleep** closes an account's webview and frees its memory (measured: a whole web process, hundreds of MB, disappears); the login stays in its isolated profile, **Wake** (or clicking the account) reopens it through the same route and isolation with no sign-in again. Sleeping survives restarts. Each account also shows a small **Signed in / Not signed in / Not opened yet** status, honestly derived from the last page seen — Muse Deck cannot verify a session without opening the account.
+- **Account comforts** — list or grid layout, a tidy-up view that flags possible duplicates and accounts that may need sign-in (a guess from the last page seen — Muse offers no stable quota/credits API for other apps, so no invented numbers; session status and last-active time are shown instead), per-account sign-in e-mail autofill (e-mail field only, never a stored Muse password), optional import of your own session cookie (encrypted per account, injected only there, deletable any time — treat it like the account key it is), Ctrl+1…9 / Ctrl+Tab account switching, a custom download folder, and system notifications with optional sound for app events (route drop/reconnect, update available, download finished — never chat content).
+- **Update card with a memory** — Download / Later / **Skip this version**; a skipped release stays quiet, the next one is offered again, and a manual check always answers. Startup panel/webview failures are written to `startup-error.txt` in the app data folder, and the UI points at that file.
 - **Built-in leak test** — one click opens a test page inside the account pane (same route, same isolation) showing exit IP + approximate location, presented timezone/language, geolocation and WebRTC status, with a plain verdict against the selected profile.
 - **Encrypted backup** — export accounts, VPN profiles and settings to one password-encrypted file (Argon2id + AES-256-GCM) and import it on another machine. Muse sign-in sessions are not included; you sign in again after importing.
 - **Optional app lock** — password/PIN lock (off by default) with auto-lock after idle, lock hotkey, escalating delays after wrong attempts, and account traffic blocked while locked. No recovery: forgetting it means resetting app data.
 - **Tray, hotkey, update check** — tray menu with route status, global hotkey to toggle the VPN (default Ctrl+Alt+V, changeable/off), optional close-to-tray, and a polite update check against GitHub Releases that never downloads anything by itself.
 - **Comfortable window** — page zoom (− / % / +, Ctrl+±/0) so the Muse composer fits narrow windows, reload/back/forward/home that work from toolbar and keyboard, dark/light/auto themes, plain-language UI.
-- **Lightweight** — Rust core, system webview, no bundled Chromium; installers are a few megabytes on Windows/macOS.
+- **Lightweight** — Rust core, system webview, no bundled Chromium; installers grew in v0.1.8 because the optional Xray core is bundled (tens of MB); the app itself stays a native Rust binary with no bundled Chromium.
 
 Release history lives in the [CHANGELOG](CHANGELOG.md).
 
@@ -40,9 +45,9 @@ Grab the installer for your OS from the [latest release](https://github.com/mocc
 
 | OS | File |
 | --- | --- |
-| Windows 10/11 x64 | `Muse.Deck_<version>_x64-setup.exe` (~5 MB, or the `.msi`) |
-| macOS 14+ (Apple Silicon & Intel) | `Muse.Deck_<version>_aarch64.dmg` / `Muse.Deck_<version>_x64.dmg` (~6 MB) |
-| Linux x64 | `Muse.Deck_<version>_amd64.deb` (~7 MB) or `.AppImage` (~90 MB, bundles WebKitGTK) |
+| Windows 10/11 x64 | `Muse.Deck_<version>_x64-setup.exe` (or the `.msi`) |
+| macOS 14+ (Apple Silicon & Intel) | `Muse.Deck_<version>_aarch64.dmg` / `Muse.Deck_<version>_x64.dmg` |
+| Linux x64 | `Muse.Deck_<version>_amd64.deb` or `.AppImage` (bundles WebKitGTK) |
 
 Verify your download against `SHA256SUMS.txt` in the same release:
 
@@ -59,6 +64,105 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 3. **Flip the VPN switch.** Status goes `Connecting… → VPN connected`, showing your old IP → new IP. Account pages reload automatically. Flip it off to go back to Direct.
 
 That's it. No system-wide VPN, no admin rights, no TUN adapter.
+
+## Step-by-step guide (new options in 0.1.8)
+
+WireGuard is still the default and the simplest path. Everything
+below is optional and tucked away so it does not get in the way.
+
+### Use a VLESS/VMess link or an SSH tunnel instead of WireGuard
+
+1. Get a `vless://…` or `vmess://…` link from your provider, or
+   the SSH login of a VPS you own. (No server yet? See
+   [relay on your own VPS](docs/relay-vps.md) or
+   [relay in an agent container](docs/relay-container.md).)
+2. In the sidebar, open **Internet route → Other route options**.
+3. **Link:** paste the whole link, give it a name, click
+   **Add link**, then **Use** next to it.
+4. **SSH:** fill host, port (usually 22), and username; choose
+   password or key file; click **Add SSH tunnel**, then **Use**.
+   The first connect remembers the server's fingerprint; if it
+   ever changes, Muse Deck blocks the route and warns you — only
+   reset it if you know why it changed.
+5. Wait for the status to show your old IP → new IP. If the route
+   fails, pages stay blocked (never silently on your real IP) and
+   you can go back with **Use Direct** or the WireGuard switch.
+
+### E-mail autofill, cookie import, shortcuts, downloads, notifications
+
+1. **E-mail autofill:** on an account card click **E-mail**, type
+   the sign-in e-mail, **Save**. Next time the login page opens,
+   the e-mail field is filled for you; you still type the
+   password yourself. Muse Deck never stores your Muse password.
+   Pause or remove it in the same dialog.
+2. **Cookie import (advanced):** on an account card click
+   **Cookie**, read the warning, paste your own Muse session
+   cookie, **Save & apply**. A cookie is the key to the account —
+   never share it, and delete the stored copy in the same dialog
+   when you no longer need it.
+3. **Switch accounts fast:** `Ctrl+1`…`Ctrl+9` jumps to an
+   account, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycles.
+4. **Grid or list:** use the **List / Grid** buttons above the
+   accounts. **Tidy up** lists possible duplicates and accounts
+   that may need sign-in; nothing is deleted until you click.
+5. **Download folder:** in **App** settings, **Choose folder…**
+   picks where downloads land; **Use default** goes back to your
+   OS Downloads folder.
+6. **Notifications:** in **App** settings, turn system
+   notifications (and optionally sound) on or off. They only cover
+   app events — route drop/reconnect, update available, download
+   finished — never chat content.
+7. **Sleep an account:** click **Sleep** on its card to free RAM;
+   click the account (or **Wake**) to reopen it — no sign-in again.
+   The small status line says **Signed in**, **Not signed in**, or
+   **Not opened yet** based on the last page seen.
+8. **Skip an update:** when the update card appears, **Skip this
+   version** hides that release for good; the next release is
+   offered again. A manual **Check for updates** always answers.
+
+### Panduan langkah demi langkah (Bahasa Indonesia)
+
+WireGuard tetap bawaan dan cara paling sederhana. Semua di bawah
+ini opsional dan disembunyikan rapi supaya tidak mengganggu.
+
+1. **Link VLESS/VMess atau tunnel SSH:** buka **Internet route →
+   Other route options**. Tempel link `vless://…`/`vmess://…`,
+   beri nama, **Add link**, lalu **Use**. Untuk SSH: isi host,
+   port (biasanya 22), username, pilih password atau file kunci,
+   **Add SSH tunnel**, lalu **Use**. Koneksi pertama mengingat
+   fingerprint server; kalau berubah, rute diblokir dan kamu
+   diperingatkan — reset hanya kalau kamu tahu sebabnya. Belum
+   punya server? Lihat [relay di VPS sendiri](docs/relay-vps.md)
+   atau [relay di container agent](docs/relay-container.md).
+2. **Autofill e-mail:** di kartu akun klik **E-mail**, isi e-mail
+   login, **Save**. Halaman login berikutnya e-mailnya terisi
+   sendiri; password tetap kamu ketik sendiri. Muse Deck tidak
+   pernah menyimpan password Muse kamu.
+3. **Impor cookie (lanjutan):** di kartu akun klik **Cookie**,
+   baca peringatannya, tempel cookie sesi Muse milikmu, **Save &
+   apply**. Cookie adalah kunci akun — jangan dibagikan, dan hapus
+   salinan tersimpannya di dialog yang sama bila tak perlu lagi.
+4. **Pindah akun cepat:** `Ctrl+1`…`Ctrl+9` lompat ke akun,
+   `Ctrl+Tab` / `Ctrl+Shift+Tab` bergilir.
+5. **Grid/daftar + perapian:** tombol **List / Grid** di atas
+   daftar akun. **Tidy up** menampilkan kemungkinan duplikat dan
+   akun yang mungkin perlu login lagi; tidak ada yang dihapus
+   sebelum kamu klik.
+6. **Folder download:** di pengaturan **App**, **Choose folder…**
+   memilih tujuan download; **Use default** kembali ke folder
+   Downloads bawaan OS.
+7. **Notifikasi:** di pengaturan **App**, nyalakan/matikan
+   notifikasi sistem (dan suara bila mau). Hanya untuk kejadian
+   aplikasi — rute putus/sambung lagi, update tersedia, download
+   selesai — bukan isi chat.
+8. **Tidurkan akun:** klik **Sleep** di kartunya untuk hemat RAM;
+   klik akunnya (atau **Wake**) untuk membuka lagi — tanpa login
+   ulang. Status kecilnya berbunyi **Sudah login**, **Belum
+   login**, atau **Belum dibuka** dari halaman terakhir yang
+   terlihat.
+9. **Lewati update:** saat kartu update muncul, **Skip this
+   version** menyembunyikan rilis itu selamanya; rilis berikutnya
+   ditawarkan lagi. **Check for updates** manual selalu menjawab.
 
 ## VPN providers
 
@@ -114,6 +218,8 @@ Honest limits: this covers the browser-visible signals (Intl/Date timezone, `nav
 │        Direct ─► forwarder ─────────────► your normal connection       │
 │        VPN ────► forwarder ─► wireproxy (userspace WireGuard) ─► 🌐     │
 │        Manual ─► forwarder ─────────────► your SOCKS5/HTTP proxy       │
+│        Xray ───► forwarder ─► Xray core (VLESS/VMess, optional) ─► 🌐 │
+│        SSH ────► forwarder ─► SSH tunnel to your VPS (optional) ─► 🌐 │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -130,7 +236,7 @@ Requirements: Rust (stable), Node.js 20+, and the [Tauri system dependencies](ht
 git clone https://github.com/moccalatte/muse-deck.git
 cd muse-deck
 npm install
-npm run fetch:wireproxy   # pinned + SHA-256-verified tunnel engine
+npm run fetch:engines     # pinned + SHA-256-verified wireproxy + Xray engines
 npm run tauri dev         # run in development
 npm run tauri build       # build installers for your OS
 ```
@@ -146,7 +252,6 @@ npm run typecheck
 
 - Android version
 - OpenVPN engine (ExpressVPN, PIA, and other `.ovpn` providers)
-- SSH tunnel route
 - Code-signed installers
 
 ## FAQ
@@ -175,6 +280,51 @@ WireGuard runs over UDP. If your network blocks UDP entirely, the tunnel will fa
 **Google sign-in inside the app?**
 Sign-in popups open in the same isolated profile as the account. If a provider ever refuses sign-in inside a webview, use Muse's email sign-in instead.
 
+**My VLESS/VMess link was rejected. Why?**
+Muse Deck accepts VLESS/VMess over TCP or WebSocket, with TLS,
+REALITY, or no TLS. Other transports (gRPC, XHTTP, mKCP…),
+camouflage header types, and VLESS encryption other than `none`
+are refused with a message naming what is unsupported — ask your
+provider for a WebSocket+TLS or REALITY link instead.
+
+**SSH says the host key changed and blocks me.**
+That is the protection working: the server presented a different
+key than the one remembered on first connect. If you rebuilt the
+server yourself, use **Reset host key** on the profile and connect
+again; if you did not, treat it as a possible interception and do
+not connect.
+
+**Where is my per-account quota/credits?**
+Muse offers no stable, supported way for other apps to read an
+account's quota, so Muse Deck shows session status and last-active
+time instead of inventing numbers.
+
+**The app window/panel failed to start. Where do I look?**
+Muse Deck writes `startup-error.txt` into its app data folder and
+shows a note pointing at it. Send that file (it contains no
+account data or secrets) when reporting the problem.
+
+**Are Muse artifacts safe inside Muse Deck?**
+Artifacts render inside the account's isolated webview, under the
+same route and privacy isolation as the account page. Verified
+with a local artifact-like page: sandboxed iframe scripts and
+buttons work, downloads save through Muse Deck's download folder,
+geolocation is denied by default, microphone/camera only ever
+prompt for muse.ai itself (never silently granted), and the
+page cannot call Muse Deck's app commands (IPC is shell-only;
+invoke from an account page is denied) or reach another account's
+profile. One honest limit: a link that opens a new window to a
+non-Muse site is handed to your **system browser**, which is
+outside Muse Deck's route — treat such links like links in any
+browser.
+
+**Can I run my own relay server?**
+Yes — one command on a Linux VPS you own installs WireGuard or
+VLESS and prints a config to import: see
+[docs/relay-vps.md](docs/relay-vps.md). Only have an agent
+container? [docs/relay-container.md](docs/relay-container.md)
+explains when that can work and when it honestly cannot.
+
 **Do you collect telemetry?**
 No. No analytics, no accounts, no servers of ours. The only outbound calls are muse.ai itself, your VPN server, and the public-IP echo check.
 
@@ -184,4 +334,4 @@ Muse Deck is an independent open-source tool. It is not affiliated with Meta, Mu
 
 ## License
 
-[MIT](LICENSE) © Muse Deck contributors. The bundled wireproxy binary is ISC-licensed by its authors.
+[MIT](LICENSE) © Muse Deck contributors. The bundled wireproxy binary is ISC-licensed by its authors; the bundled Xray core is MPL-2.0 by the XTLS project.

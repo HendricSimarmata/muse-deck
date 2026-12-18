@@ -39,6 +39,56 @@ pub struct Account {
     /// (WebView2 named profile / WKWebsiteDataStore / Linux data dir).
     pub profile_id: String,
     pub last_url: Option<String>,
+    /// Optional sign-in e-mail for autofill on the muse.ai login
+    /// screen (e-mail field only; a Muse password is never stored).
+    /// Absent in state written by v0.1.7 and earlier.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Whether the stored e-mail may be autofilled. Deleting the
+    /// e-mail removes it entirely; this switch only pauses filling.
+    #[serde(default = "default_true")]
+    pub email_autofill: bool,
+    /// Last time this account was opened/switched to (unix secs).
+    /// Shown as "last active"; Muse Deck has no stable, supported
+    /// source for per-account quota/credits, so it never invents
+    /// such numbers — session status + last active is the honest
+    /// signal it can offer.
+    #[serde(default)]
+    pub last_active_at: Option<u64>,
+    /// Sleeping accounts have no webview: memory is freed, the
+    /// isolated profile (login session) stays on disk, and one
+    /// click wakes the account through the same route/isolation.
+    /// Persisted so a restart does not wake everything at once.
+    #[serde(default)]
+    pub sleeping: bool,
+}
+
+/// Metadata for an optional alternative-route profile (VLESS/VMess
+/// link or SSH tunnel). The secret half (link text, password, private
+/// key) lives in the encrypted vault under the same id; this struct
+/// is safe to show in the UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AltProfileMeta {
+    pub id: String,
+    pub name: String,
+    /// "vless" | "vmess" | "ssh"
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    /// Non-secret one-liner, e.g. "VLESS · WebSocket + TLS" or
+    /// "SSH · user@vps.example.com".
+    pub summary: String,
+    /// Hash of the stored secret, for duplicate detection.
+    #[serde(default)]
+    pub config_hash: Option<String>,
+    /// SSH only: login username (not a secret).
+    #[serde(default)]
+    pub username: Option<String>,
+    /// SSH only: trusted host-key fingerprint (TOFU). None until the
+    /// first successful connection records it.
+    #[serde(default)]
+    pub host_key_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +161,33 @@ pub struct State {
     /// an existing user, who must never be forced through it.
     #[serde(default)]
     pub onboarded: Option<bool>,
+    /// Optional alternative-route profiles (VLESS/VMess/SSH). The
+    /// default route stays WireGuard; these only exist when the user
+    /// adds them under "Other route options".
+    #[serde(default)]
+    pub alt_profiles: Vec<AltProfileMeta>,
+    /// Account list layout: "list" | "grid".
+    #[serde(default = "default_account_view")]
+    pub account_view: String,
+    /// Update version the user chose to skip ("Skip this version").
+    /// A newer release than this is offered again; a manual check
+    /// always shows the result.
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    /// Custom download folder; None = the OS Downloads folder.
+    #[serde(default)]
+    pub download_dir: Option<String>,
+    /// System notifications for app events (route drop/reconnect,
+    /// update available, download finished). Never chat content.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    /// Optional short sound with those notifications (off default).
+    #[serde(default)]
+    pub notification_sound: bool,
+}
+
+fn default_account_view() -> String {
+    "list".to_string()
 }
 
 fn default_true() -> bool {
@@ -146,6 +223,12 @@ impl Default for State {
             ui_language: None,
             tour_done: false,
             onboarded: None,
+            alt_profiles: Vec::new(),
+            account_view: default_account_view(),
+            skipped_update_version: None,
+            download_dir: None,
+            notifications_enabled: true,
+            notification_sound: false,
         }
     }
 }
@@ -512,6 +595,10 @@ impl Store {
     pub fn runtime_dir(&self) -> PathBuf {
         self.dir.join("runtime")
     }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.dir
+    }
 }
 
 #[cfg(test)]
@@ -841,6 +928,10 @@ mod tests {
             name: "Work".into(),
             profile_id: uuid::Uuid::new_v4().to_string(),
             last_url: Some("https://muse.ai/".into()),
+            email: Some("dre@example.com".into()),
+            email_autofill: true,
+            last_active_at: None,
+            sleeping: false,
         });
         state.route = RoutePref::Vpn;
         let text = serde_json::to_string(&state).unwrap();

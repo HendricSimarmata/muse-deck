@@ -50,6 +50,7 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: node scripts/fetch-wireproxy.mjs ${{ matrix.target }}
+      - run: node scripts/fetch-xray.mjs ${{ matrix.target }}
       - name: Test (Linux runner covers the shared logic)
         if: matrix.os == 'ubuntu-latest'
         run: |

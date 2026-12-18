@@ -8,6 +8,23 @@ interface Account {
   name: string;
   profileId: string;
   lastUrl: string | null;
+  email: string | null;
+  emailAutofill: boolean;
+  lastActiveAt: number | null;
+  hasStoredCookie: boolean;
+  sessionStatus: string;
+  sleeping: boolean;
+}
+
+interface AltProfileMeta {
+  id: string;
+  name: string;
+  kind: string; // "vless" | "vmess" | "ssh"
+  host: string;
+  port: number;
+  summary: string;
+  username: string | null;
+  hostKeyFingerprint: string | null;
 }
 
 interface VpnProfileMeta {
@@ -22,7 +39,9 @@ interface VpnProfileMeta {
 type RoutePref =
   | { kind: "direct" }
   | { kind: "vpn" }
-  | { kind: "manual"; proxyType: string; host: string; port: number; username: string };
+  | { kind: "manual"; proxyType: string; host: string; port: number; username: string }
+  | { kind: "xray"; profileId: string }
+  | { kind: "ssh"; profileId: string };
 
 interface IsolationSettings {
   timezoneMode: string;
@@ -100,6 +119,13 @@ interface Snapshot {
   uiLanguage: string | null;
   tourDone: boolean;
   needsOnboarding: boolean;
+  altProfiles: AltProfileMeta[];
+  accountView: string;
+  skippedUpdateVersion: string | null;
+  startupErrorFile: string | null;
+  downloadDir: string | null;
+  notificationsEnabled: boolean;
+  notificationSound: boolean;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -393,7 +419,11 @@ function render(snap: Snapshot) {
         ? t("reconnecting")
       : snap.route.kind === "manual"
         ? t("connectingProxy")
-        : t("connectingVpn");
+        : snap.route.kind === "xray"
+          ? t("connectingXray")
+          : snap.route.kind === "ssh"
+            ? t("connectingSsh")
+            : t("connectingVpn");
     ipLine.textContent = t("blockedUntilVerified");
     placeholderTitle.textContent = t("connecting");
     placeholderText.textContent = t("connectingPlaceholder");
@@ -403,7 +433,14 @@ function render(snap: Snapshot) {
     }
   } else if (snap.phase === "connected") {
     dot.className = "dot dot-on";
-    status.textContent = snap.route.kind === "manual" ? t("proxyConnected") : t("vpnConnected");
+    status.textContent =
+      snap.route.kind === "manual"
+        ? t("proxyConnected")
+        : snap.route.kind === "xray"
+          ? t("xrayConnected")
+          : snap.route.kind === "ssh"
+            ? t("sshConnected")
+            : t("vpnConnected");
     ipLine.innerHTML =
       snap.directIp && snap.publicIp
         ? `<span class="from">${escapeHtml(snap.directIp)}</span> → <strong>${escapeHtml(snap.publicIp)}</strong>`
@@ -452,7 +489,11 @@ function render(snap: Snapshot) {
     snap.phase === "connected"
       ? snap.route.kind === "manual"
         ? "Proxy"
-        : "VPN"
+        : snap.route.kind === "xray"
+          ? "VLESS/VMess"
+          : snap.route.kind === "ssh"
+            ? "SSH"
+            : "VPN"
       : snap.phase === "connecting"
         ? t("connecting").replace("…", "")
         : snap.phase === "failed"
@@ -521,17 +562,25 @@ function render(snap: Snapshot) {
     profileList.appendChild(li);
   }
 
-  // Accounts
+  // Accounts (list or grid; the choice is stored and survives restart)
   const accountList = $("account-list");
+  accountList.className = snap.accountView === "grid" ? "account-list grid" : "account-list";
+  $("view-list").classList.toggle("active", snap.accountView !== "grid");
+  $("view-grid").classList.toggle("active", snap.accountView === "grid");
   accountList.innerHTML = "";
   for (const account of snap.accounts) {
     const li = document.createElement("li");
-    li.className = account.id === snap.activeAccountId ? "active" : "";
+    li.className = `${account.id === snap.activeAccountId ? "active" : ""}${account.sleeping ? " sleeping" : ""}`;
     const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
     li.innerHTML = `
       <span class="avatar">${initial}</span>
       <span class="account-name">${escapeHtml(account.name)}</span>
+      <span class="account-sub">${escapeHtml(account.email ?? "")}</span>
+      <span class="account-sub">${account.sleeping ? `${t("sleepingNow")} · ` : ""}${account.sessionStatus === "active" ? t("sessionActive") : account.sessionStatus === "may-need-sign-in" ? t("mayNeedSignIn") : t("neverOpened")}${account.lastActiveAt ? ` · ${t("lastActive", { when: new Date(account.lastActiveAt * 1000).toLocaleString() })}` : ""}</span>
       <span class="account-actions">
+        <button class="mini-btn" data-action="sleep">${account.sleeping ? t("wakeAccount") : t("sleepAccount")}</button>
+        <button class="mini-btn" data-action="email">${t("accountEmail")}</button>
+        <button class="mini-btn" data-action="cookie">${t("cookieButton")}</button>
         <button class="mini-btn" data-action="rename">${t("rename")}</button>
         <button class="mini-btn danger" data-action="delete">${t("delete")}</button>
       </span>`;
@@ -542,6 +591,23 @@ function render(snap: Snapshot) {
       } catch (error) {
         fail(error);
       }
+    });
+    li.querySelector('[data-action="sleep"]')?.addEventListener("click", async () => {
+      try {
+        await invoke("set_account_sleeping", {
+          accountId: account.id,
+          sleeping: !account.sleeping,
+        });
+        if (!account.sleeping) toast(t("accountSlept"));
+      } catch (error) {
+        fail(error);
+      }
+    });
+    li.querySelector('[data-action="email"]')?.addEventListener("click", () => {
+      showEmailModal(account);
+    });
+    li.querySelector('[data-action="cookie"]')?.addEventListener("click", () => {
+      showCookieModal(account);
     });
     li.querySelector('[data-action="rename"]')?.addEventListener("click", () => {
       showModal({
@@ -628,6 +694,18 @@ function render(snap: Snapshot) {
     $<HTMLInputElement>("lock-password").value = "";
     $("lock-error").classList.add("hidden");
     $<HTMLInputElement>("lock-password").focus();
+  }
+
+  renderAltProfiles(snap);
+  $("download-dir-note").textContent = snap.downloadDir ?? t("downloadFolderDefault");
+  setChecked("set-notifications", snap.notificationsEnabled);
+  setChecked("set-notification-sound", snap.notificationSound);
+  const startupNote = $("startup-error-note");
+  if (snap.startupErrorFile) {
+    startupNote.textContent = t("startupErrorNote", { file: snap.startupErrorFile });
+    startupNote.classList.remove("hidden");
+  } else {
+    startupNote.classList.add("hidden");
   }
 
   // Prefill manual proxy form from saved route (never the password).
@@ -782,7 +860,8 @@ function showDiagnostics() {
   const lines = [
     `Muse Deck v${snap?.version ?? "?"}`,
     `Route: ${snap?.route.kind ?? "?"} · phase: ${snap?.phase ?? "?"}`,
-    `Accounts: ${snap?.accounts.length ?? 0} · VPN profiles: ${snap?.profiles.length ?? 0}`,
+    `Accounts: ${snap?.accounts.length ?? 0} · VPN profiles: ${snap?.profiles.length ?? 0} · alt profiles: ${snap?.altProfiles.length ?? 0}`,
+    `Startup error file: ${snap?.startupErrorFile ?? "none"}`,
     `Encryption available: ${snap?.encryptionAvailable ? "yes" : "no"}`,
     `Profiles needing re-import: ${snap?.profiles.filter((p) => p.needsReimport).length ?? 0}`,
     `Manual password needs re-entry: ${snap?.manualPasswordNeedsReentry ? "yes" : "no"}`,
@@ -803,6 +882,235 @@ function showDiagnostics() {
       await navigator.clipboard.writeText(lines.join("\n"));
       toast(t("diagnosticsCopied"));
     },
+  });
+}
+
+// ------------------------------------------------- alternative routes
+// Optional extras under "Other route options"; WireGuard stays the
+// default route and its switch/profile UI is untouched.
+
+function renderAltProfiles(snap: Snapshot) {
+  const renderList = (listId: string, profiles: AltProfileMeta[]) => {
+    const list = $(listId);
+    list.innerHTML = "";
+    for (const profile of profiles) {
+      const inUse =
+        (snap.route.kind === "xray" || snap.route.kind === "ssh") &&
+        snap.route.profileId === profile.id;
+      const li = document.createElement("li");
+      li.className = "alt-item";
+      const hostKey =
+        profile.kind === "ssh"
+          ? `<span class="alt-meta">${profile.hostKeyFingerprint ? `${t("hostKeyFingerprint")}: ${escapeHtml(profile.hostKeyFingerprint)}` : t("hostKeyNotYet")}</span>`
+          : "";
+      li.innerHTML = `
+        <span class="p-main">
+          <span class="p-name">${escapeHtml(profile.name)}</span>
+          <span class="alt-meta">${escapeHtml(profile.summary)} · ${escapeHtml(profile.host)}:${profile.port}</span>
+          ${hostKey}
+        </span>
+        ${inUse ? `<span class="badge badge-ok">${t("routeInUse")}</span>` : `<button class="mini-btn" data-action="use">${t("useRoute")}</button>`}
+        ${profile.kind === "ssh" && profile.hostKeyFingerprint ? `<button class="mini-btn" data-action="reset-key">${t("resetHostKey")}</button>` : ""}
+        <button class="mini-btn danger" data-action="delete">${t("delete")}</button>`;
+      li.querySelector('[data-action="use"]')?.addEventListener("click", async () => {
+        await setRoute(
+          profile.kind === "ssh"
+            ? { kind: "ssh", profileId: profile.id }
+            : { kind: "xray", profileId: profile.id },
+        );
+      });
+      li.querySelector('[data-action="reset-key"]')?.addEventListener("click", () => {
+        showModal({
+          title: t("resetHostKeyTitle"),
+          bodyHtml: `<p>${t("resetHostKeyBody")}</p>`,
+          okLabel: t("resetHostKey"),
+          onOk: async () => {
+            await invoke("reset_ssh_host_key", { profileId: profile.id });
+          },
+        });
+      });
+      li.querySelector('[data-action="delete"]')?.addEventListener("click", () => {
+        showModal({
+          title: t("deleteAltTitle"),
+          bodyHtml: `<p>${t("deleteAltBody", { name: escapeHtml(profile.name) })}</p>`,
+          okLabel: t("delete"),
+          onOk: async () => {
+            await invoke("delete_alt_profile", { profileId: profile.id });
+          },
+        });
+      });
+      list.appendChild(li);
+    }
+  };
+  renderList("alt-list", snap.altProfiles.filter((p) => p.kind !== "ssh"));
+  renderList("ssh-list", snap.altProfiles.filter((p) => p.kind === "ssh"));
+}
+
+let sshAuthMethod = "password";
+let sshKeyPath: string | null = null;
+
+function updateSshAuthSegments() {
+  $("ssh-auth-password").classList.toggle("active", sshAuthMethod === "password");
+  $("ssh-auth-key").classList.toggle("active", sshAuthMethod === "key");
+  $("ssh-password-box").classList.toggle("hidden", sshAuthMethod !== "password");
+  $("ssh-key-box").classList.toggle("hidden", sshAuthMethod !== "key");
+}
+
+// ------------------------------------------------- account e-mail,
+// layout, tidy-up
+
+function showEmailModal(account: Account) {
+  showModal({
+    title: t("emailTitle", { name: account.name }),
+    bodyHtml: `
+      <p>${t("emailBody")}</p>
+      <label class="field-label" for="email-input">${t("accountEmail")}</label>
+      <input id="email-input" type="text" autocomplete="off" spellcheck="false"
+        placeholder="${t("emailPlaceholder")}" value="${escapeHtml(account.email ?? "")}">
+      <label class="check-row" for="email-autofill">
+        <input id="email-autofill" type="checkbox" ${account.emailAutofill ? "checked" : ""}>
+        <span>${t("emailAutofillToggle")}</span>
+      </label>`,
+    okLabel: t("save"),
+    extraLabel: account.email ? t("removeEmail") : undefined,
+    onExtra: async () => {
+      await invoke("set_account_email", {
+        accountId: account.id,
+        email: null,
+        autofill: true,
+      });
+      toast(t("emailRemoved"));
+    },
+    onOk: async () => {
+      const email = $<HTMLInputElement>("email-input").value.trim();
+      const autofill = $<HTMLInputElement>("email-autofill").checked;
+      await invoke("set_account_email", {
+        accountId: account.id,
+        email: email || null,
+        autofill,
+      });
+      toast(email ? t("emailSaved") : t("emailRemoved"));
+    },
+  });
+}
+
+/**
+ * Honest tidy-up: duplicates are detected from shared e-mail/name;
+ * "may need sign-in" is only a guess from the last URL seen. The
+ * dialog never deletes by itself — each action is confirmed.
+ */
+function showCookieModal(account: Account) {
+  showModal({
+    title: t("cookieTitle", { name: account.name }),
+    wide: true,
+    bodyHtml: `
+      <p class="modal-error">${t("cookieWarning")}</p>
+      <p>${account.hasStoredCookie ? t("cookieStored") : t("cookieNone")}</p>
+      <label class="field-label" for="cookie-paste">${t("cookiePasteLabel")}</label>
+      <textarea id="cookie-paste" rows="4" spellcheck="false" autocomplete="off"
+        placeholder="session=…; …"></textarea>
+      ${account.hasStoredCookie ? `<div class="row-gap">
+        <button id="cookie-apply-stored" class="btn btn-secondary" type="button">${t("cookieApplyStored")}</button>
+        <button id="cookie-remove" class="btn btn-danger" type="button">${t("cookieRemove")}</button>
+      </div>` : ""}`,
+    okLabel: t("cookieImportApply"),
+    onOk: async () => {
+      const paste = $<HTMLTextAreaElement>("cookie-paste").value;
+      await invoke("import_cookie", { accountId: account.id, paste });
+      toast(t("cookieApplied"));
+    },
+  });
+  document.getElementById("cookie-apply-stored")?.addEventListener("click", async () => {
+    try {
+      await invoke("apply_stored_cookie", { accountId: account.id });
+      toast(t("cookieApplied"));
+      $("modal-cancel").click();
+    } catch (error) {
+      fail(error);
+    }
+  });
+  document.getElementById("cookie-remove")?.addEventListener("click", async () => {
+    try {
+      await invoke("remove_stored_cookie", { accountId: account.id });
+      toast(t("cookieRemoved"));
+      $("modal-cancel").click();
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
+function showTidyModal() {
+  const snap = snapshot;
+  if (!snap) return;
+  const emailCounts = new Map<string, number>();
+  const nameCounts = new Map<string, number>();
+  for (const account of snap.accounts) {
+    if (account.email) {
+      const key = account.email.toLowerCase();
+      emailCounts.set(key, (emailCounts.get(key) ?? 0) + 1);
+    }
+    const name = account.name.trim().toLowerCase();
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  const rows = snap.accounts.map((account) => {
+    const duplicate =
+      (account.email && (emailCounts.get(account.email.toLowerCase()) ?? 0) > 1) ||
+      (nameCounts.get(account.name.trim().toLowerCase()) ?? 0) > 1;
+    const stale =
+      !account.lastUrl || /\/(login|signin|sign-in|auth)/i.test(account.lastUrl);
+    return { account, duplicate, stale };
+  });
+  const flagged = rows.filter((row) => row.duplicate || row.stale);
+  const body =
+    flagged.length === 0
+      ? `<p>${t("tidyAllGood")}</p>`
+      : flagged
+          .map(
+            ({ account, duplicate, stale }) => `
+        <div class="tidy-item" data-account="${escapeHtml(account.id)}">
+          <strong>${escapeHtml(account.name)}</strong>
+          ${account.email ? `<span class="alt-meta">${escapeHtml(account.email)}</span>` : ""}
+          ${duplicate ? `<span class="badge badge-no">${t("duplicateBadge")}</span>` : ""}
+          ${stale ? `<span class="badge badge-no">${account.lastUrl ? t("mayNeedSignIn") : t("neverOpened")}</span>` : ""}
+          <div class="row-gap">
+            <button class="btn btn-secondary" data-tidy="clear">${t("clearProfileData")}</button>
+            <button class="btn btn-danger" data-tidy="delete">${t("delete")}</button>
+          </div>
+        </div>`,
+          )
+          .join("");
+  showModal({
+    title: t("tidyTitle"),
+    wide: true,
+    bodyHtml: `<p>${t("tidyNote")}</p>${body}`,
+    okLabel: t("tourDone"),
+    cancelLabel: null,
+  });
+  document.querySelectorAll<HTMLElement>(".tidy-item").forEach((item) => {
+    const account = snap.accounts.find((a) => a.id === item.dataset.account);
+    if (!account) return;
+    item.querySelector('[data-tidy="clear"]')?.addEventListener("click", () => {
+      showModal({
+        title: t("clearDataTitle"),
+        bodyHtml: `<p>${t("clearDataBody", { name: escapeHtml(account.name) })}</p>`,
+        okLabel: t("clearProfileData"),
+        onOk: async () => {
+          await invoke("clear_account_data", { accountId: account.id });
+          toast(t("clearDataDone"));
+        },
+      });
+    });
+    item.querySelector('[data-tidy="delete"]')?.addEventListener("click", () => {
+      showModal({
+        title: t("deleteAccountTitle"),
+        bodyHtml: `<p>${t("deleteAccountBody", { name: escapeHtml(account.name) })}</p>`,
+        okLabel: t("delete"),
+        onOk: async () => {
+          await invoke("delete_account", { accountId: account.id });
+        },
+      });
+    });
   });
 }
 
@@ -883,6 +1191,87 @@ function wireEvents() {
       fail(error);
     }
   });
+
+  // Optional alternative routes.
+  $("alt-add").addEventListener("click", async () => {
+    const link = $<HTMLTextAreaElement>("alt-link").value.trim();
+    const name = $<HTMLInputElement>("alt-name").value.trim();
+    try {
+      await invoke("import_alt_link", { name, link });
+      $<HTMLTextAreaElement>("alt-link").value = "";
+      $<HTMLInputElement>("alt-name").value = "";
+      toast(t("linkAdded"));
+    } catch (error) {
+      fail(error);
+    }
+  });
+  $("ssh-auth-password").addEventListener("click", () => {
+    sshAuthMethod = "password";
+    updateSshAuthSegments();
+  });
+  $("ssh-auth-key").addEventListener("click", () => {
+    sshAuthMethod = "key";
+    updateSshAuthSegments();
+  });
+  $("ssh-key-pick").addEventListener("click", async () => {
+    try {
+      const path = await invoke<string | null>("pick_ssh_key_file");
+      if (path) {
+        sshKeyPath = path;
+        $("ssh-key-state").textContent = t("sshKeyChosen");
+      }
+    } catch (error) {
+      fail(error);
+    }
+  });
+  $("ssh-add").addEventListener("click", async () => {
+    const name = $<HTMLInputElement>("ssh-name").value.trim();
+    const host = $<HTMLInputElement>("ssh-host").value.trim();
+    const port = Number($<HTMLInputElement>("ssh-port").value) || 22;
+    const username = $<HTMLInputElement>("ssh-user").value.trim();
+    try {
+      await invoke("save_ssh_profile", {
+        input: {
+          name,
+          host,
+          port,
+          username,
+        password:
+          sshAuthMethod === "password"
+            ? $<HTMLInputElement>("ssh-pass").value
+            : null,
+        keyPath: sshAuthMethod === "key" ? sshKeyPath : null,
+          keyPassphrase:
+            sshAuthMethod === "key"
+              ? $<HTMLInputElement>("ssh-key-pass").value || null
+              : null,
+        },
+      });
+      $<HTMLInputElement>("ssh-pass").value = "";
+      $<HTMLInputElement>("ssh-key-pass").value = "";
+      toast(t("sshAdded"));
+    } catch (error) {
+      fail(error);
+    }
+  });
+  updateSshAuthSegments();
+
+  // Account layout + tidy-up.
+  $("view-list").addEventListener("click", async () => {
+    try {
+      await invoke("set_account_view", { view: "list" });
+    } catch (error) {
+      fail(error);
+    }
+  });
+  $("view-grid").addEventListener("click", async () => {
+    try {
+      await invoke("set_account_view", { view: "grid" });
+    } catch (error) {
+      fail(error);
+    }
+  });
+  $("tidy-accounts").addEventListener("click", showTidyModal);
 
   $("add-account").addEventListener("click", () => {
     const count = (snapshot?.accounts.length ?? 0) + 1;
@@ -990,6 +1379,26 @@ function wireEvents() {
     const target = event.target as HTMLElement;
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
     if (modalOpen) return;
+    // Account switching from the shell (inside the account page the
+    // init script signals the same switch; see isolation.rs).
+    if (mod && !typing && /^[1-9]$/.test(event.key) && snapshot) {
+      const account = snapshot.accounts[Number(event.key) - 1];
+      if (account) {
+        event.preventDefault();
+        try { await invoke("switch_account", { accountId: account.id }); } catch (error) { fail(error); }
+      }
+      return;
+    }
+    if (event.ctrlKey && event.key === "Tab" && snapshot && snapshot.accounts.length > 1) {
+      event.preventDefault();
+      const accounts = snapshot.accounts;
+      const current = Math.max(0, accounts.findIndex((a) => a.id === snapshot?.activeAccountId));
+      const index = event.shiftKey
+        ? (current + accounts.length - 1) % accounts.length
+        : (current + 1) % accounts.length;
+      try { await invoke("switch_account", { accountId: accounts[index].id }); } catch (error) { fail(error); }
+      return;
+    }
     if ((mod && (event.key === "r" || event.key === "R")) || event.key === "F5") {
       event.preventDefault();
       try { await invoke("nav_action", { action: "reload" }); } catch (error) { fail(error); }
@@ -1036,6 +1445,34 @@ function wireEvents() {
     $(id).addEventListener("change", applyAppSettings);
   }
 
+  $("download-dir-pick").addEventListener("click", async () => {
+    try {
+      const path = await invoke<string | null>("pick_download_dir");
+      if (path) await invoke("set_download_dir", { path });
+    } catch (error) {
+      fail(error);
+    }
+  });
+  $("download-dir-default").addEventListener("click", async () => {
+    try {
+      await invoke("set_download_dir", { path: null });
+    } catch (error) {
+      fail(error);
+    }
+  });
+  const applyNotificationSettings = async () => {
+    try {
+      await invoke("set_notification_settings", {
+        enabled: $<HTMLInputElement>("set-notifications").checked,
+        sound: $<HTMLInputElement>("set-notification-sound").checked,
+      });
+    } catch (error) {
+      fail(error);
+    }
+  };
+  $("set-notifications").addEventListener("change", applyNotificationSettings);
+  $("set-notification-sound").addEventListener("change", applyNotificationSettings);
+
   $("leak-test").addEventListener("click", async () => {
     try {
       await invoke("open_leak_test");
@@ -1046,21 +1483,40 @@ function wireEvents() {
 
   const showUpdate = (info: { latestVersion: string; releaseUrl: string } | null, manual: boolean) => {
     const note = $("update-note");
+    const card = $("update-card");
     if (info) {
-      note.innerHTML = t("updateAvailable", {
-        version: escapeHtml(info.latestVersion),
-        link: `<a href="#" id="update-open">${t("openReleasePage")}</a>`,
+      note.classList.add("hidden");
+      $("update-card-body").textContent = t("updateCardBody", {
+        version: info.latestVersion,
       });
-      note.classList.remove("hidden");
-      document.getElementById("update-open")?.addEventListener("click", async (event) => {
-        event.preventDefault();
+      card.classList.remove("hidden");
+      if (!manual) {
+        void invoke("send_notification", {
+          title: t("updateCardTitle"),
+          body: t("updateCardBody", { version: info.latestVersion }),
+        }).catch(() => {});
+      }
+      $<HTMLButtonElement>("update-download").onclick = async () => {
         try {
           await invoke("open_external", { url: info.releaseUrl });
         } catch (error) {
           fail(error);
         }
-      });
+      };
+      $<HTMLButtonElement>("update-later").onclick = () => {
+        card.classList.add("hidden");
+      };
+      $<HTMLButtonElement>("update-skip").onclick = async () => {
+        try {
+          await invoke("skip_update_version", { version: info.latestVersion });
+          card.classList.add("hidden");
+          toast(t("updateSkipped", { version: info.latestVersion }));
+        } catch (error) {
+          fail(error);
+        }
+      };
     } else if (manual) {
+      card.classList.add("hidden");
       note.textContent = t("latestVersion");
       note.classList.remove("hidden");
     }
@@ -1331,6 +1787,12 @@ const TOUR_STEPS: TourStep[] = [
   { target: "#import-profile", titleKey: "tourImportTitle", bodyKey: "tourImportBody" },
   { target: "#vpn-switch", titleKey: "tourVpnTitle", bodyKey: "tourVpnBody" },
   {
+    target: "#alt-box",
+    titleKey: "tourAltTitle",
+    bodyKey: "tourAltBody",
+    openDetails: "alt-box",
+  },
+  {
     target: "#privacy-box",
     titleKey: "tourPrivacyTitle",
     bodyKey: "tourPrivacyBody",
@@ -1475,6 +1937,14 @@ function wireOnboarding() {
 }
 
 async function main() {
+  // Panel/webview failures in the shell are persisted to
+  // startup-error.txt in the data folder (see diag.rs).
+  window.addEventListener("error", (event) => {
+    void invoke("report_startup_error", {
+      stage: "shell panel",
+      error: String(event.message ?? "unknown error").slice(0, 500),
+    }).catch(() => {});
+  });
   wireEvents();
   wireOnboarding();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
@@ -1482,6 +1952,25 @@ async function main() {
   await listen<MediaPermissionRequest>("media-permission-request", (event) =>
     promptMediaPermission(event.payload),
   );
+  await listen("notification-sound", () => {
+    // Short two-tone chime, generated locally; no audio asset and
+    // nothing about chat content.
+    try {
+      const ctx = new AudioContext();
+      [880, 1320].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.08, ctx.currentTime + i * 0.12);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.12 + 0.18);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(ctx.currentTime + i * 0.12);
+        osc.stop(ctx.currentTime + i * 0.12 + 0.2);
+      });
+    } catch {
+      // Sound is optional decoration; never break the app for it.
+    }
+  });
   const initial = await invoke<Snapshot>("get_snapshot");
   render(initial);
   if (initial.needsOnboarding) {

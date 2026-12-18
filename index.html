@@ -20,7 +20,14 @@
     <section class="accounts" aria-label="Muse accounts">
       <div class="card-head">
         <h2 data-i18n="accounts">Accounts</h2>
-        <button id="add-account" class="btn btn-ghost" data-i18n="addAccount">+ Add account</button>
+        <span class="head-actions">
+          <span class="segmented segmented-small" role="group" aria-label="Account layout">
+            <button id="view-list" class="seg active" type="button" data-i18n="viewList">List</button>
+            <button id="view-grid" class="seg" type="button" data-i18n="viewGrid">Grid</button>
+          </span>
+          <button id="tidy-accounts" class="btn btn-ghost" data-i18n="tidyAccounts">Tidy up</button>
+          <button id="add-account" class="btn btn-ghost" data-i18n="addAccount">+ Add account</button>
+        </span>
       </div>
       <ul id="account-list" class="account-list"></ul>
       <p class="note" data-i18n="accountsNote">Each account has a fully separate login. Switching accounts never changes the IP — the Internet route below decides that.</p>
@@ -73,6 +80,48 @@
           <button id="manual-apply" class="btn btn-primary btn-block" data-i18n="useProxy">Use this proxy</button>
           <p class="note" data-i18n="proxyNote">Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.</p>
         </div>
+      </details>
+
+      <details id="alt-box">
+        <summary data-i18n="otherRoutes">Other route options</summary>
+        <p class="note" data-i18n="otherRoutesNote">Optional extras. The WireGuard VPN above stays the default — most people never need these. Same fail-closed protection applies.</p>
+
+        <label class="field-label" data-i18n="altLinkTitle">VLESS / VMess link</label>
+        <p class="note" data-i18n="altLinkNote">Paste a vless:// or vmess:// link from your own server or provider (TCP/WebSocket + TLS, REALITY, or no TLS). It is stored encrypted on this device only.</p>
+        <textarea id="alt-link" rows="3" spellcheck="false" autocomplete="off" data-i18n-placeholder="altLinkPlaceholder" placeholder="vless://… or vmess://…"></textarea>
+        <label class="field-label" for="alt-name" data-i18n="altNameOptional">Name (optional)</label>
+        <input id="alt-name" type="text" autocomplete="off" spellcheck="false">
+        <button id="alt-add" class="btn btn-primary btn-block" data-i18n="addLinkProfile">Add link profile</button>
+        <ul id="alt-list" class="profile-list"></ul>
+
+        <label class="field-label" data-i18n="sshTitle">SSH tunnel to your VPS</label>
+        <p class="note" data-i18n="sshNote">Route accounts through your own VPS over SSH. Login details are stored encrypted. The server's host key fingerprint is remembered on first connect; if it ever changes, the route is blocked with a warning.</p>
+        <label class="field-label" for="ssh-name" data-i18n="altNameOptional">Name (optional)</label>
+        <input id="ssh-name" type="text" autocomplete="off" spellcheck="false">
+        <label class="field-label" for="ssh-host" data-i18n="sshHost">VPS host</label>
+        <input id="ssh-host" type="text" placeholder="e.g. vps.example.com" autocomplete="off" spellcheck="false">
+        <label class="field-label" for="ssh-port" data-i18n="sshPort">SSH port</label>
+        <input id="ssh-port" type="number" min="1" max="65535" placeholder="22">
+        <label class="field-label" for="ssh-user" data-i18n="sshUsername">SSH username</label>
+        <input id="ssh-user" type="text" autocomplete="off" spellcheck="false">
+        <div class="segmented" role="tablist" aria-label="SSH sign-in method">
+          <button id="ssh-auth-password" class="seg active" type="button" data-i18n="sshAuthPassword">Password</button>
+          <button id="ssh-auth-key" class="seg" type="button" data-i18n="sshAuthKey">Key file</button>
+        </div>
+        <div id="ssh-password-box">
+          <label class="field-label" for="ssh-pass" data-i18n="sshPassword">SSH password</label>
+          <input id="ssh-pass" type="password" autocomplete="off">
+        </div>
+        <div id="ssh-key-box" class="hidden">
+          <div class="row-gap">
+            <button id="ssh-key-pick" class="btn btn-secondary" data-i18n="sshKeyPick">Choose private key file…</button>
+            <span id="ssh-key-state" class="note"></span>
+          </div>
+          <label class="field-label" for="ssh-key-pass" data-i18n="sshKeyPassphrase">Key passphrase (if any)</label>
+          <input id="ssh-key-pass" type="password" autocomplete="off">
+        </div>
+        <button id="ssh-add" class="btn btn-primary btn-block" data-i18n="addSshProfile">Add SSH profile</button>
+        <ul id="ssh-list" class="profile-list"></ul>
       </details>
       <p id="crypto-warning" class="note note-warn hidden" data-i18n="cryptoWarning">OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.</p>
     </section>
@@ -131,6 +180,16 @@
           <button id="check-update" class="btn btn-secondary" data-i18n="checkUpdates">Check for updates</button>
         </div>
         <p id="update-note" class="note hidden"></p>
+        <div id="update-card" class="update-card hidden">
+          <strong data-i18n="updateCardTitle">Update available</strong>
+          <p id="update-card-body" class="note"></p>
+          <div class="row-gap">
+            <button id="update-download" class="btn btn-primary" data-i18n="updateDownload">Download</button>
+            <button id="update-later" class="btn btn-secondary" data-i18n="updateLater">Later</button>
+            <button id="update-skip" class="btn btn-ghost" data-i18n="updateSkip">Skip this version</button>
+          </div>
+        </div>
+        <p id="startup-error-note" class="note note-warn hidden"></p>
         <label class="check-row" for="set-check-updates">
           <input id="set-check-updates" type="checkbox" checked>
           <span data-i18n="checkUpdatesStartup">Check for updates on startup</span>
@@ -164,6 +223,22 @@
           <option value="30">30 minutes</option>
           <option value="60">60 minutes</option>
         </select>
+        <label class="field-label" data-i18n="downloadFolder">Download folder</label>
+        <p class="note" id="download-dir-note"></p>
+        <div class="row-gap">
+          <button id="download-dir-pick" class="btn btn-secondary" data-i18n="chooseFolder">Choose folder…</button>
+          <button id="download-dir-default" class="btn btn-ghost" data-i18n="useDefaultFolder">Use default</button>
+        </div>
+        <label class="check-row" for="set-notifications">
+          <input id="set-notifications" type="checkbox" checked>
+          <span data-i18n="notificationsLabel">System notifications (route drop/reconnect, update, download finished)</span>
+        </label>
+        <label class="check-row" for="set-notification-sound">
+          <input id="set-notification-sound" type="checkbox">
+          <span data-i18n="notificationSoundLabel">Play a short sound with notifications</span>
+        </label>
+        <p class="note" data-i18n="shortcutsNote">Shortcuts: Ctrl+1…9 switch account, Ctrl+Tab next account, Ctrl+Shift+Tab previous.</p>
+        <p class="note" data-i18n="quotaNote">Muse does not offer a stable way for other apps to read account quota/credits, so Muse Deck shows session status and last active instead of inventing numbers.</p>
         <p class="note" id="lock-note">App lock is off. While locked, account pages are hidden and account traffic is blocked until you unlock.</p>
       </details>
     </section>

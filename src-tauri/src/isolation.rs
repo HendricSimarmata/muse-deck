@@ -451,7 +451,7 @@ pub fn effective(
                 "Auto · location unknown, using UTC".to_string(),
             ),
         },
-        RoutePref::Manual { .. } => (
+        RoutePref::Manual { .. } | RoutePref::Xray { .. } | RoutePref::Ssh { .. } => (
             timezone_info("UTC"),
             "Auto · proxy location unknown, using UTC".to_string(),
         ),
@@ -562,6 +562,16 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
       }} else if (event.altKey && event.key === 'ArrowRight') {{
         event.preventDefault();
         history.forward();
+      }} else if (mod && /^[1-9]$/.test(event.key)) {{
+        // Account switching: the shell never sees keys typed into
+        // the account page and the page has no IPC, so signal via a
+        // special path the Rust navigation handler intercepts,
+        // denies, and turns into a switch. Nothing is ever loaded.
+        event.preventDefault();
+        location.assign('/__muse-deck-switch/' + event.key);
+      }} else if (event.ctrlKey && event.key === 'Tab') {{
+        event.preventDefault();
+        location.assign('/__muse-deck-switch/' + (event.shiftKey ? 'prev' : 'next'));
       }}
     }}, true);
   }} catch (e) {{}}

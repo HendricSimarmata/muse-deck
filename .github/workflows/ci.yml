@@ -29,6 +29,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: node scripts/fetch-wireproxy.mjs
+      - run: node scripts/fetch-xray.mjs
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
@@ -74,6 +75,7 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: node scripts/fetch-wireproxy.mjs ${{ matrix.target }}
+      - run: node scripts/fetch-xray.mjs ${{ matrix.target }}
       - name: Build installers
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
       - name: Upload installers

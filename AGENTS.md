@@ -28,7 +28,17 @@ updating must never be forced through onboarding.
   entry point; do not loosen its whitelist.
 - The wireproxy binary never enters git. Version + SHA-256 are pinned in
   `scripts/fetch-wireproxy.mjs`; bumping the version means updating
-  checksums from the official release and re-running tests.
+  checksums from the official release and re-running tests. Same for
+  the Xray core (`scripts/fetch-xray.mjs`, optional VLESS/VMess route
+  only — WireGuard stays the default and its UI must not be
+  cluttered by the alternatives). VLESS/VMess links, SSH logins, and
+  imported session cookies are vault secrets: never frontend (except
+  the paste the user just typed), logs, or git. SSH host keys are
+  TOFU: a changed fingerprint blocks; reset is an explicit user
+  action. Cookie import accepts muse.ai cookies only, injects into
+  that one account, and never auto-re-applies after sign-out/clear.
+  No per-account quota/credit numbers: there is no stable supported
+  source, so session status + last active is the honest ceiling.
 - Never bundle anyone's VPN account/config. Providers that cannot offer
   manual WireGuard configs (ExpressVPN, PIA) stay labeled "not supported
   yet" until a real OpenVPN engine exists — no fake importers.
@@ -108,7 +118,7 @@ npm run typecheck && npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
-npm run fetch:wireproxy
+npm run fetch:engines
 npm run tauri build   # installers for your OS; CI covers all three
 ```
 
