@@ -174,6 +174,7 @@ def open_drawer():
     deadline = time.time() + 15
     while time.time() < deadline:
         if drawer_open():
+            time.sleep(1.2)  # tunggu animasi geser drawer selesai
             print("[ok] drawer terbuka", flush=True)
             return
         time.sleep(1.0)
@@ -606,7 +607,17 @@ def main():
     if switch is None:
         save_debug("switch-vpn-tidak-ketemu")
         raise AssertionError("switch VPN tidak ketemu")
-    tap_node(switch, x_frac=0.92)
+    for _attempt in range(3):
+        tap_node(switch, x_frac=0.85)
+        time.sleep(2)
+        xml = dump_ui()
+        now = find(xml, text="VPN", cls="Switch")
+        if (now is not None and now.get("checked") == "true") or \
+                find(xml, contains="Menyambung VPN") is not None or \
+                find(xml, text="OK") is not None:
+            break
+        switch = now or switch
+        print("[info] switch VPN belum berubah, ketuk lagi", flush=True)
     # Dialog consent sistem bisa lambat tampil di emulator CI: tunggu.
     consent_ok = None
     for _ in range(25):
