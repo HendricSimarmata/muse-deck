@@ -3275,10 +3275,15 @@ class MainActivity : AppCompatActivity() {
             accounts.add(Account(UUID.randomUUID().toString(), s("Akun 1", "Account 1")))
         }
         store.saveAccounts(accounts)
-        activeAccountId = accounts.first().id
-        store.activeAccountId = activeAccountId
-        renderAccounts()
-        showAccount(activeAccountId!!, loadHome = !vpnState.blocked)
+        if (accounts.none { it.id == activeAccountId }) {
+            // Yang dihapus akun aktif: pindah ke akun pertama.
+            activeAccountId = accounts.first().id
+            store.activeAccountId = activeAccountId
+            renderAccounts()
+            showAccount(activeAccountId!!, loadHome = !vpnState.blocked)
+        } else {
+            renderAccounts()
+        }
         toast(s("Akun dihapus.", "Account deleted."))
     }
 
@@ -4567,11 +4572,17 @@ class MainActivity : AppCompatActivity() {
         if (::manageProfilesButton.isInitialized) {
             val selectedProfile =
                 profiles.firstOrNull { it.id == store.selectedProfileId }
-            manageProfilesButton.text =
-                s("Kelola profil VPN", "Manage VPN profiles") +
-                    (selectedProfile?.let {
-                        s(" (terpilih: ${it.name})", " (selected: ${it.name})")
-                    } ?: s(" (belum ada profil)", " (no profile yet)"))
+            manageProfilesButton.text = if (selectedProfile != null) {
+                s(
+                    "Kelola profil VPN (terpilih: ${selectedProfile.name})",
+                    "Manage VPN profiles (selected: ${selectedProfile.name})"
+                )
+            } else {
+                s(
+                    "Kelola profil VPN (belum ada profil)",
+                    "Manage VPN profiles (no profile yet)"
+                )
+            }
         }
         statusText.setTextColor(
             when (state.status) {

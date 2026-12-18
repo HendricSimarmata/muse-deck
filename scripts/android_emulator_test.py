@@ -193,6 +193,18 @@ def tap_account_row(name):
     tap_node(row)
 
 
+def scroll_drawer_until(desc=None, text=None, tries=8):
+    open_drawer()
+    for _ in range(tries):
+        xml = dump_ui()
+        node = find(xml, desc=desc) if desc else find(xml, text=text)
+        if node is not None and bounds_center(node)[1] <= 1500:
+            return node
+        adb("shell", "input", "swipe", "300", "1400", "300", "600", "300")
+        time.sleep(1.0)
+    raise AssertionError(f"target drawer tidak terjangkau: {desc or text}")
+
+
 def open_settings_row(row_text, settings_text=None):
     # Semua menu sekarang baris di drawer \u2630 (Pengaturan/Jalur
     # internet). Buka drawer, scroll bila baris di bawah lipatan.
@@ -547,8 +559,10 @@ def main():
     open_settings_row("Privasi")
     wait_for("dialog Privasi", contains="Privasi / isolasi")
     screenshot("privacy-dialog")
-    node, _ = wait_for("tombol Tutup privasi", text="Tutup")
-    tap_node(node)
+    adb("shell", "input", "keyevent", "4")  # BACK dari pengaturan
+    time.sleep(1.2)
+    wait_for("kembali ke utama sesudah Back dari Privasi", text="\u2630")
+    print("[ok] Back dari dialog Privasi kembali ke utama", flush=True)
     open_settings_row("Tes kebocoran")
     wait_for("hasil tes kebocoran", contains="IP publik yang terlihat", timeout=30)
     wait_for("gps diblokir di tes", contains="Lokasi GPS: diblokir")
@@ -595,6 +609,17 @@ def main():
     screenshot("vpn-failed-blocked")
     print("[ok] VPN endpoint dummy -> gagal fail-closed, UI jujur", flush=True)
     assert_no_crash()
+    # Tombol Coba lagi di overlay benar-benar menyambung ulang
+    # (dan gagal lagi dengan jujur, endpoint dummy tetap mati).
+    close_drawer()
+    node, _ = wait_for("tombol Coba lagi overlay", text="Coba lagi")
+    tap_node(node)
+    wait_for("retry: menyambung lagi", contains="Menyambung VPN", timeout=20)
+    wait_for("retry: gagal lagi fail-closed", contains="VPN gagal",
+             timeout=60)
+    screenshot("vpn-retry-failed-blocked")
+    print("[ok] Coba lagi VPN klik nyata -> sambung ulang -> gagal jujur",
+          flush=True)
 
     # --- matikan VPN -> Direct ---
     close_drawer()
@@ -1079,6 +1104,119 @@ def main():
     close_drawer()
     adb("shell", "cmd", "uimode", "night", "no")
     print("[ok] tema gelap: utama + drawer tampil", flush=True)
+
+    # --- QA: 11 akun, nama panjang, campuran On/Off ---
+    for n in range(3, 12):
+        open_drawer()
+        node = scroll_drawer_until(text="+ Tambah akun")
+        tap_node(node)
+        wait_for(f"dialog Tambah akun ke-{n}", text="Tambah akun")
+        node, _ = wait_for(f"tombol Tambah ke-{n}", text="Tambah")
+        tap_node(node)
+        wait_for(f"akun aktif Akun {n}", text=f"Akun {n}")
+    open_drawer()
+    wait_for("11 akun di drawer", contains="Akun (11)")
+    screenshot("drawer-11-accounts-top")
+    assert_within_screen(dump_ui(), "drawer 11 akun")
+    node = scroll_drawer_until(text="+ Tambah akun")
+    screenshot("drawer-11-accounts-scrolled")
+    wait_for("Jalur internet terjangkau sesudah 11 akun",
+             text="Jalur internet")
+    print("[ok] 11 akun: drawer scroll rapi sampai Jalur internet",
+          flush=True)
+    close_drawer()
+    screenshot("main-11-accounts-drawer-closed")
+    wait_for("webview area tetap ada (bar bawah)", desc="Muat ulang halaman")
+    # Ganti nama akun aktif jadi sangat panjang lewat menu ...
+    node = scroll_drawer_until(desc="Menu akun Akun 11")
+    tap_node(node)
+    node, _ = wait_for("menu Ganti nama akun", text="Ganti nama akun")
+    tap_node(node)
+    wait_for("dialog Ganti nama akun", text="Ganti nama akun")
+    xml = dump_ui()
+    edit = find(xml, cls="EditText")
+    assert edit is not None, "field nama tidak ketemu"
+    tap_node(edit)
+    adb("shell", "input", "keycombination", "113", "29")  # Ctrl+A
+    time.sleep(0.5)
+    type_slow("Akun_Kerja_Utama_Sangat_Panjang_Sekali_2026")
+    adb("shell", "input", "keyevent", "4")
+    time.sleep(1)
+    node, _ = wait_for("tombol Simpan nama", text="Simpan")
+    tap_node(node)
+    wait_for("nama panjang di bar atas",
+             contains="Akun_Kerja_Utama_Sangat_Panjang")
+    assert_within_screen(dump_ui(), "bar atas nama panjang")
+    screenshot("main-long-account-name")
+    print("[ok] nama akun sangat panjang tidak keluar layar", flush=True)
+    # Campuran On/Off: tidurkan Akun 2 lalu Akun 1 dari drawer.
+    open_drawer()
+    switches = find_all(dump_ui(), desc="Akun bangun")
+    assert len(switches) >= 2, "switch akun untuk campuran On/Off"
+    tap_node(switches[1], x_frac=0.85)
+    time.sleep(1)
+    switches = find_all(dump_ui(), desc="Akun bangun")
+    tap_node(switches[0], x_frac=0.85)
+    wait_for("status tidur campuran", contains="Tidur (hemat RAM)")
+    wait_for("switch Off campuran", text="Off")
+    wait_for("switch On campuran", text="On")
+    screenshot("drawer-mixed-on-off")
+    print("[ok] campuran On/Off di daftar 11 akun", flush=True)
+    close_drawer()
+
+    # --- QA: rotasi landscape ---
+    adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
+    adb("shell", "settings", "put", "system", "user_rotation", "1")
+    time.sleep(3)
+    wait_for("layar utama landscape", text="\u2630")
+    screenshot("main-landscape")
+    open_drawer()
+    screenshot("drawer-landscape")
+    close_drawer()
+    adb("shell", "settings", "put", "system", "user_rotation", "0")
+    adb("shell", "settings", "put", "system", "accelerometer_rotation", "1")
+    time.sleep(3)
+    wait_for("kembali portrait", text="\u2630")
+    print("[ok] rotasi landscape + drawer, kembali portrait", flush=True)
+
+    # --- QA: hapus akun AKTIF saat drawer terbuka ---
+    node = scroll_drawer_until(
+        desc="Menu akun Akun_Kerja_Utama_Sangat_Panjang_Sekali_2026")
+    tap_node(node)
+    node, _ = wait_for("menu Hapus akun", text="Hapus akun")
+    tap_node(node)
+    wait_for("konfirmasi hapus akun aktif", contains="Hapus akun")
+    screenshot("delete-active-account-confirm")
+    node, _ = wait_for("tombol Hapus", text="Hapus")
+    tap_node(node)
+    time.sleep(2)
+    xml = dump_ui()
+    assert find(xml, contains="Akun_Kerja_Utama") is None, \
+        "akun aktif terhapus masih tampil"
+    wait_for("akun pengganti tampil di bar atas", text="Akun 1")
+    screenshot("after-delete-active-account")
+    print("[ok] hapus akun aktif: fallback akun pertama tampil",
+          flush=True)
+
+    # --- QA: tidurkan akun AKTIF dari drawer ---
+    # Akun 1 sedang tidur (campuran tadi): bangunkan lewat barisnya,
+    # lalu tidurkan lagi lewat switch-nya selagi aktif.
+    tap_account_row("Akun 1")
+    wait_for("Akun 1 aktif sesudah bangun", text="Akun 1")
+    open_drawer()
+    switches = find_all(dump_ui(), desc="Akun bangun")
+    assert switches, "switch Akun 1 aktif tidak ketemu"
+    tap_node(switches[0], x_frac=0.85)
+    time.sleep(2)
+    xml = dump_ui()
+    assert find(xml, text="Akun 1") is not None  # barisnya tetap ada
+    screenshot("drawer-sleep-active-account")
+    close_drawer()
+    xml = dump_ui()
+    top = find(xml, text="Akun 1")
+    print("[ok] tidurkan akun aktif dari drawer: UI tetap hidup, "
+          f"bar atas Akun 1 node={'ada' if top else 'pindah'}",
+          flush=True)
     assert_no_crash()
     print("EMULATOR TEST LULUS", flush=True)
 
