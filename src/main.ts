@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PROVIDERS, providerById } from "./providers";
+import { setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
 
 interface Account {
   id: string;
@@ -96,6 +97,9 @@ interface Snapshot {
   autoLockMinutes: number;
   locked: boolean;
   mediaPermissions: MediaPermission[];
+  uiLanguage: string | null;
+  tourDone: boolean;
+  needsOnboarding: boolean;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -119,7 +123,7 @@ function toast(text: string) {
 }
 
 function fail(error: unknown) {
-  toast(typeof error === "string" ? error : "Something went wrong.");
+  toast(typeof error === "string" ? error : t("somethingWrong"));
 }
 
 // --------------------------------------------------------------- modal
@@ -200,7 +204,7 @@ function showModal(options: ModalOptions) {
     cancel.classList.add("hidden");
   } else {
     cancel.classList.remove("hidden");
-    cancel.textContent = options.cancelLabel ?? "Cancel";
+    cancel.textContent = options.cancelLabel ?? t("cancel");
   }
   // Explicit <summary> toggling inside dialogs: native details
   // toggling proved unreliable in the Linux webview smoke test
@@ -277,7 +281,7 @@ function showModal(options: ModalOptions) {
     } catch (error) {
       // Show the error inside the modal (visible, copyable) instead of
       // only a toast that the native account view could cover.
-      const text = typeof error === "string" ? error : "Something went wrong.";
+      const text = typeof error === "string" ? error : t("somethingWrong");
       let errorEl = document.getElementById("modal-error");
       if (!errorEl) {
         errorEl = document.createElement("p");
@@ -318,6 +322,19 @@ function applyTheme(theme: string) {
 
 function render(snap: Snapshot) {
   snapshot = snap;
+  // App UI language: the stored choice wins; until the user picks,
+  // follow the system language (Indonesian system -> Bahasa
+  // Indonesia, anything else -> English). Separate from the
+  // privacy-isolation language pages see.
+  const lang: UiLanguage =
+    snap.uiLanguage === "id" || snap.uiLanguage === "en"
+      ? snap.uiLanguage
+      : navigator.language?.toLowerCase().startsWith("id")
+        ? "id"
+        : "en";
+  if (lang !== uiLanguage()) setUiLanguage(lang);
+  const langSelect = $<HTMLSelectElement>("set-ui-language");
+  if (document.activeElement !== langSelect) langSelect.value = lang;
   applyTheme(snap.theme);
   $("version-note").textContent = `Muse Deck v${snap.version} · Rust + Tauri`;
 
@@ -361,58 +378,55 @@ function render(snap: Snapshot) {
 
   if (snap.phase === "off") {
     dot.className = "dot dot-off";
-    status.textContent = "Direct";
+    status.textContent = t("direct");
     ipLine.innerHTML = snap.publicIp
-      ? `Public IP <strong>${escapeHtml(snap.publicIp)}</strong>`
-      : "Public IP check unavailable right now. Tap the IP chip to retry.";
-    placeholderTitle.textContent = "Preparing your account…";
-    placeholderText.textContent = "One moment.";
+      ? `${t("publicIp")} <strong>${escapeHtml(snap.publicIp)}</strong>`
+      : t("ipUnavailable");
+    placeholderTitle.textContent = t("preparing");
+    placeholderText.textContent = t("oneMoment");
   } else if (snap.phase === "connecting") {
     dot.className = "dot dot-busy";
     const reconnecting = snap.message?.startsWith("Reconnecting") ?? false;
     status.textContent = snap.locked
-      ? "Locked"
+      ? t("locked")
       : reconnecting
-        ? "Reconnecting…"
+        ? t("reconnecting")
       : snap.route.kind === "manual"
-        ? "Connecting proxy…"
-        : "Connecting VPN…";
-    ipLine.textContent = "Account traffic is blocked until the new IP is verified.";
-    placeholderTitle.textContent = "Connecting…";
-    placeholderText.textContent =
-      "Account pages are paused so nothing can leak on your real IP. They reload automatically once the new IP is proven.";
+        ? t("connectingProxy")
+        : t("connectingVpn");
+    ipLine.textContent = t("blockedUntilVerified");
+    placeholderTitle.textContent = t("connecting");
+    placeholderText.textContent = t("connectingPlaceholder");
     if (connectingTooLong) {
       routeActions.classList.remove("hidden");
-      message.textContent =
-        "This is taking longer than usual. You can keep waiting, try again, or switch to Direct.";
+      message.textContent = t("connectingTooLong");
     }
   } else if (snap.phase === "connected") {
     dot.className = "dot dot-on";
-    status.textContent = snap.route.kind === "manual" ? "Proxy connected" : "VPN connected";
+    status.textContent = snap.route.kind === "manual" ? t("proxyConnected") : t("vpnConnected");
     ipLine.innerHTML =
       snap.directIp && snap.publicIp
         ? `<span class="from">${escapeHtml(snap.directIp)}</span> → <strong>${escapeHtml(snap.publicIp)}</strong>`
         : snap.publicIp
-          ? `Public IP <strong>${escapeHtml(snap.publicIp)}</strong>`
+          ? `${t("publicIp")} <strong>${escapeHtml(snap.publicIp)}</strong>`
           : "";
     placeholderTitle.textContent = "Preparing your account…";
     placeholderText.textContent = "One moment.";
   } else {
     dot.className = "dot dot-fail";
-    status.textContent = "Blocked — route failed";
-    ipLine.textContent = "Account traffic stays blocked. Nothing leaked.";
+    status.textContent = t("blockedRouteFailed");
+    ipLine.textContent = t("blockedNothingLeaked");
     message.classList.add("fail");
     if (!snap.message) {
-      message.textContent = "The route failed. Account traffic is blocked (fail-closed).";
+      message.textContent = t("routeFailed");
     }
     // One source for the error: the route panel message above. The
     // top banner used to repeat the same text (field screenshot
     // v0.1.4 showed it three times with the toast).
     banner.classList.add("hidden");
     routeActions.classList.remove("hidden");
-    placeholderTitle.textContent = "Traffic blocked";
-    placeholderText.textContent =
-      "The VPN/proxy route could not be verified, so account pages stay closed instead of loading on your real IP. Use the actions in the Internet route panel.";
+    placeholderTitle.textContent = t("trafficBlocked");
+    placeholderText.textContent = t("trafficBlockedText");
   }
 
   // A profile whose stored config cannot be decrypted can never
@@ -440,10 +454,10 @@ function render(snap: Snapshot) {
         ? "Proxy"
         : "VPN"
       : snap.phase === "connecting"
-        ? "Connecting"
+        ? t("connecting").replace("…", "")
         : snap.phase === "failed"
-          ? "Blocked"
-          : "Direct";
+          ? t("blocked")
+          : t("direct");
   ipChip.textContent = snap.publicIp
     ? `${routeLabel} · IP: ${snap.publicIp}`
     : `${routeLabel} · IP: …`;
@@ -460,13 +474,13 @@ function render(snap: Snapshot) {
   if (snap.profiles.length === 0) {
     const option = document.createElement("option");
     option.value = "";
-    option.textContent = "No VPN profile yet";
+    option.textContent = t("noProfileYet");
     select.appendChild(option);
   }
   for (const profile of snap.profiles) {
     const option = document.createElement("option");
     option.value = profile.id;
-    option.textContent = `${profile.name} · ${providerById(profile.provider).name}${profile.needsReimport ? " — needs re-import" : ""}`;
+    option.textContent = `${profile.name} · ${providerById(profile.provider).name}${profile.needsReimport ? t("needsReimportSuffix") : ""}`;
     option.selected = profile.id === snap.selectedProfileId;
     select.appendChild(option);
   }
@@ -478,17 +492,17 @@ function render(snap: Snapshot) {
     li.innerHTML = `
       <span class="p-name">${escapeHtml(profile.name)}</span>
       <span class="p-meta">${escapeHtml(profile.endpointHost)}:${profile.endpointPort}</span>
-      ${profile.needsReimport ? '<span class="badge badge-no">Needs re-import</span><button class="mini-btn" data-action="reimport">Re-import .conf</button>' : ""}
-      <button class="mini-btn" data-action="rename">Rename</button>
-      <button class="mini-btn danger" data-action="delete">Delete</button>`;
+      ${profile.needsReimport ? `<span class="badge badge-no">${t("needsReimport")}</span><button class="mini-btn" data-action="reimport">${t("reimportConf")}</button>` : ""}
+      <button class="mini-btn" data-action="rename">${t("rename")}</button>
+      <button class="mini-btn danger" data-action="delete">${t("delete")}</button>`;
     li.querySelector('[data-action="reimport"]')?.addEventListener("click", () => {
       showImportFlow(profile);
     });
     li.querySelector('[data-action="rename"]')?.addEventListener("click", () => {
       showModal({
-        title: "Rename VPN profile",
-        input: { value: profile.name, placeholder: "Profile name" },
-        okLabel: "Save",
+        title: t("renameProfile"),
+        input: { value: profile.name, placeholder: t("profileName") },
+        okLabel: t("save"),
         onOk: async (value) => {
           await invoke("rename_profile", { profileId: profile.id, name: value });
         },
@@ -496,9 +510,9 @@ function render(snap: Snapshot) {
     });
     li.querySelector('[data-action="delete"]')?.addEventListener("click", () => {
       showModal({
-        title: "Delete this VPN profile?",
-        bodyHtml: `<p>“${escapeHtml(profile.name)}” and its stored config will be removed from this device.</p>`,
-        okLabel: "Delete",
+        title: t("deleteProfileTitle"),
+        bodyHtml: `<p>${t("deleteProfileBody", { name: escapeHtml(profile.name) })}</p>`,
+        okLabel: t("delete"),
         onOk: async () => {
           await invoke("delete_profile", { profileId: profile.id });
         },
@@ -518,8 +532,8 @@ function render(snap: Snapshot) {
       <span class="avatar">${initial}</span>
       <span class="account-name">${escapeHtml(account.name)}</span>
       <span class="account-actions">
-        <button class="mini-btn" data-action="rename">Rename</button>
-        <button class="mini-btn danger" data-action="delete">Delete</button>
+        <button class="mini-btn" data-action="rename">${t("rename")}</button>
+        <button class="mini-btn danger" data-action="delete">${t("delete")}</button>
       </span>`;
     li.addEventListener("click", async (event) => {
       if ((event.target as HTMLElement).closest("button")) return;
@@ -531,9 +545,9 @@ function render(snap: Snapshot) {
     });
     li.querySelector('[data-action="rename"]')?.addEventListener("click", () => {
       showModal({
-        title: "Rename account",
-        input: { value: account.name, placeholder: "Account name" },
-        okLabel: "Save",
+        title: t("renameAccount"),
+        input: { value: account.name, placeholder: t("accountName") },
+        okLabel: t("save"),
         onOk: async (value) => {
           await invoke("rename_account", { accountId: account.id, name: value });
         },
@@ -541,9 +555,9 @@ function render(snap: Snapshot) {
     });
     li.querySelector('[data-action="delete"]')?.addEventListener("click", () => {
       showModal({
-        title: "Delete this account?",
-        bodyHtml: `<p>“${escapeHtml(account.name)}” will be removed and its isolated login data on this device will be deleted. This cannot be undone.</p>`,
-        okLabel: "Delete",
+        title: t("deleteAccountTitle"),
+        bodyHtml: `<p>${t("deleteAccountBody", { name: escapeHtml(account.name) })}</p>`,
+        okLabel: t("delete"),
         onOk: async () => {
           await invoke("delete_account", { accountId: account.id });
         },
@@ -574,13 +588,16 @@ function render(snap: Snapshot) {
   if (document.activeElement !== webrtc) webrtc.checked = iso.blockWebrtc;
   $("iso-tz-custom").classList.toggle("hidden", iso.timezoneMode !== "custom");
   $("iso-lang-custom").classList.toggle("hidden", iso.languageMode !== "custom");
-  const effTz = eff.timezone ?? "system timezone";
-  const effLang = eff.language ?? "system language";
+  const effTz = eff.timezone ?? t("systemTimezone");
+  const effLang = eff.language ?? t("systemLanguage");
   $("privacy-summary").textContent = `· ${effTz}`;
-  $("iso-effective").textContent =
-    `Pages currently see: ${effTz} · ${effLang} · location ${eff.geolocation}` +
-    `${eff.blockWebrtc ? " · WebRTC blocked" : ""} (${eff.source}). ` +
-    "Changing a setting reloads account pages.";
+  $("iso-effective").textContent = t("pagesSee", {
+    tz: effTz,
+    lang: effLang,
+    geo: eff.geolocation,
+    webrtc: eff.blockWebrtc ? t("webrtcBlockedSuffix") : "",
+    source: eff.source,
+  });
   renderMediaPermissions(snap);
   $("zoom-reset").textContent = `${Math.round(snap.zoom * 100)}%`;
 
@@ -593,13 +610,17 @@ function render(snap: Snapshot) {
   setChecked("set-close-tray", snap.closeToTray);
   setSelect("set-hotkey", snap.hotkey);
   setSelect("set-auto-lock", String(snap.autoLockMinutes));
+  document
+    .querySelectorAll<HTMLOptionElement>("#set-auto-lock option")
+    .forEach((option) => {
+      const n = Number(option.value);
+      if (n > 1) option.textContent = t("minutes", { n });
+    });
   $("lock-now").classList.toggle("hidden", !snap.lockEnabled);
   $<HTMLButtonElement>("lock-set").textContent = snap.lockEnabled
-    ? "Change / turn off app lock…"
-    : "Set app lock…";
-  $("lock-note").textContent = snap.lockEnabled
-    ? "App lock is on. While locked, account pages are hidden and account traffic is blocked until you unlock (Ctrl+Alt+L locks). There is no password recovery."
-    : "App lock is off. While locked, account pages are hidden and account traffic is blocked until you unlock.";
+    ? t("changeAppLock")
+    : t("setAppLock");
+  $("lock-note").textContent = snap.lockEnabled ? t("lockNoteOn") : t("lockNoteOff");
   const lockScreen = $("lock-screen");
   const wasLocked = !lockScreen.classList.contains("hidden");
   lockScreen.classList.toggle("hidden", !snap.locked);
@@ -641,61 +662,66 @@ function providerGuideHtml(providerId: string): string {
   const provider = providerById(providerId);
   const badge =
     provider.status === "wireguard"
-      ? '<span class="badge badge-ok">WireGuard .conf supported</span>'
+      ? `<span class="badge badge-ok">${t("wireguardSupported")}</span>`
       : provider.status === "openvpn-only"
-        ? '<span class="badge badge-no">OpenVPN only — not supported yet</span>'
-        : '<span class="badge badge-no">Not verified</span>';
+        ? `<span class="badge badge-no">${t("openvpnOnly")}</span>`
+        : `<span class="badge badge-no">${t("notVerified")}</span>`;
+  const stepList =
+    uiLanguage() === "id" && provider.stepsId ? provider.stepsId : provider.steps;
   const steps =
-    provider.steps.length > 0
-      ? `<ol>${provider.steps.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>`
+    stepList.length > 0
+      ? `<ol>${stepList.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>`
       : "";
-  const note = provider.note ? `<p class="provider-note">${escapeHtml(provider.note)}</p>` : "";
+  const noteText =
+    uiLanguage() === "id" && provider.noteId ? provider.noteId : provider.note;
+  const note = noteText ? `<p class="provider-note">${escapeHtml(noteText)}</p>` : "";
   const link = provider.guideUrl
-    ? `<p><a href="#" id="provider-guide-link">Open the official ${escapeHtml(provider.name)} guide</a></p>`
+    ? `<p><a href="#" id="provider-guide-link">${t("openOfficialGuide", { name: escapeHtml(provider.name) })}</a></p>`
     : "";
   // The step-by-step guide lives in a closed <details>: it is long, and
   // it must never decide the modal's height or push the footer buttons
   // off-screen. Only the status badge shows up front.
   return `<p>${badge}</p>
     <details id="import-guide-details">
-      <summary>How to get the .conf</summary>
+      <summary>${t("howToConf")}</summary>
       ${steps}${note}${link}
-      <p class="provider-note">A .conf file contains your private key — treat it like a password. Muse Deck stores it encrypted with your OS keychain and never sends it anywhere except your VPN server.</p>
+      <p class="provider-note">${t("confPrivateKeyNote")}</p>
     </details>`;
 }
 
 function showImportFlow(target?: VpnProfileMeta) {
   const options = PROVIDERS.map(
     (p) =>
-      `<option value="${p.id}"${target && p.id === target.provider ? " selected" : ""}>${escapeHtml(p.name)}${p.status === "wireguard" ? "" : " — not supported yet"}</option>`,
+      `<option value="${p.id}"${target && p.id === target.provider ? " selected" : ""}>${escapeHtml(p.name)}${p.status === "wireguard" ? "" : t("notSupportedYetSuffix")}</option>`,
   ).join("");
   showModal({
-    title: target ? `Re-import “${target.name}”` : "Import a VPN profile",
+    title: target ? t("reimportTitle", { name: target.name }) : t("importProfileTitle"),
     wide: true,
     bodyHtml: `
-      ${target ? '<p class="provider-note">This profile was stored by an older version and can no longer be decrypted. Pick the same .conf file once — it will be stored again with the fixed keychain and survive restarts. The profile name and settings stay.</p>' : ""}
-      <label class="field-label" for="import-provider">Provider</label>
+      ${target ? `<p class="provider-note">${t("reimportNote")}</p>` : ""}
+      <label class="field-label" for="import-provider">${t("provider")}</label>
       <select id="import-provider">${options}</select>
       <div id="import-guide"></div>
-      <label class="field-label" for="import-name">Profile name</label>
-      <input id="import-name" type="text" placeholder="e.g. Australia — Sydney" autocomplete="off" value="${target ? escapeHtml(target.name) : ""}">
+      <label class="field-label" for="import-name">${t("profileName")}</label>
+      <input id="import-name" type="text" placeholder="${t("profileNamePlaceholder")}" autocomplete="off" value="${target ? escapeHtml(target.name) : ""}">
       <details id="import-paste-box">
-        <summary>File picker not working? Paste the config instead</summary>
-        <label class="field-label" for="import-paste">Paste the whole .conf contents</label>
+        <summary>${t("pasteInstead")}</summary>
+        <label class="field-label" for="import-paste">${t("pasteWhole")}</label>
         <textarea id="import-paste" rows="6" spellcheck="false" autocomplete="off" placeholder="[Interface]&#10;PrivateKey = …"></textarea>
-        <p class="provider-note">Pasted configs go through the same strict parser and encrypted storage. The text is never logged.</p>
+        <p class="provider-note">${t("pasteNote")}</p>
       </details>
     `,
-    okLabel: "Choose .conf file…",
+    okLabel: t("chooseConf"),
     onOk: async () => {
       const providerId = $<HTMLSelectElement>("import-provider").value;
       const provider = providerById(providerId);
       if (provider.status !== "wireguard") {
-        toast(`${provider.name} cannot be imported yet — see the note in the guide.`);
+        toast(t("cannotImportYet", { name: provider.name }));
         return false;
       }
       const name =
-        $<HTMLInputElement>("import-name").value.trim() || `${provider.name} profile`;
+        $<HTMLInputElement>("import-name").value.trim() ||
+        t("profileSuffix", { name: provider.name });
       const pasted = $<HTMLTextAreaElement>("import-paste").value.trim();
       if (pasted) {
         await invoke("import_profile_text", {
@@ -704,12 +730,12 @@ function showImportFlow(target?: VpnProfileMeta) {
           text: pasted,
           profileId: target?.id ?? null,
         });
-        toast(target ? "Profile re-imported. It will survive restarts now." : "VPN profile imported. Flip the VPN switch to connect.");
+        toast(target ? t("reimportedToast") : t("importedToast"));
         return;
       }
       const path = await invoke<string | null>("pick_conf_file");
       if (!path) {
-        toast("No file chosen — import cancelled.");
+        toast(t("noFileChosen"));
         return false;
       }
       await invoke("import_profile", {
@@ -718,7 +744,7 @@ function showImportFlow(target?: VpnProfileMeta) {
         path,
         profileId: target?.id ?? null,
       });
-      toast(target ? "Profile re-imported. It will survive restarts now." : "VPN profile imported. Flip the VPN switch to connect.");
+      toast(target ? t("reimportedToast") : t("importedToast"));
     },
   });
   const select = $<HTMLSelectElement>("import-provider");
@@ -746,8 +772,8 @@ function showImportFlow(target?: VpnProfileMeta) {
   const paste = $<HTMLTextAreaElement>("import-paste");
   paste.addEventListener("input", () => {
     $<HTMLButtonElement>("modal-ok").textContent = paste.value.trim()
-      ? "Import pasted config"
-      : "Choose .conf file…";
+      ? t("importPasted")
+      : t("chooseConf");
   });
 }
 
@@ -768,14 +794,14 @@ function showDiagnostics() {
     ...(snap?.warnings.map((w) => `Warning: ${w}`) ?? []),
   ];
   showModal({
-    title: "Diagnostics",
+    title: t("diagnostics"),
     wide: true,
-    bodyHtml: `<p>Safe to share when reporting a bug — no keys or configs included.</p>
+    bodyHtml: `<p>${t("diagnosticsSafe")}</p>
       <pre id="diagnostics-text" class="diagnostics">${escapeHtml(lines.join("\n"))}</pre>`,
-    okLabel: "Copy diagnostics",
+    okLabel: t("copyDiagnostics"),
     onOk: async () => {
       await navigator.clipboard.writeText(lines.join("\n"));
-      toast("Diagnostics copied.");
+      toast(t("diagnosticsCopied"));
     },
   });
 }
@@ -813,7 +839,7 @@ function wireEvents() {
   });
 
   $("version-note").addEventListener("click", showDiagnostics);
-  $("version-note").title = "Click for diagnostics (safe to share)";
+  $("version-note").title = t("diagnosticsTitle");
   $("version-note").style.cursor = "pointer";
   $("import-profile").addEventListener("click", () => showImportFlow());
   $("profile-help").addEventListener("click", () => showImportFlow());
@@ -844,7 +870,7 @@ function wireEvents() {
     const username = $<HTMLInputElement>("manual-user").value.trim();
     const password = $<HTMLInputElement>("manual-pass").value;
     if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
-      toast("Enter a valid proxy host and port (1–65535).");
+      toast(t("validProxy"));
       return;
     }
     try {
@@ -861,10 +887,10 @@ function wireEvents() {
   $("add-account").addEventListener("click", () => {
     const count = (snapshot?.accounts.length ?? 0) + 1;
     showModal({
-      title: "Add account",
-      bodyHtml: "<p>The new account gets its own isolated login. Sign in after it opens.</p>",
-      input: { value: `Account ${count}`, placeholder: "Account name" },
-      okLabel: "Add",
+      title: t("addAccountTitle"),
+      bodyHtml: `<p>${t("addAccountBody")}</p>`,
+      input: { value: t("accountN", { n: count }), placeholder: t("accountName") },
+      okLabel: t("add"),
       onOk: async (value) => {
         await invoke("add_account", { name: value });
       },
@@ -899,7 +925,7 @@ function wireEvents() {
   $("ip-chip").addEventListener("click", async () => {
     try {
       await invoke("check_ip");
-      toast("Checking public IP…");
+      toast(t("checkingIp"));
     } catch (error) {
       fail(error);
     }
@@ -935,7 +961,7 @@ function wireEvents() {
     langCustom.classList.toggle("hidden", settings.languageMode !== "custom");
     try {
       await invoke("set_isolation", { settings });
-      toast("Privacy isolation updated — account pages reloaded.");
+      toast(t("isolationUpdated"));
     } catch (error) {
       fail(error);
     }
@@ -1021,7 +1047,10 @@ function wireEvents() {
   const showUpdate = (info: { latestVersion: string; releaseUrl: string } | null, manual: boolean) => {
     const note = $("update-note");
     if (info) {
-      note.innerHTML = `Muse Deck v${escapeHtml(info.latestVersion)} is available. <a href="#" id="update-open">Open the release page</a> — nothing is downloaded automatically.`;
+      note.innerHTML = t("updateAvailable", {
+        version: escapeHtml(info.latestVersion),
+        link: `<a href="#" id="update-open">${t("openReleasePage")}</a>`,
+      });
       note.classList.remove("hidden");
       document.getElementById("update-open")?.addEventListener("click", async (event) => {
         event.preventDefault();
@@ -1032,7 +1061,7 @@ function wireEvents() {
         }
       });
     } else if (manual) {
-      note.textContent = "You are on the latest version.";
+      note.textContent = t("latestVersion");
       note.classList.remove("hidden");
     }
   };
@@ -1063,7 +1092,7 @@ function wireEvents() {
     showModal({
       title,
       bodyHtml,
-      input: { value: "", placeholder: "Password", password: true },
+      input: { value: "", placeholder: t("password"), password: true },
       okLabel,
       onOk: async (value) => {
         await onPassword(value);
@@ -1073,9 +1102,9 @@ function wireEvents() {
 
   $("backup-export").addEventListener("click", () => {
     passwordModal(
-      "Export encrypted backup",
-      "<p>Choose a password for the backup file (at least 8 characters). Accounts, VPN profiles and settings are encrypted with it. <strong>Muse sign-in sessions are not included.</strong> If you forget this password, the backup cannot be opened.</p>",
-      "Choose file & export",
+      t("exportBackupTitle"),
+      `<p>${t("exportBackupBody")}</p>`,
+      t("chooseFileExport"),
       async (password) => {
         await invoke("export_backup", { password });
       },
@@ -1083,9 +1112,9 @@ function wireEvents() {
   });
   $("backup-import").addEventListener("click", () => {
     passwordModal(
-      "Import encrypted backup",
-      "<p>This replaces current accounts, VPN profiles and settings with the backup's. <strong>Muse sign-in sessions are not restored</strong> — you will sign in again on each account.</p>",
-      "Choose file & import",
+      t("importBackupTitle"),
+      `<p>${t("importBackupBody")}</p>`,
+      t("chooseFileImport"),
       async (password) => {
         await invoke("import_backup", { password });
       },
@@ -1096,21 +1125,19 @@ function wireEvents() {
     const enabled = snapshot?.lockEnabled ?? false;
     const askNew = (currentPassword: string | null) => {
       passwordModal(
-        enabled ? "Change app lock password" : "Set app lock",
-        "<p>While locked, account pages are hidden and account traffic is blocked. <strong>There is no password recovery:</strong> if you forget it, the only way back is resetting app data, which deletes VPN profiles (re-import needed) and accounts. A short numeric PIN is weak — a longer password is strongly recommended.</p>",
-        "Save lock password",
+        enabled ? t("changeLockTitle") : t("setAppLock"),
+        `<p>${t("setLockBody")}</p>`,
+        t("saveLockPassword"),
         async (password) => {
           if (password.length < 10 || /^\d+$/.test(password)) {
-            const sure = window.confirm(
-              "That is a short/numeric secret and is much easier to guess. Use it anyway?",
-            );
+            const sure = window.confirm(t("weakSecretConfirm"));
             if (!sure) return;
           }
           await invoke("set_lock_password", {
             newPassword: password,
             currentPassword,
           });
-          toast("App lock saved. Ctrl+Alt+L locks now.");
+          toast(t("lockSaved"));
         },
       );
     };
@@ -1119,19 +1146,17 @@ function wireEvents() {
       return;
     }
     passwordModal(
-      "App lock",
-      "<p>Enter the current lock password to change it, or leave the next step empty to turn the lock off.</p>",
-      "Continue",
+      t("appLockTitle"),
+      `<p>${t("appLockBody")}</p>`,
+      t("continueLabel"),
       async (current) => {
-        const turnOff = window.confirm(
-          "Turn the app lock OFF? Cancel keeps it on and lets you set a new password.",
-        );
+        const turnOff = window.confirm(t("turnOffLockConfirm"));
         if (turnOff) {
           await invoke("set_lock_password", {
             newPassword: null,
             currentPassword: current,
           });
-          toast("App lock turned off.");
+          toast(t("lockTurnedOff"));
         } else {
           askNew(current);
         }
@@ -1154,7 +1179,7 @@ function wireEvents() {
       $("lock-error").classList.add("hidden");
     } catch (error) {
       const el = $("lock-error");
-      el.textContent = typeof error === "string" ? error : "Wrong password.";
+      el.textContent = typeof error === "string" ? error : t("wrongPassword");
       el.classList.remove("hidden");
       $<HTMLInputElement>("lock-password").select();
     }
@@ -1164,11 +1189,9 @@ function wireEvents() {
     if (event.key === "Enter") void tryUnlock();
   });
   $("lock-reset").addEventListener("click", () => {
-    const sure = window.confirm(
-      "Reset app data? This deletes accounts, VPN profiles and settings from Muse Deck. There is no undo. You will need to re-import your .conf files and sign in again.",
-    );
+    const sure = window.confirm(t("resetConfirm1"));
     if (!sure) return;
-    const really = window.confirm("Really reset everything?");
+    const really = window.confirm(t("resetConfirm2"));
     if (!really) return;
     void invoke("reset_app_data").catch(fail);
   });
@@ -1219,16 +1242,16 @@ function wireEvents() {
 function renderMediaPermissions(snap: Snapshot) {
   const box = $("media-permissions");
   if (snap.mediaPermissions.length === 0) {
-    box.innerHTML = '<p class="note">No stored microphone/camera decisions yet.</p>';
+    box.innerHTML = `<p class="note">${t("noMediaDecisions")}</p>`;
     return;
   }
   box.innerHTML = snap.mediaPermissions
     .map((perm) => {
       const account = snap.accounts.find((a) => a.id === perm.accountId);
-      const label = `${perm.kind === "microphone" ? "Microphone" : "Camera"} · ${escapeHtml(perm.host)} · ${escapeHtml(account?.name ?? "Account")} — ${perm.decision === "allow" ? "always allowed" : "blocked"}`;
+      const label = `${perm.kind === "microphone" ? t("microphone") : t("camera")} · ${escapeHtml(perm.host)} · ${escapeHtml(account?.name ?? t("accounts"))} — ${perm.decision === "allow" ? t("alwaysAllowed") : t("blocked")}`;
       return `<div class="row-gap" style="align-items:center;justify-content:space-between">
         <span class="note" style="margin:0">${label}</span>
-        <button class="btn btn-secondary" data-revoke="${escapeHtml(perm.accountId)}|${escapeHtml(perm.host)}|${escapeHtml(perm.kind)}">Revoke</button>
+        <button class="btn btn-secondary" data-revoke="${escapeHtml(perm.accountId)}|${escapeHtml(perm.host)}|${escapeHtml(perm.kind)}">${t("revoke")}</button>
       </div>`;
     })
     .join("");
@@ -1238,10 +1261,10 @@ function renderMediaPermissions(snap: Snapshot) {
       button.disabled = true;
       try {
         render(await invoke<Snapshot>("revoke_media_permission", { accountId, host, kind }));
-        toast("Permission revoked. The page will ask again next time.");
+        toast(t("permissionRevoked"));
       } catch {
         button.disabled = false;
-        toast("Could not revoke that permission.");
+        toast(t("revokeFailed"));
       }
     };
   });
@@ -1261,7 +1284,8 @@ interface MediaPermissionRequest {
  */
 function promptMediaPermission(request: MediaPermissionRequest) {
   if (modalOpen) return;
-  const device = request.kind === "microphone" ? "microphone" : "camera";
+  const device = request.kind === "microphone" ? t("micShort") : t("cameraShort");
+  const deviceName = request.kind === "microphone" ? t("microphone") : t("camera");
   const decide = async (decision: string) => {
     render(
       await invoke<Snapshot>("set_media_permission", {
@@ -1273,17 +1297,17 @@ function promptMediaPermission(request: MediaPermissionRequest) {
     );
     toast(
       decision === "block"
-        ? `${device === "microphone" ? "Microphone" : "Camera"} blocked for this account. Change it in Privacy isolation.`
-        : `Allowed. Tap the ${device === "microphone" ? "mic" : "camera"} again to use it.`,
+        ? t("mediaBlockedToast", { device: deviceName })
+        : t("mediaAllowedToast", { device }),
     );
   };
   showModal({
-    title: `Allow ${device} access?`,
-    bodyHtml: `<p><strong>${escapeHtml(request.host)}</strong> (account ${escapeHtml(request.accountName)}) wants to use your ${device}.</p>
-      <p class="note">Allow once lasts a few minutes and is not stored. Always/Block are stored per account and can be revoked in Privacy isolation. WebRTC stays blocked, so this cannot leak your IP around the route.</p>`,
-    okLabel: "Always allow",
-    extraLabel: "Allow once",
-    cancelLabel: "Block",
+    title: request.kind === "microphone" ? t("allowMicTitle") : t("allowCameraTitle"),
+    bodyHtml: `<p>${t("mediaRequestBody", { host: escapeHtml(request.host), account: escapeHtml(request.accountName), device })}</p>
+      <p class="note">${t("mediaRequestNote")}</p>`,
+    okLabel: t("alwaysAllow"),
+    extraLabel: t("allowOnce"),
+    cancelLabel: t("block"),
     onOk: () => decide("always"),
     onExtra: () => decide("once"),
     // Cancel means Block here, not "ask later".
@@ -1291,8 +1315,168 @@ function promptMediaPermission(request: MediaPermissionRequest) {
   });
 }
 
+
+// ------------------------------------------------- language + tour
+
+interface TourStep {
+  target: string | null;
+  titleKey: string;
+  bodyKey: string;
+  openDetails?: string;
+}
+
+const TOUR_STEPS: TourStep[] = [
+  { target: null, titleKey: "tourWelcomeTitle", bodyKey: "tourWelcomeBody" },
+  { target: ".accounts", titleKey: "tourAccountsTitle", bodyKey: "tourAccountsBody" },
+  { target: "#import-profile", titleKey: "tourImportTitle", bodyKey: "tourImportBody" },
+  { target: "#vpn-switch", titleKey: "tourVpnTitle", bodyKey: "tourVpnBody" },
+  {
+    target: "#privacy-box",
+    titleKey: "tourPrivacyTitle",
+    bodyKey: "tourPrivacyBody",
+    openDetails: "privacy-box",
+  },
+  {
+    target: "#app-box",
+    titleKey: "tourAppTitle",
+    bodyKey: "tourAppBody",
+    openDetails: "app-box",
+  },
+  { target: null, titleKey: "tourFinishTitle", bodyKey: "tourFinishBody" },
+];
+
+let tourIndex = -1;
+
+function renderTourStep() {
+  const step = TOUR_STEPS[tourIndex];
+  const spotlight = $("tour-spotlight");
+  const card = $("tour-card");
+  $("tour-title").textContent = t(step.titleKey);
+  $("tour-body").textContent = t(step.bodyKey);
+  $("tour-progress").textContent = t("tourStepOf", {
+    n: tourIndex + 1,
+    total: TOUR_STEPS.length,
+  });
+  $("tour-bar-fill").style.width = `${((tourIndex + 1) / TOUR_STEPS.length) * 100}%`;
+  $("tour-skip").textContent = t("tourSkip");
+  $("tour-back").textContent = t("tourBack");
+  $("tour-back").classList.toggle("hidden", tourIndex === 0);
+  $("tour-next").textContent =
+    tourIndex === TOUR_STEPS.length - 1 ? t("tourDone") : t("tourNext");
+
+  if (step.openDetails) {
+    $<HTMLDetailsElement>(step.openDetails).open = true;
+  }
+  const target = step.target
+    ? document.querySelector<HTMLElement>(step.target)
+    : null;
+  if (target) {
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  // Position after scroll settles; spotlight hugs the sidebar target
+  // (all tour targets live in the shell sidebar, never under the
+  // native account webview, which is hidden during the tour anyway).
+  window.setTimeout(() => {
+    if (tourIndex < 0) return;
+    if (target) {
+      const rect = target.getBoundingClientRect();
+      const pad = 6;
+      spotlight.style.display = "block";
+      spotlight.style.left = `${rect.left - pad}px`;
+      spotlight.style.top = `${rect.top - pad}px`;
+      spotlight.style.width = `${rect.width + pad * 2}px`;
+      spotlight.style.height = `${rect.height + pad * 2}px`;
+      const cardWidth = Math.min(380, window.innerWidth - 32);
+      card.style.left = `${Math.min(rect.right + 24, window.innerWidth - cardWidth - 16)}px`;
+      card.style.top = `${Math.max(16, Math.min(rect.top, window.innerHeight - card.offsetHeight - 16))}px`;
+    } else {
+      spotlight.style.display = "none";
+      card.style.left = `${Math.max(16, (window.innerWidth - card.offsetWidth) / 2)}px`;
+      card.style.top = `${Math.max(16, (window.innerHeight - card.offsetHeight) / 2)}px`;
+    }
+  }, 260);
+}
+
+async function endTour() {
+  tourIndex = -1;
+  $("tour").classList.add("hidden");
+  document.removeEventListener("keydown", tourKeys);
+  await setNativeViewsHiddenForModal(false);
+  try {
+    render(await invoke<Snapshot>("complete_onboarding", { tourDone: true }));
+  } catch {
+    // Tour state is best-effort; never trap the user in the tour.
+  }
+}
+
+function tourKeys(event: KeyboardEvent) {
+  if (tourIndex < 0) return;
+  if (event.key === "Escape") void endTour();
+  if (event.key === "ArrowRight") $("tour-next").click();
+  if (event.key === "ArrowLeft") $("tour-back").click();
+}
+
+function startTour() {
+  tourIndex = 0;
+  $("tour").classList.remove("hidden");
+  void setNativeViewsHiddenForModal(true);
+  document.addEventListener("keydown", tourKeys);
+  renderTourStep();
+  $("tour-next").focus();
+}
+
+function wireOnboarding() {
+  $("tour-next").addEventListener("click", () => {
+    if (tourIndex >= TOUR_STEPS.length - 1) {
+      void endTour();
+    } else {
+      tourIndex += 1;
+      renderTourStep();
+    }
+  });
+  $("tour-back").addEventListener("click", () => {
+    if (tourIndex > 0) {
+      tourIndex -= 1;
+      renderTourStep();
+    }
+  });
+  $("tour-skip").addEventListener("click", () => void endTour());
+  $("take-tour").addEventListener("click", startTour);
+
+  const choose = async (language: UiLanguage) => {
+    setUiLanguage(language);
+    if (snapshot) render(snapshot);
+    try {
+      render(await invoke<Snapshot>("set_ui_language", { language }));
+    } catch (error) {
+      fail(error);
+    }
+    $("language-picker").classList.add("hidden");
+    startTour();
+  };
+  $("pick-en").addEventListener("click", () => void choose("en"));
+  $("pick-id").addEventListener("click", () => void choose("id"));
+
+  $<HTMLSelectElement>("set-ui-language").addEventListener("change", async (event) => {
+    const language = (event.target as HTMLSelectElement).value as UiLanguage;
+    setUiLanguage(language);
+    if (snapshot) render(snapshot);
+    try {
+      render(await invoke<Snapshot>("set_ui_language", { language }));
+      // Choosing a language manually also settles onboarding for
+      // existing users: no repeated tour offers after this.
+      if (snapshot && !snapshot.needsOnboarding && !snapshot.tourDone) {
+        render(await invoke<Snapshot>("complete_onboarding", { tourDone: true }));
+      }
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
 async function main() {
   wireEvents();
+  wireOnboarding();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
   await listen<string>("toast", (event) => toast(event.payload));
   await listen<MediaPermissionRequest>("media-permission-request", (event) =>
@@ -1300,6 +1484,17 @@ async function main() {
   );
   const initial = await invoke<Snapshot>("get_snapshot");
   render(initial);
+  if (initial.needsOnboarding) {
+    // First run ever: language first (big, clear), then the tour in
+    // that language. Existing users updating never see this.
+    void setNativeViewsHiddenForModal(true);
+    $("language-picker").classList.remove("hidden");
+    (uiLanguage() === "id" ? $("pick-id") : $("pick-en")).focus();
+  } else if (!initial.uiLanguage && !initial.tourDone) {
+    // Existing user, first launch with these features: one polite
+    // pointer, no forced picker or tour.
+    window.setTimeout(() => toast(t("tourOfferToast")), 1200);
+  }
 }
 
 main().catch(fail);

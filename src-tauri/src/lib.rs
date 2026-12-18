@@ -184,6 +184,9 @@ struct Snapshot {
     auto_lock_minutes: u32,
     locked: bool,
     media_permissions: Vec<media::MediaPermission>,
+    ui_language: Option<String>,
+    tour_done: bool,
+    needs_onboarding: bool,
 }
 
 /// Effective isolation for the current store state (route + selected
@@ -250,6 +253,9 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         auto_lock_minutes: store.state.auto_lock_minutes,
         locked,
         media_permissions: store.state.media_permissions.clone(),
+        ui_language: store.state.ui_language.clone(),
+        tour_done: store.state.tour_done,
+        needs_onboarding: store.fresh_install || store.state.onboarded == Some(false),
     }
 }
 
@@ -1624,6 +1630,32 @@ fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: 
 }
 
 #[tauri::command]
+async fn set_ui_language(app: AppHandle, language: String) -> Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    store.state.ui_language = Some(match language.as_str() {
+        "id" => "id".to_string(),
+        _ => "en".to_string(),
+    });
+    store.save_state()?;
+    drop(store);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn complete_onboarding(app: AppHandle, tour_done: bool) -> Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    store.state.onboarded = Some(true);
+    store.state.tour_done = tour_done;
+    store.save_state()?;
+    drop(store);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
 async fn set_view_bounds(
     app: AppHandle,
     x: f64,
@@ -2899,6 +2931,8 @@ pub fn run() {
             delete_profile,
             set_manual_password,
             set_theme,
+            set_ui_language,
+            complete_onboarding,
             set_view_bounds,
             nav_action,
             set_isolation,

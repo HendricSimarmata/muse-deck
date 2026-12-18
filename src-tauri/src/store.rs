@@ -95,6 +95,22 @@ pub struct State {
     /// ("allow" | "block"). Absent in older state files.
     #[serde(default)]
     pub media_permissions: Vec<MediaPermission>,
+    /// App UI language: "en" | "id". None = never chosen (the shell
+    /// follows the system language until the user picks). This is
+    /// only the app's own interface language, unrelated to the
+    /// privacy-isolation language account pages see.
+    #[serde(default)]
+    pub ui_language: Option<String>,
+    /// Onboarding tour finished or skipped. The tour only auto-runs
+    /// on a fresh install; afterwards it is menu-only.
+    #[serde(default)]
+    pub tour_done: bool,
+    /// First-run onboarding (language picker -> tour) state.
+    /// `Some(false)` only on a fresh install that has not finished
+    /// onboarding; `None` in state files written before v0.1.7 means
+    /// an existing user, who must never be forced through it.
+    #[serde(default)]
+    pub onboarded: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -127,6 +143,9 @@ impl Default for State {
             lock_hash: None,
             auto_lock_minutes: 0,
             media_permissions: Vec::new(),
+            ui_language: None,
+            tour_done: false,
+            onboarded: None,
         }
     }
 }
@@ -163,6 +182,9 @@ const KEYRING_USER: &str = "vault-key";
 pub struct Store {
     dir: PathBuf,
     pub state: State,
+    /// True when no state.json existed at load: a fresh install,
+    /// the only case that gets the language picker + tour.
+    pub fresh_install: bool,
     vault: VaultFile,
     vault_key: Option<[u8; 32]>,
     pub warnings: Vec<String>,
@@ -339,7 +361,13 @@ impl Store {
     pub fn load_with_key_store(dir: PathBuf, key_store: &dyn VaultKeyStore) -> Store {
         let _ = std::fs::create_dir_all(&dir);
         let mut warnings = Vec::new();
-        let state: State = load_json(&dir.join("state.json"), &mut warnings);
+        let fresh_install = !dir.join("state.json").exists();
+        let mut state: State = load_json(&dir.join("state.json"), &mut warnings);
+        if fresh_install && state.onboarded.is_none() {
+            // Persisted with the first save, so killing the app
+            // mid-picker still resumes onboarding next launch.
+            state.onboarded = Some(false);
+        }
         let vault: VaultFile = load_json(&dir.join("vault.json"), &mut warnings);
         let vault_key = load_vault_key_from(key_store);
         if vault_key.is_none() {
@@ -351,6 +379,7 @@ impl Store {
         Store {
             dir,
             state,
+            fresh_install,
             vault,
             vault_key,
             warnings,
@@ -539,6 +568,38 @@ mod tests {
         assert_eq!(store.state.profiles[0].name, "SG");
         assert_eq!(store.state.selected_profile_id.as_deref(), Some("p1"));
         assert_eq!(store.state.accounts.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_only_on_fresh_install() {
+        // Fresh install: no state.json -> onboarding pending, and it
+        // stays pending across a restart mid-picker because
+        // Some(false) is persisted with the first save.
+        let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::load(dir.clone());
+        assert!(store.fresh_install);
+        assert_eq!(store.state.onboarded, Some(false));
+        store.save_state().unwrap();
+        let store = Store::load(dir.clone());
+        assert!(!store.fresh_install);
+        assert_eq!(store.state.onboarded, Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Existing user updating from a pre-v0.1.7 state file: no
+        // onboarded field -> None -> never forced through onboarding.
+        let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            r#"{"accounts":[],"activeAccountId":null,"profiles":[],"selectedProfileId":null,"route":{"kind":"direct"},"theme":"auto"}"#,
+        )
+        .unwrap();
+        let store = Store::load(dir.clone());
+        assert!(!store.fresh_install);
+        assert_eq!(store.state.onboarded, None);
+        assert_eq!(store.state.ui_language, None);
+        assert!(!store.state.tour_done);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

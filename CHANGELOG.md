@@ -15,6 +15,16 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   plain language ("Close Muse Deck (including its tray icon), then
   click Retry") instead of showing a raw file path. You no longer
   need to quit the app before upgrading.
+- **New: app language English / Bahasa Indonesia + guided tour.**
+  First launch asks your language on a big clear screen, then runs a
+  step-by-step tour in that language (accounts, importing a .conf,
+  the VPN switch and status/IP, privacy isolation, leak test,
+  backup & lock) with Next/Back/Skip and visible progress. Existing
+  users updating are never forced through it — one polite pointer,
+  and the tour is always available from App, backup & lock ("Take
+  the tour" / "Lihat panduan"). The app language is separate from
+  the language websites see in Privacy isolation, and the labels say
+  so. Provider .conf guides are translated too.
 - **The VPN engine can no longer outlive the app on Windows.**
   wireproxy now runs in a kill-on-close job object, and every graceful
   exit path (window close, tray Quit, OS shutdown) stops it

@@ -380,3 +380,47 @@ details { margin-top: 10px; padding-top: 10px; }
 }
 .lock-card h2 { font-size: 20px; }
 .btn-block { width: 100%; }
+
+/* ---------- first-run language picker + tour ---------- */
+#language-picker {
+  position: fixed; inset: 0; z-index: 80;
+  background: rgba(0,0,0,0.45);
+  display: grid; place-items: center; padding: 20px;
+}
+.picker-card {
+  background: var(--surface); color: var(--ink);
+  border-radius: 28px; padding: 36px 32px; width: min(440px, 94vw);
+  box-shadow: var(--shadow-float); text-align: center;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.picker-mark { margin: 0 auto; }
+.picker-card h2 { font-size: 28px; letter-spacing: -0.02em; }
+.picker-btn {
+  display: flex; flex-direction: column; gap: 2px; align-items: center;
+  padding: 20px; border-radius: 20px; border: 2px solid var(--hairline);
+  background: var(--fill); color: var(--ink); font: inherit; cursor: pointer;
+}
+.picker-btn strong { font-size: 22px; }
+.picker-btn small { color: var(--ink-2); font-size: 14px; }
+.picker-btn:hover, .picker-btn:focus-visible { border-color: var(--accent); outline: none; }
+
+#tour { position: fixed; inset: 0; z-index: 70; }
+#tour-spotlight {
+  position: fixed; border-radius: 16px; pointer-events: none;
+  box-shadow: 0 0 0 9999px rgba(0,0,0,0.55);
+  border: 3px solid var(--accent);
+  transition: all 240ms var(--ease-out);
+}
+#tour-card {
+  position: fixed; width: min(380px, calc(100vw - 32px));
+  background: var(--surface); color: var(--ink);
+  border-radius: 24px; padding: 22px; box-shadow: var(--shadow-float);
+  transition: all 240ms var(--ease-out);
+}
+#tour-card h3 { font-size: 20px; margin: 8px 0 6px; letter-spacing: -0.01em; }
+#tour-body { color: var(--ink-2); font-size: 15px; line-height: 1.5; }
+.tour-progress { font-size: 13px; font-weight: 700; color: var(--accent-link); }
+.tour-bar { height: 6px; border-radius: 3px; background: var(--fill); overflow: hidden; margin-top: 6px; }
+.tour-bar span { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width 240ms var(--ease-out); }
+.tour-actions { display: flex; align-items: center; gap: 8px; margin-top: 18px; }
+.tour-spacer { flex: 1; }

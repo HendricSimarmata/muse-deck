@@ -1,7 +1,12 @@
 # AGENTS.md — Muse Deck handoff
 
 Read `docs/PRD.md` (scope) and `docs/BLUEPRINT.md` (architecture) first.
-Everything in this repo is English: UI, docs, code comments, commits.
+Repo docs, code comments and commits are English. The app UI itself
+is bilingual (English / Bahasa Indonesia, `src/i18n.ts`): every new
+shell string needs both languages, and the app UI language must
+never be conflated with the privacy-isolation language pages see.
+First-run order is language picker -> tour -> app; existing users
+updating must never be forced through onboarding.
 
 ## Hard rules
 

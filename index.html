@@ -13,143 +13,152 @@
       <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
       <div>
         <h1>Muse Deck</h1>
-        <p>Many Muse accounts, one window.</p>
+        <p data-i18n="tagline">Many Muse accounts, one window.</p>
       </div>
     </header>
 
     <section class="accounts" aria-label="Muse accounts">
       <div class="card-head">
-        <h2>Accounts</h2>
-        <button id="add-account" class="btn btn-ghost">+ Add account</button>
+        <h2 data-i18n="accounts">Accounts</h2>
+        <button id="add-account" class="btn btn-ghost" data-i18n="addAccount">+ Add account</button>
       </div>
       <ul id="account-list" class="account-list"></ul>
-      <p class="note">Each account has a fully separate login. Switching accounts never changes the IP — the Internet route below decides that.</p>
+      <p class="note" data-i18n="accountsNote">Each account has a fully separate login. Switching accounts never changes the IP — the Internet route below decides that.</p>
     </section>
 
     <section class="card" aria-label="Internet route">
       <div class="card-head">
-        <h2>Internet route</h2>
+        <h2 data-i18n="internetRoute">Internet route</h2>
         <span id="route-dot" class="dot dot-off" aria-hidden="true"></span>
       </div>
-      <p id="route-status" class="route-status">Loading…</p>
+      <p id="route-status" class="route-status" data-i18n="loading">Loading…</p>
       <p id="route-ip" class="route-ip"></p>
       <p id="route-message" class="route-message"></p>
 
       <div id="route-actions" class="row-gap hidden">
-        <button id="route-retry" class="btn btn-primary">Try again</button>
-        <button id="route-reimport" class="btn btn-primary hidden">Re-import .conf</button>
-        <button id="route-direct" class="btn btn-secondary">Use Direct</button>
+        <button id="route-retry" class="btn btn-primary" data-i18n="tryAgain">Try again</button>
+        <button id="route-reimport" class="btn btn-primary hidden" data-i18n="reimportConf">Re-import .conf</button>
+        <button id="route-direct" class="btn btn-secondary" data-i18n="useDirect">Use Direct</button>
       </div>
 
       <div class="switch-row">
-        <label for="vpn-switch"><strong>VPN</strong><small>One click. Every account's IP changes.</small></label>
+        <label for="vpn-switch"><strong>VPN</strong><small data-i18n="vpnSub">One click. Every account's IP changes.</small></label>
         <button id="vpn-switch" class="switch" role="switch" aria-checked="false" aria-label="Turn VPN on or off"><span class="thumb"></span></button>
       </div>
 
-      <label class="field-label" for="profile-select">VPN location / profile</label>
+      <label class="field-label" for="profile-select" data-i18n="vpnProfile">VPN location / profile</label>
       <select id="profile-select"></select>
       <div class="row-gap">
-        <button id="import-profile" class="btn btn-secondary">Import .conf</button>
-        <button id="profile-help" class="btn btn-ghost">How to get a .conf</button>
+        <button id="import-profile" class="btn btn-secondary" data-i18n="importConf">Import .conf</button>
+        <button id="profile-help" class="btn btn-ghost" data-i18n="howToConf">How to get a .conf</button>
       </div>
       <ul id="profile-list" class="profile-list"></ul>
 
       <details id="manual-box">
-        <summary>Or use a manual proxy</summary>
+        <summary data-i18n="manualProxy">Or use a manual proxy</summary>
         <div class="manual-form">
           <div class="segmented" role="tablist" aria-label="Proxy type">
             <button id="manual-type-socks5" class="seg active" type="button">SOCKS5</button>
             <button id="manual-type-http" class="seg" type="button">HTTP</button>
           </div>
-          <label class="field-label" for="manual-host">Host</label>
+          <label class="field-label" for="manual-host" data-i18n="host">Host</label>
           <input id="manual-host" type="text" placeholder="e.g. 203.0.113.10" autocomplete="off" spellcheck="false">
-          <label class="field-label" for="manual-port">Port</label>
+          <label class="field-label" for="manual-port" data-i18n="port">Port</label>
           <input id="manual-port" type="number" min="1" max="65535" placeholder="1080">
-          <label class="field-label" for="manual-user">Username (if any)</label>
+          <label class="field-label" for="manual-user" data-i18n="usernameIfAny">Username (if any)</label>
           <input id="manual-user" type="text" autocomplete="off" spellcheck="false">
-          <label class="field-label" for="manual-pass">Password (if any)</label>
-          <input id="manual-pass" type="password" autocomplete="off" placeholder="Leave empty to keep the saved one">
-          <p id="manual-password-note" class="note note-warn hidden">The saved proxy password can no longer be decrypted (stored by an older version). Enter it again here and apply.</p>
-          <button id="manual-apply" class="btn btn-primary btn-block">Use this proxy</button>
-          <p class="note">Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.</p>
+          <label class="field-label" for="manual-pass" data-i18n="passwordIfAny">Password (if any)</label>
+          <input id="manual-pass" type="password" autocomplete="off" data-i18n-placeholder="passwordKeepSaved" placeholder="Leave empty to keep the saved one">
+          <p id="manual-password-note" class="note note-warn hidden" data-i18n="manualPasswordNote">The saved proxy password can no longer be decrypted (stored by an older version). Enter it again here and apply.</p>
+          <button id="manual-apply" class="btn btn-primary btn-block" data-i18n="useProxy">Use this proxy</button>
+          <p class="note" data-i18n="proxyNote">Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.</p>
         </div>
       </details>
-      <p id="crypto-warning" class="note note-warn hidden">OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.</p>
+      <p id="crypto-warning" class="note note-warn hidden" data-i18n="cryptoWarning">OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.</p>
     </section>
 
 
     <section class="card privacy" aria-label="Privacy isolation">
       <details id="privacy-box">
-        <summary>Privacy isolation <span id="privacy-summary" class="privacy-summary"></span></summary>
-        <p class="note">What account pages see as your timezone, language and location. Auto follows the VPN location, so the browser never contradicts the exit IP.</p>
-        <label class="field-label" for="iso-tz-mode">Timezone</label>
+        <summary><span data-i18n="privacyIsolation">Privacy isolation</span> <span id="privacy-summary" class="privacy-summary"></span></summary>
+        <p class="note" data-i18n="privacyNote">What account pages see as your timezone, language and location. Auto follows the VPN location, so the browser never contradicts the exit IP.</p>
+        <label class="field-label" for="iso-tz-mode" data-i18n="timezone">Timezone</label>
         <select id="iso-tz-mode">
-          <option value="auto">Auto — follow VPN location</option>
-          <option value="custom">Custom…</option>
-          <option value="system">System (no spoof)</option>
+          <option value="auto" data-i18n="autoFollowVpn">Auto — follow VPN location</option>
+          <option value="custom" data-i18n="custom">Custom…</option>
+          <option value="system" data-i18n="systemNoSpoof">System (no spoof)</option>
         </select>
         <select id="iso-tz-custom" class="hidden" aria-label="Custom timezone"></select>
-        <label class="field-label" for="iso-lang-mode">Language</label>
+        <label class="field-label" for="iso-lang-mode" data-i18n="pageLanguage">Language pages see</label>
         <select id="iso-lang-mode">
-          <option value="auto">Auto — follow VPN location</option>
-          <option value="custom">Custom…</option>
-          <option value="system">System (no spoof)</option>
+          <option value="auto" data-i18n="autoFollowVpn">Auto — follow VPN location</option>
+          <option value="custom" data-i18n="custom">Custom…</option>
+          <option value="system" data-i18n="systemNoSpoof">System (no spoof)</option>
         </select>
         <select id="iso-lang-custom" class="hidden" aria-label="Custom language"></select>
-        <label class="field-label" for="iso-geo">Location (geolocation)</label>
+        <label class="field-label" for="iso-geo" data-i18n="geolocation">Location (geolocation)</label>
         <select id="iso-geo">
-          <option value="block">Block — never share</option>
-          <option value="fake">Fake — VPN city</option>
-          <option value="system">System — real location</option>
+          <option value="block" data-i18n="geoBlock">Block — never share</option>
+          <option value="fake" data-i18n="geoFake">Fake — VPN city</option>
+          <option value="system" data-i18n="geoSystem">System — real location</option>
         </select>
         <label class="check-row" for="iso-webrtc">
           <input id="iso-webrtc" type="checkbox" checked>
-          <span>Block WebRTC (stops IP leaks around the route)</span>
+          <span data-i18n="blockWebrtc">Block WebRTC (stops IP leaks around the route)</span>
         </label>
         <p class="note" id="iso-effective"></p>
-        <label class="field-label">Microphone &amp; camera</label>
-        <p class="note">Pages ask first: you choose Allow once, Always allow for the account, or Block. WebRTC stays blocked either way, so voice input cannot leak your IP around the route.</p>
+        <label class="field-label" data-i18n="micCamera">Microphone &amp; camera</label>
+        <p class="note" data-i18n="micCameraNote">Pages ask first: you choose Allow once, Always allow for the account, or Block. WebRTC stays blocked either way, so voice input cannot leak your IP around the route.</p>
         <div id="media-permissions"></div>
-        <p class="note">Note: each Muse account also has its own timezone stored on Muse's servers. Change that in the account's Muse settings too — this app cannot change it for you.</p>
+        <p class="note" data-i18n="accountTimezoneNote">Note: each Muse account also has its own timezone stored on Muse's servers. Change that in the account's Muse settings too — this app cannot change it for you.</p>
       </details>
     </section>
 
     <section class="card" aria-label="App settings">
       <details id="app-box">
-        <summary>App, backup &amp; lock</summary>
+        <summary data-i18n="appBackupLock">App, backup &amp; lock</summary>
+        <label class="field-label" for="set-ui-language" data-i18n="appLanguage">App language</label>
+        <select id="set-ui-language">
+          <option value="en">English</option>
+          <option value="id">Bahasa Indonesia</option>
+        </select>
+        <p class="note" data-i18n="appLanguageNote">Language of this app's menus. Separate from the language websites see (Privacy isolation above).</p>
         <div class="row-gap">
-          <button id="leak-test" class="btn btn-secondary">Leak test</button>
-          <button id="check-update" class="btn btn-secondary">Check for updates</button>
+          <button id="take-tour" class="btn btn-secondary" data-i18n="takeTour">Take the tour</button>
+        </div>
+        <div class="row-gap">
+          <button id="leak-test" class="btn btn-secondary" data-i18n="leakTest">Leak test</button>
+          <button id="check-update" class="btn btn-secondary" data-i18n="checkUpdates">Check for updates</button>
         </div>
         <p id="update-note" class="note hidden"></p>
         <label class="check-row" for="set-check-updates">
           <input id="set-check-updates" type="checkbox" checked>
-          <span>Check for updates on startup</span>
+          <span data-i18n="checkUpdatesStartup">Check for updates on startup</span>
         </label>
         <label class="check-row" for="set-close-tray">
           <input id="set-close-tray" type="checkbox">
-          <span>Close button hides to tray (instead of quitting)</span>
+          <span data-i18n="closeToTray">Close button hides to tray (instead of quitting)</span>
         </label>
-        <label class="field-label" for="set-hotkey">Global hotkey: toggle VPN</label>
+        <label class="field-label" for="set-hotkey" data-i18n="hotkeyLabel">Global hotkey: toggle VPN</label>
         <select id="set-hotkey">
           <option value="ctrl+alt+v">Ctrl+Alt+V</option>
           <option value="ctrl+shift+v">Ctrl+Shift+V</option>
           <option value="alt+v">Alt+V</option>
-          <option value="off">Off</option>
+          <option value="off" data-i18n="off">Off</option>
         </select>
         <div class="row-gap">
-          <button id="backup-export" class="btn btn-secondary">Export backup…</button>
-          <button id="backup-import" class="btn btn-secondary">Import backup…</button>
+          <button id="backup-export" class="btn btn-secondary" data-i18n="exportBackup">Export backup…</button>
+          <button id="backup-import" class="btn btn-secondary" data-i18n="importBackup">Import backup…</button>
         </div>
-        <p class="note">Backups are encrypted with your password (accounts, VPN profiles, settings). Muse sign-in sessions are <strong>not</strong> included — after importing elsewhere you sign in again.</p>
+        <p class="note" data-i18n-html="backupNote">Backups are encrypted with your password (accounts, VPN profiles, settings). Muse sign-in sessions are <strong>not</strong> included — after importing elsewhere you sign in again.</p>
         <div class="row-gap">
-          <button id="lock-set" class="btn btn-secondary">Set app lock…</button>
-          <button id="lock-now" class="btn btn-ghost hidden">Lock now</button>
+          <button id="lock-set" class="btn btn-secondary" data-i18n="setAppLock">Set app lock…</button>
+          <button id="lock-now" class="btn btn-ghost hidden" data-i18n="lockNow">Lock now</button>
         </div>
-        <label class="field-label" for="set-auto-lock">Auto-lock after idle</label>
+        <label class="field-label" for="set-auto-lock" data-i18n="autoLock">Auto-lock after idle</label>
         <select id="set-auto-lock">
-          <option value="0">Never</option>
-          <option value="1">1 minute</option>
+          <option value="0" data-i18n="never">Never</option>
+          <option value="1" data-i18n="minute1">1 minute</option>
           <option value="5">5 minutes</option>
           <option value="15">15 minutes</option>
           <option value="30">30 minutes</option>
@@ -162,9 +171,9 @@
 
     <footer class="sidebar-foot">
       <div class="segmented" aria-label="Theme">
-        <button class="seg theme-seg" data-theme="auto" type="button">Auto</button>
-        <button class="seg theme-seg" data-theme="light" type="button">Light</button>
-        <button class="seg theme-seg" data-theme="dark" type="button">Dark</button>
+        <button class="seg theme-seg" data-theme="auto" type="button" data-i18n="themeAuto">Auto</button>
+        <button class="seg theme-seg" data-theme="light" type="button" data-i18n="themeLight">Light</button>
+        <button class="seg theme-seg" data-theme="dark" type="button" data-i18n="themeDark">Dark</button>
       </div>
       <div id="warnings"></div>
       <p class="note" id="version-note"></p>
@@ -174,24 +183,24 @@
   <main id="main">
     <div id="topbar">
       <div class="nav-btns">
-        <button id="nav-back" class="icon-btn" aria-label="Back" title="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
-        <button id="nav-forward" class="icon-btn" aria-label="Forward" title="Forward"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
-        <button id="nav-reload" class="icon-btn" aria-label="Reload" title="Reload"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button>
-        <button id="nav-home" class="icon-btn" aria-label="Go to muse.ai" title="Go to muse.ai"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg></button>
+        <button id="nav-back" class="icon-btn" data-i18n-aria="back" data-i18n-title="back" aria-label="Back" title="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+        <button id="nav-forward" class="icon-btn" data-i18n-aria="forward" data-i18n-title="forward" aria-label="Forward" title="Forward"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+        <button id="nav-reload" class="icon-btn" data-i18n-aria="reload" data-i18n-title="reload" aria-label="Reload" title="Reload"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button>
+        <button id="nav-home" class="icon-btn" data-i18n-aria="goHome" data-i18n-title="goHome" aria-label="Go to muse.ai" title="Go to muse.ai"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg></button>
       </div>
       <div id="url-pill" title="">muse.ai</div>
       <div class="zoom-ctl" aria-label="Page zoom">
-        <button id="zoom-out" class="icon-btn" aria-label="Zoom out" title="Zoom out (Ctrl+-)">−</button>
-        <button id="zoom-reset" class="zoom-label" title="Reset zoom (Ctrl+0)">100%</button>
-        <button id="zoom-in" class="icon-btn" aria-label="Zoom in" title="Zoom in (Ctrl++)">+</button>
+        <button id="zoom-out" class="icon-btn" data-i18n-aria="zoomOut" aria-label="Zoom out" title="Zoom out (Ctrl+-)">−</button>
+        <button id="zoom-reset" class="zoom-label" data-i18n-title="zoomReset" title="Reset zoom (Ctrl+0)">100%</button>
+        <button id="zoom-in" class="icon-btn" data-i18n-aria="zoomIn" aria-label="Zoom in" title="Zoom in (Ctrl++)">+</button>
       </div>
-      <button id="ip-chip" class="ip-chip" title="Click to re-check the public IP">IP: …</button>
+      <button id="ip-chip" class="ip-chip" data-i18n-title="ipChipTitle" title="Click to re-check the public IP">IP: …</button>
     </div>
     <div id="banner" class="hidden" role="alert"></div>
     <div id="view-host">
       <div id="view-placeholder">
-        <p id="placeholder-title">Preparing your account…</p>
-        <p id="placeholder-text">One moment.</p>
+        <p id="placeholder-title" data-i18n="preparing">Preparing your account…</p>
+        <p id="placeholder-text" data-i18n="oneMoment">One moment.</p>
       </div>
     </div>
   </main>
@@ -203,7 +212,7 @@
     <div id="modal-body" tabindex="0"></div>
     <input id="modal-input" class="hidden" type="text" autocomplete="off">
     <div class="modal-actions">
-      <button id="modal-cancel" class="btn btn-secondary">Cancel</button>
+      <button id="modal-cancel" class="btn btn-secondary" data-i18n="cancel">Cancel</button>
       <button id="modal-extra" class="btn btn-secondary hidden">Extra</button>
       <button id="modal-ok" class="btn btn-primary">OK</button>
     </div>
@@ -212,13 +221,39 @@
 
 <div id="lock-screen" class="hidden" role="dialog" aria-modal="true" aria-labelledby="lock-title">
   <div class="lock-card">
-    <h2 id="lock-title">Muse Deck is locked</h2>
-    <p class="note">Account pages are hidden and account traffic is blocked until you unlock.</p>
-    <label class="field-label" for="lock-password">Password / PIN</label>
+    <h2 id="lock-title" data-i18n="lockedTitle">Muse Deck is locked</h2>
+    <p class="note" data-i18n="lockedNote">Account pages are hidden and account traffic is blocked until you unlock.</p>
+    <label class="field-label" for="lock-password" data-i18n="passwordPin">Password / PIN</label>
     <input id="lock-password" type="password" autocomplete="current-password">
     <p id="lock-error" class="modal-error hidden"></p>
-    <button id="lock-unlock" class="btn btn-primary btn-block">Unlock</button>
-    <button id="lock-reset" class="btn btn-ghost btn-block">Forgot password? Reset app data…</button>
+    <button id="lock-unlock" class="btn btn-primary btn-block" data-i18n="unlock">Unlock</button>
+    <button id="lock-reset" class="btn btn-ghost btn-block" data-i18n="forgotReset">Forgot password? Reset app data…</button>
+  </div>
+</div>
+
+<div id="language-picker" class="hidden" role="dialog" aria-modal="true" aria-labelledby="language-picker-title">
+  <div class="picker-card">
+    <div class="brand-mark picker-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+    <h2 id="language-picker-title">Choose your language</h2>
+    <p class="note" id="language-picker-sub">Pilih bahasamu · You can change this later in App settings.</p>
+    <button id="pick-en" class="picker-btn" type="button"><strong>English</strong><small>Continue in English</small></button>
+    <button id="pick-id" class="picker-btn" type="button"><strong>Bahasa Indonesia</strong><small>Lanjut dalam Bahasa Indonesia</small></button>
+  </div>
+</div>
+
+<div id="tour" class="hidden" role="dialog" aria-modal="true" aria-labelledby="tour-title">
+  <div id="tour-spotlight" aria-hidden="true"></div>
+  <div id="tour-card">
+    <p id="tour-progress" class="tour-progress"></p>
+    <div class="tour-bar"><span id="tour-bar-fill"></span></div>
+    <h3 id="tour-title"></h3>
+    <p id="tour-body"></p>
+    <div class="tour-actions">
+      <button id="tour-skip" class="btn btn-ghost" type="button"></button>
+      <span class="tour-spacer"></span>
+      <button id="tour-back" class="btn btn-secondary" type="button"></button>
+      <button id="tour-next" class="btn btn-primary" type="button"></button>
+    </div>
   </div>
 </div>
 
