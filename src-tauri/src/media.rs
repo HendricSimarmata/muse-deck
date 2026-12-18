@@ -120,7 +120,12 @@ pub fn remove(
 /// State the isolation script should present for one kind on the
 /// Muse host: "granted" | "denied" | "prompt".
 pub fn script_state(permissions: &[MediaPermission], account_id: &str, kind: &str) -> &'static str {
-    match lookup(permissions, account_id, "muse.ai", kind) {
+    // Loopback decisions can only exist under the local smoke-test
+    // home page; in production the command rejects them.
+    let decision = lookup(permissions, account_id, "muse.ai", kind)
+        .or_else(|| lookup(permissions, account_id, "127.0.0.1", kind))
+        .or_else(|| lookup(permissions, account_id, "localhost", kind));
+    match decision {
         Some("allow") => "granted",
         Some("block") => "denied",
         _ => "prompt",
