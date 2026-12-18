@@ -465,15 +465,22 @@ def main():
     open_drawer()
     close_drawer()
     print("[ok] Back menutup drawer", flush=True)
-    adb("shell", "input", "swipe", "2", "900", "700", "900", "350")
+    # Geser dari dekat tepi kiri (bukan 0px: itu gestur Back sistem
+    # Android yang melempar aplikasi ke latar).
+    adb("shell", "input", "swipe", "40", "900", "700", "900", "500")
     time.sleep(1.5)
     if drawer_open():
         print("[ok] geser tepi kiri membuka drawer", flush=True)
+        screenshot("drawer-edge-swipe")
         close_drawer()
     else:
         print("[info] geser tepi tidak membuka drawer di emulator "
               "(gestur sistem); tombol \u2630 tetap jalur utama",
               flush=True)
+        if find(dump_ui(), text="\u2630") is None:
+            launch()  # gestur sistem melempar ke home; kembali lagi
+            wait_for("kembali ke aplikasi sesudah gestur tepi",
+                     text="\u2630")
 
     # --- bar bawah: semua tombol bisa diklik nyata ---
     for desc in ("Kembali ke halaman sebelumnya",
