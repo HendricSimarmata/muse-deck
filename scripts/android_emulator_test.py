@@ -1084,7 +1084,7 @@ def main():
     # Daftar Unduhan: file terakhir tampil, bisa Buka/Bagikan.
     open_settings_row("Unduhan")
     wait_for("unduhan terakhir tampil",
-             contains="muse-test-photo.png", timeout=15)
+             contains="muse-test-artifact.html", timeout=15)
     screenshot("downloads-recent-list")
     node, _ = wait_for("file unduhan terakhir",
                        contains="muse-test-artifact.html")

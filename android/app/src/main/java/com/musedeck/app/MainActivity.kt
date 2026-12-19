@@ -4532,7 +4532,7 @@ class MainActivity : AppCompatActivity() {
     private fun downloadsDialog() {
         val recent = store.recentDownloads()
         val choices = mutableListOf<String>()
-        for (item in recent.take(20)) {
+        for (item in recent.take(10)) {
             choices.add("⬇ ${item.fileName}")
         }
         choices.add(s("Pilih folder download", "Choose download folder"))
@@ -4544,22 +4544,16 @@ class MainActivity : AppCompatActivity() {
         val message = StringBuilder()
         message.append(downloadFolderLabel()).append("\n")
         message.append(s(
-            "Foto tersimpan ke Galeri (Pictures/Muse Deck), video " +
-                "ke Galeri (Movies/Muse Deck), file lain ke " +
-                "Downloads. Tekan lama foto/video di halaman Muse " +
-                "untuk Simpan atau Bagikan. Ketuk file di bawah " +
-                "untuk membuka atau membagikannya (Drive, " +
-                "WhatsApp, dll). Kalau download langsung sulit, " +
-                "minta Muse mengirim link download-nya, atau " +
-                "minta file dibagikan ke Google Drive.",
-            "Photos go to the Gallery (Pictures/Muse Deck), " +
-                "videos to the Gallery (Movies/Muse Deck), other " +
-                "files to Downloads. Long-press a photo/video on " +
-                "the Muse page to Save or Share it. Tap a file " +
-                "below to open or share it (Drive, WhatsApp, " +
-                "…). If downloading directly is hard, ask Muse " +
-                "to send a download link, or to share the file " +
-                "to Google Drive."
+            "Foto/video ada di Galeri, file lain di Downloads. " +
+                "Tekan lama foto/video di halaman Muse untuk " +
+                "Simpan/Bagikan. Ketuk file di bawah untuk " +
+                "Buka/Bagikan. Sulit download? Minta Muse kirim " +
+                "link download atau share ke Google Drive.",
+            "Photos/videos are in the Gallery, other files in " +
+                "Downloads. Long-press a photo/video on the Muse " +
+                "page to Save/Share. Tap a file below to " +
+                "Open/Share. Download hard? Ask Muse for a " +
+                "download link or a Google Drive share."
         ))
         if (recent.isEmpty()) {
             message.append("\n").append(s(
@@ -4573,7 +4567,7 @@ class MainActivity : AppCompatActivity() {
             choices = choices,
             negativeLabel = s("Tutup", "Close")
         ) { which ->
-            val recentCount = minOf(recent.size, 20)
+            val recentCount = minOf(recent.size, 10)
             when {
                 which < recentCount -> {
                     val item = recent[which]
