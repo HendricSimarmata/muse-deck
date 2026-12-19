@@ -3,6 +3,16 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.3.3 (unified release — all platforms)
+
+- **Leak test no longer cries LEAK on a healthy VPN.** The exit
+  IP is now measured by the app through the same local route
+  forwarder account traffic uses, instead of a fetch from the
+  leak-test page itself — that browser path could report the
+  direct IP while the tunnel was connected and healthy
+  (timezone/language were already correct). While the route is
+  blocked the measurement fails closed and invents no number.
+
 ## v0.3.2 (unified release — all platforms)
 
 - **Saving media on Android is obvious now.** Long-press a

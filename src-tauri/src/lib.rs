@@ -3806,7 +3806,6 @@ pub fn run() {
             let initial_route = store.state.route.clone();
             let start_locked = store.state.lock_enabled;
             let initial_hotkey = store.state.hotkey.clone();
-            let leak_port = leak::start_server().unwrap_or(0);
             // The forwarder starts Blocked; the restored route must be
             // verified before any account traffic flows.
             let forwarder = match Forwarder::start() {
@@ -3821,6 +3820,9 @@ pub fn run() {
                     return Err(e.into());
                 }
             };
+            // Leak-test exit-IP probes go through this forwarder, the
+            // exact upstream account traffic uses.
+            let leak_port = leak::start_server(forwarder.proxy_url()).unwrap_or(0);
             let mut machine = RouteMachine::default();
             machine.apply(Event::BeginConnect);
             #[cfg(target_os = "windows")]

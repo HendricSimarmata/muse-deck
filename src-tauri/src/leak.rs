@@ -1,10 +1,15 @@
 //! Built-in leak test page.
 //!
 //! Served by a tiny loopback HTTP server and opened inside the
-//! active account webview, so every request the page makes goes
-//! through the exact same route (local forwarder -> Direct / VPN /
-//! manual proxy) and the same privacy-isolation script as
-//! muse.ai. It shows what a website sees: exit IP (+ approximate
+//! active account webview, so it runs under the same
+//! privacy-isolation script as muse.ai. The exit-IP measurement
+//! itself is done by the backend through the local forwarder —
+//! the exact upstream account traffic uses — never by a fetch
+//! from the page: a browser fetch from a loopback origin can be
+//! served from cache or take a browser-internal path that does
+//! not match the account route, which produced a false LEAK
+//! verdict on a healthy tunnel (v0.3.2 field bug). It shows what
+//! a website sees: exit IP (+ approximate
 //! country from a public IP-info service), timezone/offset,
 //! language, geolocation status and WebRTC status, with a plain
 //! verdict against the selected VPN profile.
@@ -75,23 +80,60 @@ pub fn verdict(
 }
 
 /// Start the loopback leak-test server; returns its port. Serves
-/// one static page for any path; query parameters carry the
-/// expected values from the app (route kind, direct IP, expected
+/// the static page, plus `/exit-ip`: a fresh backend probe of the
+/// public IP through `forwarder_proxy_url` (the same SOCKS5
+/// forwarder every account webview uses), so the measured exit
+/// is the account route's exit by construction. While the
+/// forwarder is Blocked the probe fails — fail-closed, no number
+/// is invented. Query parameters on the page carry the expected
+/// values from the app (route kind, direct IP, expected
 /// timezone) so the page can render a verdict.
-pub fn start_server() -> Result<u16, String> {
+pub fn start_server(forwarder_proxy_url: String) -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
+            let proxy_url = forwarder_proxy_url.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let body = PAGE_HTML;
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = if path.starts_with("/exit-ip") {
+                    match crate::ip::probe_public_ip(Some(&proxy_url)) {
+                        Ok(ip) => {
+                            let location = crate::ip::probe_location(&proxy_url, &ip)
+                                .unwrap_or_else(|| "unknown".to_string());
+                            (
+                                "200 OK",
+                                "application/json",
+                                format!(
+                                    "{{\"ip\":{},\"location\":{}}}",
+                                    serde_json::to_string(&ip).unwrap_or_default(),
+                                    serde_json::to_string(&location).unwrap_or_default()
+                                ),
+                            )
+                        }
+                        Err(e) => (
+                            "502 Bad Gateway",
+                            "application/json",
+                            format!(
+                                "{{\"error\":{}}}",
+                                serde_json::to_string(&e).unwrap_or_default()
+                            ),
+                        ),
+                    }
+                } else {
+                    ("200 OK", "text/html; charset=utf-8", PAGE_HTML.to_string())
+                };
                 let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 let _ = stream.write_all(response.as_bytes());
             });
         }
@@ -130,7 +172,7 @@ button{margin-top:16px;padding:10px 18px;border:0;border-radius:980px;background
 </table>
 <div id="verdict">Running checks…</div>
 <button onclick="location.reload()">Run again</button>
-<p class="note">This page runs inside the account view, so it uses the exact same route and privacy isolation as muse.ai. IP lookups go to api.ipify.org and ipwho.is, which see only the exit IP shown above. Use the Back button to return to Muse. Note: each Muse account also has a timezone stored on Muse's servers — this page cannot see or change that.</p>
+<p class="note">This page runs inside the account view, so it uses the exact same route and privacy isolation as muse.ai. The exit IP is measured by the app through the same route as your account pages (IP echo services see only that exit IP). Use the Back button to return to Muse. Note: each Muse account also has a timezone stored on Muse's servers — this page cannot see or change that.</p>
 </div>
 <script>
 const q = new URLSearchParams(location.search);
@@ -159,19 +201,16 @@ function verdict() {
   el.textContent = 'Matches the route: exit IP differs from direct and the presented timezone fits.';
   el.className='ok';
 }
-function fetchIp(urls) {
-  if (!urls.length) return Promise.reject(new Error('all IP checks failed'));
-  return fetch(urls[0]).then(r=>r.json()).then(d=>{
-    if (!d.ip) throw new Error('no ip');
-    return d.ip;
-  }).catch(()=>fetchIp(urls.slice(1)));
-}
-fetchIp(['https://api.ipify.org?format=json','https://api64.ipify.org?format=json']).then(ip=>{
-  exitIp = ip; document.getElementById('ip').textContent = exitIp; verdict();
-  return fetch('https://ipwho.is/' + exitIp);
-}).then(r=>r.json()).then(d=>{
-  document.getElementById('iploc').textContent = [d.city, d.region, d.country].filter(Boolean).join(', ') || 'unknown';
-}).catch(()=>{ if (!exitIp) { document.getElementById('ip').textContent='check failed'; } document.getElementById('iploc').textContent='unknown'; verdict(); });
+// The exit IP is measured by the app backend through the same
+// local forwarder account traffic uses — never by a fetch from
+// this loopback page, whose browser path can disagree with the
+// account route and produced a false LEAK verdict (v0.3.2).
+fetch('/exit-ip?r=' + Date.now(), {cache: 'no-store'}).then(r=>r.json()).then(d=>{
+  if (!d.ip) throw new Error(d.error || 'no ip');
+  exitIp = d.ip; document.getElementById('ip').textContent = exitIp;
+  document.getElementById('iploc').textContent = d.location || 'unknown';
+  verdict();
+}).catch(()=>{ document.getElementById('ip').textContent='check failed'; document.getElementById('iploc').textContent='unknown'; verdict(); });
 if (navigator.geolocation) {
   navigator.geolocation.getCurrentPosition(
     p=>{ document.getElementById('geo').textContent = 'shared: ' + p.coords.latitude.toFixed(3) + ', ' + p.coords.longitude.toFixed(3); },
@@ -268,13 +307,33 @@ mod tests {
 
     #[test]
     fn server_serves_page() {
-        let port = start_server().unwrap();
+        let port = start_server("socks5://127.0.0.1:1".to_string()).unwrap();
         let body = ureq::get(&format!("http://127.0.0.1:{port}/leak"))
             .call()
             .unwrap()
             .into_string()
             .unwrap();
         assert!(body.contains("Leak test"));
-        assert!(body.contains("api.ipify.org"));
+        // The page must measure through the backend endpoint, never
+        // fetch an IP echo service itself (false LEAK, v0.3.2).
+        assert!(body.contains("/exit-ip"));
+        assert!(!body.contains("api.ipify.org?format=json"));
+    }
+
+    #[test]
+    fn exit_ip_probe_fails_closed_when_forwarder_unreachable() {
+        // Port 1 refuses: like the forwarder in Blocked mode, the
+        // probe must error instead of inventing an exit IP.
+        let port = start_server("socks5://127.0.0.1:1".to_string()).unwrap();
+        let err = ureq::get(&format!("http://127.0.0.1:{port}/exit-ip"))
+            .call()
+            .unwrap_err();
+        match err {
+            ureq::Error::Status(code, response) => {
+                assert_eq!(code, 502);
+                assert!(response.into_string().unwrap().contains("error"));
+            }
+            other => panic!("expected 502, got {other}"),
+        }
     }
 }

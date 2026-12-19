@@ -75,6 +75,36 @@ fn probe_with_timeouts(
     Err(format!("Could not check the public IP ({last_error})."))
 }
 
+/// Approximate location of an exit IP, looked up through the same
+/// proxy so the lookup itself cannot reveal a different route.
+/// Best-effort: `None` renders as "unknown" on the leak page.
+pub fn probe_location(proxy_url: &str, ip: &str) -> Option<String> {
+    let proxy = ureq::Proxy::new(proxy_url).ok()?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(5))
+        .proxy(proxy)
+        .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)")
+        .build();
+    let body = agent
+        .get(&format!("https://ipwho.is/{ip}"))
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let parts: Vec<&str> = ["city", "region", "country"]
+        .iter()
+        .filter_map(|key| value.get(key).and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
