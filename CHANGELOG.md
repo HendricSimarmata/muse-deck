@@ -3,6 +3,22 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.3.2 (unified release — all platforms)
+
+- **Saving media on Android is obvious now.** Long-press a
+  photo/video on the Muse page → **Save to phone** or
+  **Save, then share…** (Drive, WhatsApp, …). Photos save to
+  the Gallery (Pictures/Muse Deck), videos to the Gallery
+  (Movies/Muse Deck), other files to Downloads — with the real
+  name/extension, never `download.bin`, never overwriting.
+  The finished notification names the file and opens it on
+  tap; large files show progress; failures offer **Try
+  again** plus the workaround note (ask Muse for a download
+  link, or share to Google Drive). **☰ → Settings →
+  Downloads** lists recent downloads with Open/Share per file.
+  All download paths (blob/data/HTTP/artifact) stay inside
+  the app, so the VPN fail-closed rule covers them too.
+
 ## v0.3.1 (unified release — all platforms)
 
 - **Timezone no longer leaks while the VPN is off.** Privacy

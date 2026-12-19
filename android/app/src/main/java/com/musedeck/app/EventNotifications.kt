@@ -71,18 +71,78 @@ object EventNotifications {
         context: Context,
         store: Store,
         fileName: String,
-        location: String
+        location: String,
+        uriText: String? = null,
+        mime: String? = null
     ) {
         if (!store.notifyDownloads) return
         val id = indonesian(store)
+        // Ketuk notifikasi = buka file-nya langsung.
+        val openIntent = if (!uriText.isNullOrEmpty()) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(android.net.Uri.parse(uriText),
+                    mime ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else null
         post(
             context, store, ID_DOWNLOAD, channelBase = "downloads",
             channelName = if (id) "Download" else "Downloads",
-            title = if (id) "Download selesai" else "Download finished",
+            title = if (id) {
+                "Tersimpan — ketuk untuk membuka"
+            } else {
+                "Saved — tap to open"
+            },
             body = "$fileName — $location",
-            priority = NotificationCompat.PRIORITY_LOW,
-            importance = NotificationManager.IMPORTANCE_LOW
+            priority = NotificationCompat.PRIORITY_DEFAULT,
+            importance = NotificationManager.IMPORTANCE_DEFAULT,
+            contentIntent = openIntent
         )
+    }
+
+    fun notifyDownloadProgress(
+        context: Context,
+        store: Store,
+        fileName: String,
+        done: Long,
+        total: Long
+    ) {
+        if (!store.notifyDownloads || total <= 0) return
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val id = indonesian(store)
+        val manager = NotificationManagerCompat.from(context)
+        val channel = NotificationChannel(
+            "downloads",
+            if (id) "Download" else "Downloads",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        channel.setSound(null, null)
+        manager.createNotificationChannel(channel)
+        val percent = (done * 100 / total).toInt().coerceIn(0, 100)
+        val notification = NotificationCompat.Builder(
+            context, "downloads"
+        )
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(
+                if (id) "Mengunduh $fileName"
+                else "Downloading $fileName"
+            )
+            .setContentText("$percent%")
+            .setProgress(100, percent, false)
+            .setOngoing(done < total)
+            .setOnlyAlertOnce(true)
+            .build()
+        try {
+            manager.notify(ID_DOWNLOAD, notification)
+        } catch (e: SecurityException) {
+            // Izin dicabut: diam saja.
+        }
     }
 
     private fun indonesian(store: Store): Boolean =
@@ -97,7 +157,8 @@ object EventNotifications {
         title: String,
         body: String,
         priority: Int,
-        importance: Int
+        importance: Int,
+        contentIntent: Intent? = null
     ) {
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(
@@ -122,10 +183,11 @@ object EventNotifications {
             channel.setSound(null, null)
         }
         manager.createNotificationChannel(channel)
-        val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
+        val intent = contentIntent
+            ?: Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
         val pending = PendingIntent.getActivity(
             context, notificationId, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE

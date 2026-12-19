@@ -126,6 +126,10 @@ class MainActivity : AppCompatActivity() {
     // generic dated name instead of its real one.
     private val pendingDownloadNames =
         java.util.concurrent.ConcurrentHashMap<String, String>()
+    // "Simpan & bagikan" (long-press): download berikutnya langsung
+    // membuka share sheet sesudah tersimpan.
+    @Volatile private var shareNextDownload = false
+    @Volatile private var lastProgressNotifyMs = 0L
     private val downloadNameHandlers =
         mutableMapOf<WebView, ScriptHandler>()
     private var testNoHome = false
@@ -933,7 +937,7 @@ class MainActivity : AppCompatActivity() {
             s("Bahasa", "Language") to { languageDialog() },
             s("Pembaruan", "Updates") to { updatesDialog() },
             s("Diagnostik", "Diagnostics") to { diagnosticsDialog() },
-            s("Folder unduhan", "Download folder") to { downloadsDialog() },
+            s("Unduhan", "Downloads") to { downloadsDialog() },
             s("Notifikasi", "Notifications") to { notificationsDialog() },
             s("Ulangi tour", "Replay the tour") to { showTourReplay() }
         )
@@ -1520,6 +1524,139 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+
+    /**
+     * Tekan lama foto/video di halaman Muse -> menu Simpan /
+     * Simpan & bagikan. Tanpa ini user awam tidak punya cara
+     * menyimpan media yang tidak punya tombol download.
+     */
+    private fun installMediaLongPress(web: WebView, accountId: String) {
+        web.setOnLongClickListener {
+            val hit = web.hitTestResult
+            val url = hit.extra
+            val isMedia = hit.type == WebView.HitTestResult.IMAGE_TYPE ||
+                hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ||
+                hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE
+            if (!isMedia || url.isNullOrEmpty()) {
+                return@setOnLongClickListener false
+            }
+            val looksMedia = url.startsWith("blob:") ||
+                url.startsWith("data:image") ||
+                url.startsWith("data:video") ||
+                Regex("(?i)\\.(png|jpe?g|gif|webp|avif|heic|mp4|webm|mov|m4v)(\\?|#|$)").containsMatchIn(url) ||
+                hit.type != WebView.HitTestResult.SRC_ANCHOR_TYPE
+            if (!looksMedia) return@setOnLongClickListener false
+            mediaSaveDialog(accountId, url)
+            true
+        }
+    }
+
+    private fun mediaSaveDialog(accountId: String, url: String) {
+        val choices = listOf(
+            s("Simpan ke HP", "Save to phone"),
+            s("Simpan lalu bagikan…", "Save, then share…")
+        )
+        choiceDialog(
+            title = s("Foto/video ini", "This photo/video"),
+            message = s(
+                "Foto tersimpan ke Galeri (Pictures/Muse Deck), " +
+                    "video ke Galeri (Movies/Muse Deck). Bagikan " +
+                    "membuka pilihan aplikasi (Drive, WhatsApp, dll) " +
+                    "sesudah file tersimpan.",
+                "Photos are saved to the Gallery " +
+                    "(Pictures/Muse Deck), videos to the Gallery " +
+                    "(Movies/Muse Deck). Share opens the app " +
+                    "picker (Drive, WhatsApp, …) once the file " +
+                    "is saved."
+            ),
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            shareNextDownload = which == 1
+            startMediaDownload(accountId, url)
+        }
+    }
+
+    private fun startMediaDownload(accountId: String, url: String) {
+        val suggested = URLUtil.guessFileName(url, null, null)
+        when {
+            url.startsWith("blob:") ->
+                startBlobDownload(accountId, url, suggested, null)
+            url.startsWith("data:") ->
+                startDataDownload(url, suggested, null)
+            url.startsWith("http://") || url.startsWith("https://") -> {
+                if (vpnState.blocked) {
+                    shareNextDownload = false
+                    toast(s(
+                        "Download ditahan: VPN belum terbukti " +
+                            "tersambung (fail-closed).",
+                        "Download held: the VPN is not proven " +
+                            "connected yet (fail-closed)."
+                    ))
+                    return
+                }
+                startHttpDownload(
+                    accountId, url,
+                    activeWebView()?.settings?.userAgentString,
+                    suggested, null
+                )
+            }
+            else -> {
+                shareNextDownload = false
+                toast(s(
+                    "Media jenis ini belum bisa disimpan.",
+                    "This kind of media cannot be saved yet."
+                ))
+            }
+        }
+    }
+
+    private fun openDownload(uriText: String?, mime: String?) {
+        if (uriText.isNullOrEmpty()) {
+            toast(s("File tidak ditemukan lagi.",
+                "That file can no longer be found."))
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(uriText),
+                    mime ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            toast(s(
+                "Tidak ada aplikasi untuk membuka file ini. " +
+                    "Coba Bagikan ke aplikasi lain.",
+                "No app can open this file. Try sharing it " +
+                    "to another app."
+            ))
+        }
+    }
+
+    private fun shareDownload(
+        uriText: String?, mime: String?, fileName: String
+    ) {
+        if (uriText.isNullOrEmpty()) {
+            toast(s("File tidak ditemukan lagi.",
+                "That file can no longer be found."))
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime ?: "*/*"
+                putExtra(Intent.EXTRA_STREAM, Uri.parse(uriText))
+                putExtra(Intent.EXTRA_TITLE, fileName)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(
+                intent, s("Bagikan file", "Share file")))
+        } catch (e: Exception) {
+            toast(s("Tidak bisa membagikan file ini.",
+                "Could not share this file."))
+        }
+    }
+
     private fun profileName(accountId: String): String = "account-$accountId"
 
     private fun installDownloadNameCapture(web: WebView) {
@@ -1568,6 +1705,7 @@ class MainActivity : AppCompatActivity() {
             BlobDownloadBridge(), "MuseDeckDownload"
         )
         installDownloadNameCapture(web)
+        installMediaLongPress(web, accountId)
         applyIsolation(web)
     }
 
@@ -3062,7 +3200,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 onDownloadSaved(saved)
             } catch (e: Exception) {
-                onDownloadFailed(e)
+                onDownloadFailed(e) {
+                    startDataDownload(dataUrl, suggested, mime)
+                }
             }
         }
     }
@@ -3102,42 +3242,73 @@ class MainActivity : AppCompatActivity() {
                 }
                 onDownloadSaved(saved)
             } catch (e: Exception) {
-                onDownloadFailed(e)
+                onDownloadFailed(e) {
+                    startHttpDownload(
+                        accountId, url, userAgent, suggested, mime
+                    )
+                }
             }
         }
     }
 
-    private data class SavedDownload(val fileName: String, val location: String)
+    private data class SavedDownload(
+        val fileName: String, val location: String,
+        val uri: String? = null, val mime: String? = null
+    )
 
     private fun onDownloadSaved(saved: SavedDownload) {
         AppLog.log("download_done")
-        EventNotifications.notifyDownloadDone(
-            this, store, saved.fileName, saved.location
+        store.recordRecentDownload(
+            saved.fileName, saved.location, saved.uri, saved.mime
         )
+        EventNotifications.notifyDownloadDone(
+            this, store, saved.fileName, saved.location,
+            saved.uri, saved.mime
+        )
+        val share = shareNextDownload
+        shareNextDownload = false
         runOnUiThread {
             toast(s(
-                "Download selesai: ${saved.fileName} di ${saved.location}",
-                "Download finished: ${saved.fileName} in ${saved.location}"
+                "Tersimpan: ${saved.fileName} di ${saved.location}. " +
+                    "Lihat di ☰, lalu Pengaturan, lalu Unduhan.",
+                "Saved: ${saved.fileName} in ${saved.location}. " +
+                    "See it in ☰, then Settings, then Downloads."
             ))
+            if (share) {
+                shareDownload(saved.uri, saved.mime, saved.fileName)
+            }
         }
     }
 
-    private fun onDownloadFailed(e: Exception) {
+    private fun onDownloadFailed(
+        e: Exception, retry: (() -> Unit)? = null
+    ) {
         AppLog.log("download_failed")
+        shareNextDownload = false
         runOnUiThread {
-            errorDialog(
-                s("Download gagal", "Download failed"),
-                s(
+            val builder = AlertDialog.Builder(this)
+                .setTitle(s("Download gagal", "Download failed"))
+                .setMessage(s(
                     "Tidak bisa mengunduh file: " +
                         (e.message ?: "alasan tidak dikenal") +
-                        ". Periksa koneksi/VPN dan folder di ☰, " +
-                        "lalu Pengaturan, lalu Folder unduhan.",
+                        ". Periksa koneksi/VPN, lalu coba lagi. " +
+                        "Kalau tetap gagal, minta Muse mengirim " +
+                        "link download-nya, atau minta file " +
+                        "dibagikan ke Google Drive.",
                     "Could not download the file: " +
                         localizeErrorMessage(e.message, uiLang) +
-                        ". Check the connection/VPN and the folder " +
-                        "in ☰, then Settings, then Download folder."
-                )
-            )
+                        ". Check the connection/VPN, then try " +
+                        "again. If it keeps failing, ask Muse " +
+                        "to send a download link, or to share " +
+                        "the file to Google Drive."
+                ))
+                .setNegativeButton(s("Tutup", "Close"), null)
+            if (retry != null) {
+                builder.setPositiveButton(
+                    s("Coba lagi", "Try again")
+                ) { _, _ -> retry() }
+            }
+            builder.show()
         }
     }
 
@@ -4359,42 +4530,73 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadsDialog() {
-        val choices = mutableListOf(
-            s("Pilih folder download", "Choose download folder")
-        )
+        val recent = store.recentDownloads()
+        val choices = mutableListOf<String>()
+        for (item in recent.take(20)) {
+            choices.add("⬇ ${item.fileName}")
+        }
+        choices.add(s("Pilih folder download", "Choose download folder"))
         if (store.downloadTreeUri != null) {
             choices.add(
                 s("Kembali ke folder Downloads", "Use the Downloads folder")
             )
         }
+        val message = StringBuilder()
+        message.append(downloadFolderLabel()).append("\n")
+        message.append(s(
+            "Foto tersimpan ke Galeri (Pictures/Muse Deck), video " +
+                "ke Galeri (Movies/Muse Deck), file lain ke " +
+                "Downloads. Tekan lama foto/video di halaman Muse " +
+                "untuk Simpan atau Bagikan. Ketuk file di bawah " +
+                "untuk membuka atau membagikannya (Drive, " +
+                "WhatsApp, dll). Kalau download langsung sulit, " +
+                "minta Muse mengirim link download-nya, atau " +
+                "minta file dibagikan ke Google Drive.",
+            "Photos go to the Gallery (Pictures/Muse Deck), " +
+                "videos to the Gallery (Movies/Muse Deck), other " +
+                "files to Downloads. Long-press a photo/video on " +
+                "the Muse page to Save or Share it. Tap a file " +
+                "below to open or share it (Drive, WhatsApp, " +
+                "…). If downloading directly is hard, ask Muse " +
+                "to send a download link, or to share the file " +
+                "to Google Drive."
+        ))
+        if (recent.isEmpty()) {
+            message.append("\n").append(s(
+                "Belum ada unduhan dari aplikasi ini.",
+                "No downloads from this app yet."
+            ))
+        }
         choiceDialog(
             title = s("Unduhan", "Downloads"),
-            message = downloadFolderLabel() + "\n" + s(
-                "Folder custom dipilih lewat pemilih folder Android " +
-                    "(SAF); aplikasi hanya bisa menulis ke folder itu, " +
-                    "tanpa izin penyimpanan luas. Download ke folder " +
-                    "custom berjalan di dalam aplikasi (tetap lewat " +
-                    "VPN bila nyala) dan memberi notifikasi selesai " +
-                    "bila diizinkan di ☰, lalu Pengaturan, lalu Notifikasi. Foto, " +
-                    "video, dan file artifact (termasuk blob:/data:) " +
-                    "tersimpan dengan nama dan ekstensi yang benar, " +
-                    "tidak menimpa file lama.",
-                "A custom folder is picked with Android's folder " +
-                    "picker (SAF); the app can only write to that " +
-                    "folder, with no broad storage permission. " +
-                    "Downloads to a custom folder run inside the app " +
-                    "(still through the VPN when it is on) and post " +
-                    "a finished notification if allowed in " +
-                    "☰, then Settings, then Notifications. Photos, videos " +
-                    "and artifact files (including blob:/data:) are " +
-                    "saved with the right name and extension and " +
-                    "never overwrite an older file."
-            ),
+            message = message.toString(),
             choices = choices,
             negativeLabel = s("Tutup", "Close")
         ) { which ->
-            when (which) {
-                0 -> downloadTreeLauncher.launch(null)
+            val recentCount = minOf(recent.size, 20)
+            when {
+                which < recentCount -> {
+                    val item = recent[which]
+                    choiceDialog(
+                        title = item.fileName,
+                        message = item.location,
+                        choices = listOf(
+                            s("Buka", "Open"),
+                            s("Bagikan…", "Share…")
+                        ),
+                        negativeLabel = s("Batal", "Cancel")
+                    ) { action ->
+                        if (action == 0) {
+                            openDownload(item.uri, item.mime)
+                        } else {
+                            shareDownload(
+                                item.uri, item.mime, item.fileName
+                            )
+                        }
+                    }
+                }
+                which == recentCount ->
+                    downloadTreeLauncher.launch(null)
                 else -> {
                     store.downloadTreeUri?.let { old ->
                         try {
@@ -4429,6 +4631,7 @@ class MainActivity : AppCompatActivity() {
     private fun saveDownloadStream(
         suggested: String?,
         mime: String?,
+        totalBytes: Long = -1L,
         openInput: () -> InputStream
     ): SavedDownload {
         openInput().use { input ->
@@ -4450,15 +4653,19 @@ class MainActivity : AppCompatActivity() {
                     splitDownloadName(finalName).second ?: ""
                 ) ?: "application/octet-stream"
             val customTree = store.downloadTreeUri
+            val onProgress: (Long) -> Unit = { done ->
+                notifyDownloadProgress(finalName, done, totalBytes)
+            }
             return when {
                 customTree != null -> saveToCustomFolder(
-                    customTree, finalName, finalMime, headBytes, input
+                    customTree, finalName, finalMime, headBytes, input,
+                    onProgress
                 )
                 Build.VERSION.SDK_INT >= 29 -> saveToMediaStoreDownloads(
-                    finalName, finalMime, headBytes, input
+                    finalName, finalMime, headBytes, input, onProgress
                 )
                 else -> saveToLegacyDownloads(
-                    finalName, headBytes, input
+                    finalName, finalMime, headBytes, input, onProgress
                 )
             }
         }
@@ -4467,10 +4674,12 @@ class MainActivity : AppCompatActivity() {
     private fun writeDownloadBody(
         out: OutputStream,
         headBytes: ByteArray,
-        input: InputStream
+        input: InputStream,
+        onProgress: (Long) -> Unit = {}
     ) {
         out.write(headBytes)
         var total = headBytes.size.toLong()
+        onProgress(total)
         val buffer = ByteArray(64 * 1024)
         while (true) {
             val read = input.read(buffer)
@@ -4480,8 +4689,22 @@ class MainActivity : AppCompatActivity() {
                 throw IllegalStateException("too-large")
             }
             out.write(buffer, 0, read)
+            onProgress(total)
         }
         out.flush()
+    }
+
+    /** Progress notifikasi file besar; dibatasi 1x/detik. */
+    private fun notifyDownloadProgress(
+        fileName: String, done: Long, total: Long
+    ) {
+        if (total < 2L * 1024 * 1024) return
+        val now = System.currentTimeMillis()
+        if (now - lastProgressNotifyMs < 1_000L && done < total) return
+        lastProgressNotifyMs = now
+        EventNotifications.notifyDownloadProgress(
+            this, store, fileName, done, total
+        )
     }
 
     @androidx.annotation.RequiresApi(29)
@@ -4489,38 +4712,52 @@ class MainActivity : AppCompatActivity() {
         finalName: String,
         finalMime: String,
         headBytes: ByteArray,
-        input: InputStream
+        input: InputStream,
+        onProgress: (Long) -> Unit = {}
     ): SavedDownload {
-        val collection =
-            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        // Foto/video masuk Galeri (Pictures/Movies), file lain ke
+        // Downloads. User awam mencari foto di Galeri, bukan folder.
+        val isImage = finalMime.startsWith("image/")
+        val isVideo = finalMime.startsWith("video/")
+        val collection = when {
+            isImage -> MediaStore.Images.Media.getContentUri(
+                MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            isVideo -> MediaStore.Video.Media.getContentUri(
+                MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            else -> MediaStore.Downloads.getContentUri(
+                MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
+        val relativePath = when {
+            isImage -> Environment.DIRECTORY_PICTURES + "/Muse Deck"
+            isVideo -> Environment.DIRECTORY_MOVIES + "/Muse Deck"
+            else -> Environment.DIRECTORY_DOWNLOADS
+        }
         fun exists(name: String): Boolean {
             contentResolver.query(
                 collection,
-                arrayOf(MediaStore.Downloads._ID),
-                "${MediaStore.Downloads.DISPLAY_NAME} = ? AND " +
-                    "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
-                arrayOf(name, "%Download%"), null
+                arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
+                    "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+                arrayOf(name, "%${relativePath.substringBefore('/')}%"),
+                null
             )?.use { return it.moveToFirst() }
             return false
         }
         val uniqueName = uniqueDownloadName(finalName) { exists(it) }
         val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
-            put(MediaStore.Downloads.MIME_TYPE, finalMime)
-            put(
-                MediaStore.Downloads.RELATIVE_PATH,
-                Environment.DIRECTORY_DOWNLOADS
-            )
-            put(MediaStore.Downloads.IS_PENDING, 1)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, uniqueName)
+            put(MediaStore.MediaColumns.MIME_TYPE, finalMime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = contentResolver.insert(collection, values)
             ?: throw IllegalStateException("MediaStore insert")
         try {
             contentResolver.openOutputStream(uri)?.use { out ->
-                writeDownloadBody(out, headBytes, input)
+                writeDownloadBody(out, headBytes, input, onProgress)
             } ?: throw IllegalStateException("openOutputStream null")
             val done = ContentValues().apply {
-                put(MediaStore.Downloads.IS_PENDING, 0)
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
             contentResolver.update(uri, done, null, null)
         } catch (e: Exception) {
@@ -4532,10 +4769,15 @@ class MainActivity : AppCompatActivity() {
             throw e
         }
         val actualName = downloadDisplayName(uri) ?: uniqueName
-        return SavedDownload(
-            actualName,
-            s("folder Downloads", "the Downloads folder")
-        )
+        val location = when {
+            isImage -> s("Galeri (Pictures/Muse Deck)",
+                "the Gallery (Pictures/Muse Deck)")
+            isVideo -> s("Galeri (Movies/Muse Deck)",
+                "the Gallery (Movies/Muse Deck)")
+            else -> s("folder Downloads", "the Downloads folder")
+        }
+        return SavedDownload(actualName, location, uri.toString(),
+            finalMime)
     }
 
     private fun saveToCustomFolder(
@@ -4543,7 +4785,8 @@ class MainActivity : AppCompatActivity() {
         finalName: String,
         finalMime: String,
         headBytes: ByteArray,
-        input: InputStream
+        input: InputStream,
+        onProgress: (Long) -> Unit = {}
     ): SavedDownload {
         val tree = Uri.parse(treeUri)
         val parentDoc = DocumentsContract.buildDocumentUriUsingTree(
@@ -4571,7 +4814,7 @@ class MainActivity : AppCompatActivity() {
         ) ?: throw IllegalStateException("createDocument null")
         try {
             contentResolver.openOutputStream(target)?.use { out ->
-                writeDownloadBody(out, headBytes, input)
+                writeDownloadBody(out, headBytes, input, onProgress)
             } ?: throw IllegalStateException("openOutputStream null")
         } catch (e: Exception) {
             try {
@@ -4584,15 +4827,18 @@ class MainActivity : AppCompatActivity() {
         val actualName = downloadDisplayName(target) ?: uniqueName
         return SavedDownload(
             actualName,
-            s("folder custom pilihanmu", "your custom folder")
+            s("folder custom pilihanmu", "your custom folder"),
+            target.toString(), finalMime
         )
     }
 
     /** Android 8/9: no MediaStore Downloads; app external folder. */
     private fun saveToLegacyDownloads(
         finalName: String,
+        finalMime: String,
         headBytes: ByteArray,
-        input: InputStream
+        input: InputStream,
+        onProgress: (Long) -> Unit = {}
     ): SavedDownload {
         val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: filesDir
@@ -4603,13 +4849,16 @@ class MainActivity : AppCompatActivity() {
         val file = File(dir, uniqueName)
         try {
             FileOutputStream(file).use { out ->
-                writeDownloadBody(out, headBytes, input)
+                writeDownloadBody(out, headBytes, input, onProgress)
             }
         } catch (e: Exception) {
             file.delete()
             throw e
         }
-        return SavedDownload(uniqueName, dir.absolutePath)
+        return SavedDownload(
+            uniqueName, dir.absolutePath,
+            Uri.fromFile(file).toString(), finalMime
+        )
     }
 
     private fun downloadDisplayName(uri: Uri): String? = try {
@@ -4677,7 +4926,8 @@ class MainActivity : AppCompatActivity() {
                 )
                 val headerMime = connection.contentType ?: mime
                 return saveDownloadStream(
-                    headerName ?: suggested, headerMime
+                    headerName ?: suggested, headerMime,
+                    totalBytes = connection.contentLengthLong
                 ) { connection.inputStream }
             } finally {
                 connection.disconnect()

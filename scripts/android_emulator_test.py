@@ -476,7 +476,7 @@ def main():
         if find(dump_ui(), text="Ulangi tour") is not None:
             break
     for row in ("Tes kebocoran", "Bahasa", "Pembaruan", "Diagnostik",
-                "Folder unduhan", "Notifikasi", "Ulangi tour"):
+                "Unduhan", "Notifikasi", "Ulangi tour"):
         wait_for(f"drawer berisi {row}", contains=row)
     assert_within_screen(dump_ui(), "drawer terbuka (scroll)")
     screenshot("drawer-open-scrolled")
@@ -787,7 +787,7 @@ def main():
         time.sleep(1.2)
         if find(dump_ui(), text="Ulangi tour") is not None:
             break
-    for row in ("Folder unduhan", "Notifikasi", "Ulangi tour"):
+    for row in ("Unduhan", "Notifikasi", "Ulangi tour"):
         wait_for(f"baris utuh 360dp {row}", text=row)
     assert_within_screen(dump_ui(), "drawer 360dp font 1.3 (scroll)")
     screenshot("drawer-360dp-font-besar-scroll")
@@ -952,7 +952,7 @@ def main():
     print("[ok] cookie impor/status/hapus, nilai tidak tampil", flush=True)
 
     # --- unduhan: folder bawaan tampil ---
-    open_settings_row("Folder unduhan")
+    open_settings_row("Unduhan")
     wait_for("folder bawaan Downloads", contains="Folder bawaan: Downloads")
     screenshot("downloads-dialog")
     node, _ = wait_for("tombol Tutup unduhan", text="Tutup")
@@ -1030,22 +1030,32 @@ def main():
         "muse-test-table.csv": b"nama,nilai",
         "muse-test-artifact.html": b"<!doctype html>",
     }
+    # Foto -> Pictures/Muse Deck, video -> Movies/Muse Deck
+    # (Galeri), file lain -> Downloads.
+    def media_dir(name):
+        if name.endswith((".png", ".jpg")):
+            return "/sdcard/Pictures/Muse Deck"
+        if name.endswith(".mp4"):
+            return "/sdcard/Movies/Muse Deck"
+        return "/sdcard/Download"
     deadline = time.time() + 90
-    listing = ""
+    names = set()
+    generic = []
     while time.time() < deadline:
-        listing = adb("shell", "ls", "/sdcard/Download")
-        names = set(listing.splitlines())
+        names = set()
+        for folder in ("/sdcard/Download",
+                       "/sdcard/Pictures/Muse Deck",
+                       "/sdcard/Movies/Muse Deck"):
+            listing = adb("shell", "ls", folder)
+            names.update(listing.splitlines())
         generic = [n for n in names
                    if n.startswith("muse-image-") and n.endswith(".png")]
         if all(name in names for name in expected_media) and generic:
             break
         time.sleep(3)
-    names = set(listing.splitlines())
     assert "download.bin" not in names, \
-        f"download.bin muncul di Downloads: {sorted(names)}"
-    generic = sorted(n for n in names
-                     if n.startswith("muse-image-")
-                     and n.endswith(".png"))
+        f"download.bin muncul: {sorted(names)}"
+    generic = sorted(generic)
     assert generic, f"nama generik tidak jadi muse-image-*.png: {sorted(names)}"
     expected_media[generic[0]] = b"\x89PNG"
     dl_dir = os.path.join(OUT, "downloads")
@@ -1054,7 +1064,7 @@ def main():
         assert name in names, \
             f"file download {name} tidak ada: {sorted(names)}"
         local = os.path.join(dl_dir, name)
-        adb("pull", f"/sdcard/Download/{name}", local)
+        adb("pull", f"{media_dir(name)}/{name}", local)
         with open(local, "rb") as fh:
             head = fh.read(16)
         size = os.path.getsize(local)
@@ -1064,12 +1074,26 @@ def main():
         else:
             assert head.startswith(magic), \
                 f"{name} magic salah: {head!r}"
-        print(f"[ok] download {name}: {size} byte, "
-              f"magic={head[:8].hex()}", flush=True)
+        print(f"[ok] download {name} di {media_dir(name)}: "
+              f"{size} byte, magic={head[:8].hex()}", flush=True)
     screenshot("download-media-selesai")
-    print("[ok] download matriks PNG/JPG/MP4/PDF/ZIP/WAV/TXT/"
-          "JSON/CSV/HTML-artifact terbukti di "
-          "folder Downloads, tanpa download.bin, tanpa overwrite",
+    print("[ok] download matriks terbukti: foto/video di Galeri "
+          "(Pictures/Movies Muse Deck), file lain di Downloads, "
+          "tanpa download.bin, tanpa overwrite", flush=True)
+
+    # Daftar Unduhan: file terakhir tampil, bisa Buka/Bagikan.
+    open_settings_row("Unduhan")
+    wait_for("unduhan terakhir tampil",
+             contains="muse-test-photo.png", timeout=15)
+    screenshot("downloads-recent-list")
+    node, _ = wait_for("file unduhan terakhir",
+                       contains="muse-test-artifact.html")
+    tap_node(node)
+    wait_for("pilihan Buka/Bagikan", text="Bagikan…", timeout=15)
+    screenshot("downloads-open-share")
+    node, _ = wait_for("tombol Batal buka/bagikan", text="Batal")
+    tap_node(node)
+    print("[ok] daftar Unduhan: file terakhir + Buka/Bagikan tampil",
           flush=True)
 
     tap_account_row("Akun 1")

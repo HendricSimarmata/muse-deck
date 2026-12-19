@@ -330,6 +330,54 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY_VPN, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_VPN, value).apply()
 
+    data class RecentDownload(
+        val fileName: String, val location: String,
+        val uri: String?, val mime: String?, val atMs: Long
+    )
+
+    /** Unduhan terakhir (maks 50) supaya bisa dibuka/dibagikan lagi
+     *  dari menu Unduhan tanpa berburu folder. */
+    fun recentDownloads(): List<RecentDownload> {
+        val raw = prefs.getString(KEY_RECENT_DOWNLOADS, null)
+            ?: return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                RecentDownload(
+                    o.optString("name"), o.optString("loc"),
+                    o.optString("uri").ifEmpty { null },
+                    o.optString("mime").ifEmpty { null },
+                    o.optLong("at")
+                )
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun recordRecentDownload(
+        fileName: String, location: String,
+        uri: String?, mime: String?
+    ) {
+        val next = (listOf(
+            RecentDownload(fileName, location, uri, mime,
+                System.currentTimeMillis())
+        ) + recentDownloads()).take(50)
+        val arr = org.json.JSONArray()
+        for (item in next) {
+            arr.put(org.json.JSONObject().apply {
+                put("name", item.fileName)
+                put("loc", item.location)
+                put("uri", item.uri ?: "")
+                put("mime", item.mime ?: "")
+                put("at", item.atMs)
+            })
+        }
+        prefs.edit().putString(KEY_RECENT_DOWNLOADS, arr.toString())
+            .apply()
+    }
+
     var notifyDownloads: Boolean
         get() = prefs.getBoolean(KEY_NOTIFY_DOWNLOAD, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_DOWNLOAD, value).apply()
@@ -389,5 +437,6 @@ class Store(context: Context) {
         private const val KEY_NOTIFY_VPN = "notifyVpnEvents"
         private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
         private const val KEY_NOTIFY_SOUND = "notifySound"
+        private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
     }
 }

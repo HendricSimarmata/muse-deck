@@ -114,7 +114,7 @@ small bottom bar (back / forward / Reload / Home). Tap **☰**
 account list with **+ Add account**, **Internet route**
 (status, IP, the VPN switch, import .conf, VPN profiles), and
 **Settings** (privacy, leak test, language, updates,
-diagnostics, download folder, notifications, replay the tour)
+diagnostics, downloads, notifications, replay the tour)
 as full-text rows that never get cut off. Tap outside the menu
 or press Back to close it. The first-run tour points at these
 real buttons step by step.
@@ -163,6 +163,30 @@ real buttons step by step.
 - Release history: [CHANGELOG](CHANGELOG.md).
 
 ## FAQ
+
+**How do I save a photo, video or file Muse made?**
+Tap Muse's download button, or **long-press the photo/video**
+(Android) and choose **Save to phone** or **Save, then share…**.
+Photos land in the **Gallery** (Pictures/Muse Deck), videos in
+the **Gallery** (Movies/Muse Deck), other files in
+**Downloads**. A notification says the file name — tap it to
+open the file. Everything you saved is also listed under
+**☰ → Settings → Downloads**, where each file can be opened or
+shared (Drive, WhatsApp, …). If downloading directly is ever
+hard, ask Muse to **send a download link**, or to **share the
+file to Google Drive** — then open it from there.
+
+**Bagaimana cara menyimpan foto, video, atau file dari Muse?**
+Ketuk tombol download dari Muse, atau **tekan lama foto/video**
+(Android) lalu pilih **Simpan ke HP** atau **Simpan lalu
+bagikan…**. Foto masuk **Galeri** (Pictures/Muse Deck), video
+ke **Galeri** (Movies/Muse Deck), file lain ke **Downloads**.
+Notifikasi menyebut nama file — ketuk untuk membuka. Semua
+yang tersimpan juga ada di **☰ → Pengaturan → Unduhan**, bisa
+dibuka atau dibagikan (Drive, WhatsApp, dll). Kalau download
+langsung terasa sulit, minta Muse **mengirim link download**,
+atau minta file **dibagikan ke Google Drive**, lalu buka dari
+sana.
 
 **Does the VPN change my whole computer's IP?**
 No. Only Muse Deck's traffic uses it.
