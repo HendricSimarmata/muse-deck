@@ -3218,6 +3218,20 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
     Ok(snapshot(&app))
 }
 
+/// Download & install the newest release in-app: verified against
+/// the release SHA256SUMS.txt before anything runs, then the
+/// platform installer takes over and the app exits so it can be
+/// replaced (the helper relaunches Muse Deck afterwards).
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let package = tauri::async_runtime::spawn_blocking(update::download_verified_update)
+        .await
+        .map_err(|e| e.to_string())??;
+    update::launch_installer(&package)?;
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::UpdateInfo>, String> {
     let (enabled, skipped) = {
@@ -4170,6 +4184,7 @@ pub fn run() {
             note_activity,
             reset_app_data,
             check_update,
+            install_update,
             open_leak_test,
             export_backup,
             import_backup,

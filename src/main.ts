@@ -1566,6 +1566,17 @@ function wireEvents() {
           body: t("updateCardBody", { version: info.latestVersion }),
         }).catch(() => {});
       }
+      $<HTMLButtonElement>("update-install").onclick = async () => {
+        const button = $<HTMLButtonElement>("update-install");
+        button.disabled = true;
+        toast(t("updateInstalling"));
+        try {
+          await invoke("install_update");
+        } catch (error) {
+          button.disabled = false;
+          fail(error);
+        }
+      };
       $<HTMLButtonElement>("update-download").onclick = async () => {
         try {
           await invoke("open_external", { url: info.releaseUrl });

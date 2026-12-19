@@ -537,10 +537,15 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   // Update card
   updateCardTitle: { en: "Update available", id: "Pembaruan tersedia" },
   updateCardBody: {
-    en: "Muse Deck {version} is out. Download it from the release page when you are ready — nothing installs by itself.",
-    id: "Muse Deck {version} sudah rilis. Unduh dari halaman rilis saat kamu siap — tidak ada yang terpasang sendiri.",
+    en: "Muse Deck {version} is out. Download & install verifies the official checksum, installs, and restarts the app. Nothing installs by itself.",
+    id: "Muse Deck {version} sudah rilis. Unduh & pasang akan mencocokkan checksum resmi, memasang, lalu membuka ulang aplikasi. Tidak ada yang terpasang sendiri.",
   },
-  updateDownload: { en: "Download", id: "Unduh" },
+  updateInstall: { en: "Download & install", id: "Unduh & pasang" },
+  updateInstalling: {
+    en: "Downloading and verifying… the app will restart to finish.",
+    id: "Mengunduh dan memverifikasi… aplikasi akan membuka ulang untuk menyelesaikan.",
+  },
+  updateDownload: { en: "Release page", id: "Halaman rilis" },
   updateLater: { en: "Later", id: "Nanti" },
   updateSkip: { en: "Skip this version", id: "Lewati versi ini" },
   updateSkipped: {

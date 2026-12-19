@@ -69,4 +69,27 @@ class UpdateCheckTest {
         assertFalse(updateCheckDue(1_000L, 1_000L + day - 1, day))
         assertTrue(updateCheckDue(1_000L, 1_000L + day, day))
     }
+    @Test
+    fun `checksum rilis cocok dan aset apk terbaca`() {
+        val hash = sha256Hex("hello".toByteArray())
+        assertEquals(
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            hash
+        )
+        val sums = "$hash  MuseDeck-0.3.6-android.apk\n"
+        assertEquals(hash, expectedChecksum(sums, "MuseDeck-0.3.6-android.apk"))
+        assertEquals(null, expectedChecksum(sums, "lain.apk"))
+        val json = """
+            [{"tag_name": "v0.3.6", "html_url": "https://example.com/r",
+              "assets": [
+                {"name": "MuseDeck-0.3.6-android.apk",
+                 "browser_download_url": "https://example.com/a.apk"},
+                {"name": "SHA256SUMS.txt",
+                 "browser_download_url": "https://example.com/sums"}
+              ]}]
+        """.trimIndent()
+        val release = parseReleasesJson(json).single()
+        assertEquals("https://example.com/a.apk", release.apkUrl)
+        assertEquals("https://example.com/sums", release.sumsUrl)
+    }
 }

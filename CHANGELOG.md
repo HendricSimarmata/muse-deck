@@ -3,6 +3,20 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.3.6 (unified release — all platforms)
+
+- **Download & install updates in-app.** The update card/dialog
+  now downloads the new release package for your platform,
+  verifies its SHA-256 against the official SHA256SUMS.txt
+  (mismatch = discarded, nothing installed), installs it, and
+  restarts the app. Android hands the verified APK to the system
+  installer for your confirmation. The release page link remains.
+- **Broader VLESS/VMess links.** VMess without the version field
+  and vmess://uuid@host:port links now parse; transports TCP
+  (incl. HTTP header), WebSocket, gRPC, HTTPUpgrade, and XHTTP
+  are supported, with VLESS REALITY/TLS and xtls-rprx-vision flow.
+  Links that cannot work are refused with a clear reason.
+
 ## v0.3.5 (unified release — all platforms)
 
 - **Clean up button (App, backup & lock).** Puts every non-active

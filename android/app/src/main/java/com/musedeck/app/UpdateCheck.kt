@@ -14,7 +14,14 @@ import java.net.URL
  * Logika versi/lewati di bawah murni dan ter-unit-test.
  */
 
-data class ReleaseInfo(val version: String, val tag: String, val url: String)
+data class ReleaseInfo(
+    val version: String,
+    val tag: String,
+    val url: String,
+    val apkUrl: String = "",
+    val apkName: String = "",
+    val sumsUrl: String = ""
+)
 
 /**
  * "v0.3.0" -> "0.3.0" (rilis gabungan semua platform, mulai
@@ -82,7 +89,25 @@ fun parseReleasesJson(json: String): List<ReleaseInfo> {
         val tag = obj.optString("tag_name", "")
         val version = androidVersionFromTag(tag) ?: continue
         val url = obj.optString("html_url", "")
-        result.add(ReleaseInfo(version, tag, url))
+        var apkUrl = ""
+        var apkName = ""
+        var sumsUrl = ""
+        val assets = obj.optJSONArray("assets")
+        if (assets != null) {
+            for (j in 0 until assets.length()) {
+                val asset = assets.optJSONObject(j) ?: continue
+                val name = asset.optString("name", "")
+                val download = asset.optString("browser_download_url", "")
+                when {
+                    name.endsWith("-android.apk") -> {
+                        apkUrl = download
+                        apkName = name
+                    }
+                    name == "SHA256SUMS.txt" -> sumsUrl = download
+                }
+            }
+        }
+        result.add(ReleaseInfo(version, tag, url, apkUrl, apkName, sumsUrl))
     }
     return result
 }
@@ -138,3 +163,21 @@ fun fetchLatestAndroidRelease(currentVersion: String): ReleaseInfo? {
         connection.disconnect()
     }
 }
+
+/** Expected SHA-256 for [name] from a SHA256SUMS.txt body. */
+fun expectedChecksum(sums: String, name: String): String? {
+    for (line in sums.lines()) {
+        val parts = line.trim().split(Regex("\\s+"))
+        if (parts.size >= 2 && parts[1].trimStart('*') == name &&
+            parts[0].length == 64 &&
+            parts[0].all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        ) {
+            return parts[0].lowercase()
+        }
+    }
+    return null
+}
+
+fun sha256Hex(bytes: ByteArray): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it) }

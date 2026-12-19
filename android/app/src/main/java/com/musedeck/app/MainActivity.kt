@@ -5049,14 +5049,16 @@ class MainActivity : AppCompatActivity() {
             title = s("Pembaruan", "Updates"),
             message = s(
                 "Versi saat ini: ${BuildConfig.VERSION_NAME}. " +
-                    "Cek pembaruan membaca daftar rilis proyek; aplikasi " +
-                    "tidak pernah mengunduh atau memasang apa pun sendiri. " +
+                    "Cek pembaruan membaca daftar rilis proyek; unduh & " +
+                    "pasang hanya berjalan bila kamu menekan tombolnya " +
+                    "dan checksum cocok. " +
                     "Rilis ada di repo publik moccalatte/muse-deck, " +
                     "satu pintu dengan desktop — aplikasi tidak " +
                     "menanam token siapa pun.",
                 "Current version: ${BuildConfig.VERSION_NAME}. " +
-                    "Update checks read the project's release list; the " +
-                    "app never downloads or installs anything itself. " +
+                    "Update checks read the project's release list; " +
+                    "download & install only runs when you tap it and " +
+                    "the checksum matches. " +
                     "Releases live in the public moccalatte/muse-deck " +
                     "repo, the same door as desktop — the app embeds " +
                     "nobody's token."
@@ -5244,32 +5246,165 @@ class MainActivity : AppCompatActivity() {
                 "Muse Deck ${latest.version} is available"
             ),
             message = s(
-                "Versi saat ini ${BuildConfig.VERSION_NAME}. Buka halaman " +
-                    "rilis untuk mengunduh APK baru, atau lewati versi ini " +
-                    "(versi yang lebih baru tetap diberitahukan).",
-                "Current version ${BuildConfig.VERSION_NAME}. Open the " +
-                    "release page to download the new APK, or skip this " +
-                    "version (newer versions will still be announced)."
+                "Versi saat ini ${BuildConfig.VERSION_NAME}. Unduh & pasang " +
+                    "mencocokkan checksum resmi lalu Android meminta " +
+                    "konfirmasi pasang. Atau buka halaman rilis, atau " +
+                    "lewati versi ini.",
+                "Current version ${BuildConfig.VERSION_NAME}. Download & " +
+                    "install verifies the official checksum, then Android " +
+                    "asks you to confirm the install. Or open the release " +
+                    "page, or skip this version."
             ),
             choices = listOf(
+                s("Unduh & pasang", "Download & install"),
                 s("Buka halaman rilis", "Open release page"),
                 s("Lewati versi ini", "Skip this version")
             ),
             negativeLabel = s("Nanti", "Later")
         ) { which ->
             when (which) {
-                0 -> {
+                0 -> downloadInstallUpdate(latest)
+                1 -> {
                     if (latest.url.isNotEmpty()) {
                         openExternal(latest.url.toUri())
                     }
                 }
-                1 -> {
+                2 -> {
                     store.skippedUpdateVersion = latest.version
                     toast(
                         s(
                             "Versi ${latest.version} dilewati.",
                             "Version ${latest.version} skipped."
                         )
+                    )
+                }
+            }
+        }
+    }
+
+
+    /**
+     * Unduh APK rilis, cocokkan SHA-256 dengan SHA256SUMS.txt resmi,
+     * lalu serahkan ke pemasang sistem (konfirmasi Android). Checksum
+     * tidak cocok = file dibuang, tidak ada yang dipasang.
+     */
+    private fun downloadInstallUpdate(latest: ReleaseInfo) {
+        if (latest.apkUrl.isEmpty() || latest.sumsUrl.isEmpty()) {
+            errorDialog(
+                s("Pembaruan", "Updates"),
+                s(
+                    "Rilis ini tidak punya paket Android yang bisa " +
+                        "diverifikasi. Buka halaman rilis untuk unduh manual.",
+                    "This release has no verifiable Android package. " +
+                        "Open the release page to download manually."
+                )
+            )
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            toast(
+                s(
+                    "Izinkan Muse Deck memasang aplikasi, lalu coba lagi.",
+                    "Allow Muse Deck to install apps, then try again."
+                )
+            )
+            try {
+                startActivity(
+                    Intent(
+                        android.provider.Settings
+                            .ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (e: Exception) {
+                // Pengaturan tidak tersedia; toast di atas sudah jelas.
+            }
+            return
+        }
+        val progress = AlertDialog.Builder(this)
+            .setTitle(s("Pembaruan", "Updates"))
+            .setMessage(
+                s(
+                    "Mengunduh dan memverifikasi…",
+                    "Downloading and verifying…"
+                )
+            )
+            .setCancelable(false)
+            .show()
+        io.execute {
+            try {
+                fun fetch(url: String): ByteArray {
+                    val connection =
+                        (java.net.URL(url).openConnection()
+                            as java.net.HttpURLConnection).apply {
+                            connectTimeout = 15_000
+                            readTimeout = 120_000
+                            setRequestProperty(
+                                "User-Agent",
+                                "MuseDeck/${BuildConfig.VERSION_NAME} (Android)"
+                            )
+                        }
+                    return connection.inputStream.use { it.readBytes() }
+                }
+                val sums = String(fetch(latest.sumsUrl), Charsets.UTF_8)
+                val expected = expectedChecksum(sums, latest.apkName)
+                    ?: throw IllegalStateException("checksum-missing")
+                val bytes = fetch(latest.apkUrl)
+                if (sha256Hex(bytes) != expected) {
+                    throw IllegalStateException("checksum-mismatch")
+                }
+                val dir = java.io.File(cacheDir, "updates").apply { mkdirs() }
+                val file = java.io.File(dir, latest.apkName)
+                file.writeBytes(bytes)
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    this, "$packageName.fileprovider", file
+                )
+                runOnUiThread {
+                    progress.dismiss()
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(
+                            uri,
+                            "application/vnd.android.package-archive"
+                        )
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        startActivity(intent)
+                    } catch (e: Exception) {
+                        errorDialog(
+                            s("Pembaruan", "Updates"),
+                            s(
+                                "Pemasang sistem tidak bisa dibuka. " +
+                                    "Unduh manual dari halaman rilis.",
+                                "The system installer could not be " +
+                                    "opened. Download manually from " +
+                                    "the release page."
+                            )
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    progress.dismiss()
+                    errorDialog(
+                        s("Pembaruan", "Updates"),
+                        if (e.message?.startsWith("checksum") == true) {
+                            s(
+                                "Checksum tidak cocok — unduhan dibuang, " +
+                                    "tidak ada yang dipasang.",
+                                "Checksum mismatch — download discarded, " +
+                                    "nothing installed."
+                            )
+                        } else {
+                            s(
+                                "Unduh pembaruan gagal. Coba lagi nanti " +
+                                    "atau unduh manual dari halaman rilis.",
+                                "Update download failed. Try again later " +
+                                    "or download manually from the " +
+                                    "release page."
+                            )
+                        }
                     )
                 }
             }

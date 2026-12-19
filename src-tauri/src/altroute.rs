@@ -8,12 +8,14 @@
 //! existing forwarder — so fail-closed, isolation, and the leak test
 //! behave exactly like the WireGuard route.
 //!
-//! Supported on purpose, nothing more: VLESS over TCP or WebSocket
-//! with TLS, REALITY, or no security; VMess over TCP or WebSocket with
-//! TLS or none. Anything else (gRPC, XHTTP, KCP, QUIC, header
-//! camouflage, ...) is refused with a plain-language message instead
-//! of being half-supported. Implemented from the public share-link
-//! formats; no third-party client code or text is copied.
+//! Supported: VLESS/VMess over TCP (incl. HTTP header camouflage),
+//! WebSocket, gRPC, HTTPUpgrade, and XHTTP, with TLS, REALITY
+//! (VLESS), or no security. VMess links are accepted both as the
+//! classic base64 JSON (with or without the "v" version field) and
+//! as vmess://uuid@host:port URLs. Anything else (KCP, QUIC, ...)
+//! is refused with a plain-language message instead of being
+//! half-supported. Implemented from the public share-link formats;
+//! no third-party client code or text is copied.
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -34,8 +36,14 @@ pub struct XrayLink {
     cipher: String,
     /// VLESS flow, e.g. "xtls-rprx-vision" (empty when absent).
     flow: String,
-    /// "tcp" | "ws"
+    /// "tcp" | "ws" | "grpc" | "httpupgrade" | "xhttp"
     network: String,
+    /// TCP header camouflage: "" | "http"
+    header_type: String,
+    grpc_service: String,
+    grpc_authority: String,
+    grpc_multi: bool,
+    xhttp_mode: String,
     /// "tls" | "reality" | "none"
     security: String,
     sni: String,
@@ -58,10 +66,13 @@ impl XrayLink {
         } else {
             "VMess"
         };
-        let net = if self.network == "ws" {
-            "WebSocket"
-        } else {
-            "TCP"
+        let net = match self.network.as_str() {
+            "ws" => "WebSocket",
+            "grpc" => "gRPC",
+            "httpupgrade" => "HTTPUpgrade",
+            "xhttp" => "XHTTP",
+            _ if self.header_type == "http" => "TCP+HTTP header",
+            _ => "TCP",
         };
         let sec = match self.security.as_str() {
             "tls" => {
@@ -172,13 +183,25 @@ fn param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
 fn unsupported(lang: &str, what: &str) -> String {
     if lang == "id" {
         format!(
-            "Link ini memakai {what}, yang belum didukung Muse Deck. Yang didukung: VLESS/VMess lewat TCP atau WebSocket dengan TLS, REALITY (VLESS), atau tanpa TLS. Minta link dengan pengaturan itu ke provider kamu."
+            "Link ini memakai {what}, yang belum didukung Muse Deck. Yang didukung: VLESS/VMess lewat TCP, WebSocket, gRPC, HTTPUpgrade, atau XHTTP dengan TLS, REALITY (VLESS), atau tanpa TLS. Minta link dengan pengaturan itu ke provider kamu."
         )
     } else {
         format!(
-            "This link uses {what}, which Muse Deck does not support yet. Supported: VLESS/VMess over TCP or WebSocket with TLS, REALITY (VLESS), or no TLS. Ask your provider for a link with those settings."
+            "This link uses {what}, which Muse Deck does not support yet. Supported: VLESS/VMess over TCP, WebSocket, gRPC, HTTPUpgrade, or XHTTP with TLS, REALITY (VLESS), or no TLS. Ask your provider for a link with those settings."
         )
     }
+}
+
+fn parse_network(raw: &str, lang: &str) -> Result<String, String> {
+    Ok(match raw {
+        "tcp" | "raw" | "" => "tcp",
+        "ws" => "ws",
+        "grpc" => "grpc",
+        "httpupgrade" => "httpupgrade",
+        "xhttp" | "splithttp" => "xhttp",
+        other => return Err(unsupported(lang, &format!("transport \"{other}\""))),
+    }
+    .to_string())
 }
 
 fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
@@ -211,12 +234,7 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
     if encryption != "none" {
         return Err(unsupported(lang, "VLESS encryption other than \"none\""));
     }
-    let network = match param(&params, "type").unwrap_or("tcp") {
-        "tcp" | "raw" => "tcp",
-        "ws" => "ws",
-        other => return Err(unsupported(lang, &format!("transport \"{other}\""))),
-    }
-    .to_string();
+    let network = parse_network(param(&params, "type").unwrap_or("tcp"), lang)?;
     let security = match param(&params, "security").unwrap_or("none") {
         "tls" => "tls",
         "reality" => "reality",
@@ -224,8 +242,11 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
         other => return Err(unsupported(lang, &format!("security \"{other}\""))),
     }
     .to_string();
-    if network == "ws" && security == "reality" {
-        return Err(unsupported(lang, "REALITY over WebSocket"));
+    if security == "reality" && !matches!(network.as_str(), "tcp" | "xhttp") {
+        return Err(unsupported(
+            lang,
+            &format!("REALITY over {}", network.to_uppercase()),
+        ));
     }
     let flow = param(&params, "flow").unwrap_or("").to_string();
     if !flow.is_empty() && flow != "xtls-rprx-vision" {
@@ -238,6 +259,28 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
             "Link VLESS ini menggabungkan flow dengan WebSocket atau tanpa TLS, dan itu tidak bisa jalan. Minta link yang benar ke provider kamu.",
         ));
     }
+    // Xray itself refuses VLESS without TLS/REALITY to a public
+    // server; refuse here with a clear reason instead of a dead
+    // tunnel at connect time. Loopback/private dummies stay allowed.
+    if security == "none" {
+        let private = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .map(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                    }
+                    std::net::IpAddr::V6(v6) => v6.is_loopback(),
+                })
+                .unwrap_or(false);
+        if !private {
+            return Err(err(
+                lang,
+                "This VLESS link has no TLS or REALITY, which Xray refuses for a public server. Ask your provider for a TLS or REALITY link.",
+                "Link VLESS ini tanpa TLS atau REALITY, dan Xray menolaknya untuk server publik. Minta link TLS atau REALITY ke provider kamu.",
+            ));
+        }
+    }
     let reality_public_key = param(&params, "pbk").unwrap_or("").to_string();
     if security == "reality" && reality_public_key.is_empty() {
         return Err(err(
@@ -246,11 +289,11 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
             "Link REALITY ini kehilangan public key-nya (pbk). Salin ulang link utuhnya dari provider kamu.",
         ));
     }
-    if let Some(header_type) = param(&params, "headertype") {
-        if header_type != "none" && !header_type.is_empty() {
-            return Err(unsupported(lang, "TCP header camouflage"));
-        }
-    }
+    let header_type = match param(&params, "headertype").unwrap_or("none") {
+        "none" | "" => String::new(),
+        "http" if network == "tcp" => "http".to_string(),
+        other => return Err(unsupported(lang, &format!("header camouflage \"{other}\""))),
+    };
 
     Ok(XrayLink {
         protocol: "vless".to_string(),
@@ -262,6 +305,11 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
         cipher: "auto".to_string(),
         flow,
         network,
+        header_type,
+        grpc_service: param(&params, "servicename").unwrap_or("").to_string(),
+        grpc_authority: param(&params, "authority").unwrap_or("").to_string(),
+        grpc_multi: matches!(param(&params, "mode"), Some("multi")),
+        xhttp_mode: param(&params, "mode").unwrap_or("auto").to_string(),
         security,
         sni: param(&params, "sni").unwrap_or("").to_string(),
         ws_host: param(&params, "host").unwrap_or("").to_string(),
@@ -331,6 +379,11 @@ fn decode_base64_loose(text: &str) -> Option<Vec<u8>> {
 }
 
 fn parse_vmess(rest: &str, lang: &str) -> Result<XrayLink, String> {
+    // Newer providers emit vmess://uuid@host:port?params like VLESS
+    // instead of base64 JSON. An '@' before any '?' marks that form.
+    if rest.split('?').next().is_some_and(|a| a.contains('@')) {
+        return parse_vmess_url(rest, lang);
+    }
     let decoded = decode_base64_loose(rest.trim()).ok_or_else(|| {
         err(
             lang,
@@ -362,16 +415,12 @@ fn parse_vmess(rest: &str, lang: &str) -> Result<XrayLink, String> {
             "Link VMess ini kehilangan alamat server, port, atau ID yang valid. Salin ulang link utuhnya dari provider kamu.",
         ));
     }
-    let network = match get("net").as_str() {
-        "tcp" | "" => "tcp",
-        "ws" => "ws",
-        other => return Err(unsupported(lang, &format!("transport \"{other}\""))),
-    }
-    .to_string();
-    let header_type = get("type");
-    if !header_type.is_empty() && header_type != "none" {
-        return Err(unsupported(lang, "header camouflage"));
-    }
+    let network = parse_network(&get("net"), lang)?;
+    let header_type = match get("type").as_str() {
+        "" | "none" => String::new(),
+        "http" if network == "tcp" => "http".to_string(),
+        other => return Err(unsupported(lang, &format!("header camouflage \"{other}\""))),
+    };
     let security = match get("tls").as_str() {
         "tls" => "tls",
         "" | "none" => "none",
@@ -410,7 +459,23 @@ fn parse_vmess(rest: &str, lang: &str) -> Result<XrayLink, String> {
         alter_id,
         cipher,
         flow: String::new(),
+        grpc_service: if network == "grpc" {
+            get("path")
+        } else {
+            String::new()
+        },
+        grpc_authority: get("host"),
+        grpc_multi: get("mode") == "multi",
+        xhttp_mode: {
+            let mode = get("mode");
+            if mode.is_empty() {
+                "auto".to_string()
+            } else {
+                mode
+            }
+        },
         network,
+        header_type,
         security,
         sni: get("sni"),
         ws_host: get("host"),
@@ -422,6 +487,91 @@ fn parse_vmess(rest: &str, lang: &str) -> Result<XrayLink, String> {
                 .get("allowInsecure")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+        reality_public_key: String::new(),
+        reality_short_id: String::new(),
+        reality_spider_x: String::new(),
+    })
+}
+
+/// vmess://uuid@host:port?security=tls&type=ws&host=..&path=..#name
+fn parse_vmess_url(rest: &str, lang: &str) -> Result<XrayLink, String> {
+    let (before_fragment, fragment) = match rest.split_once('#') {
+        Some((before, name)) => (before, percent_decode(name)),
+        None => (rest, String::new()),
+    };
+    let (authority, query) = match before_fragment.split_once('?') {
+        Some((authority, query)) => (authority, query),
+        None => (before_fragment, ""),
+    };
+    let (uuid, host_port) = authority.split_once('@').ok_or_else(|| {
+        err(
+            lang,
+            "This VMess link is missing its ID or server address. Copy the whole link again from your provider.",
+            "Link VMess ini kehilangan ID atau alamat servernya. Salin ulang link utuhnya dari provider kamu.",
+        )
+    })?;
+    if !valid_uuid(uuid) {
+        return Err(err(
+            lang,
+            "The ID inside this VMess link is not a valid UUID. The link is probably truncated — copy it again in full.",
+            "ID di dalam link VMess ini bukan UUID yang valid. Link-nya mungkin kepotong — salin ulang secara utuh.",
+        ));
+    }
+    let (host, port) = split_host_port(host_port, lang)?;
+    let params = query_params(query);
+    let network = parse_network(param(&params, "type").unwrap_or("tcp"), lang)?;
+    let security = match param(&params, "security").unwrap_or("none") {
+        "tls" => "tls",
+        "none" | "" => "none",
+        other => return Err(unsupported(lang, &format!("security \"{other}\""))),
+    }
+    .to_string();
+    let header_type = match param(&params, "headertype").unwrap_or("none") {
+        "none" | "" => String::new(),
+        "http" if network == "tcp" => "http".to_string(),
+        other => return Err(unsupported(lang, &format!("header camouflage \"{other}\""))),
+    };
+    let cipher = param(&params, "encryption")
+        .or_else(|| param(&params, "scy"))
+        .unwrap_or("auto")
+        .to_string();
+    if !matches!(
+        cipher.as_str(),
+        "auto" | "aes-128-gcm" | "chacha20-poly1305" | "none" | "zero"
+    ) {
+        return Err(unsupported(lang, &format!("cipher \"{cipher}\"")));
+    }
+    Ok(XrayLink {
+        protocol: "vmess".to_string(),
+        name: fragment,
+        host,
+        port,
+        uuid: uuid.to_string(),
+        alter_id: param(&params, "aid")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        cipher,
+        flow: String::new(),
+        grpc_service: param(&params, "servicename").unwrap_or("").to_string(),
+        grpc_authority: param(&params, "authority").unwrap_or("").to_string(),
+        grpc_multi: matches!(param(&params, "mode"), Some("multi")),
+        xhttp_mode: param(&params, "mode").unwrap_or("auto").to_string(),
+        network,
+        header_type,
+        security,
+        sni: param(&params, "sni").unwrap_or("").to_string(),
+        ws_host: param(&params, "host").unwrap_or("").to_string(),
+        ws_path: {
+            let path = param(&params, "path").unwrap_or("/");
+            if path.is_empty() {
+                "/".to_string()
+            } else {
+                path.to_string()
+            }
+        },
+        alpn: param(&params, "alpn").unwrap_or("").to_string(),
+        fingerprint: param(&params, "fp").unwrap_or("").to_string(),
+        allow_insecure: matches!(param(&params, "allowinsecure"), Some("1" | "true")),
         reality_public_key: String::new(),
         reality_short_id: String::new(),
         reality_spider_x: String::new(),
@@ -450,12 +600,51 @@ pub fn build_xray_config(link: &XrayLink, socks_port: u16) -> Value {
         "network": link.network,
         "security": link.security,
     });
-    if link.network == "ws" {
-        let mut ws = json!({ "path": link.ws_path });
-        if !link.ws_host.is_empty() {
-            ws["host"] = json!(link.ws_host);
+    match link.network.as_str() {
+        "ws" => {
+            let mut ws = json!({ "path": link.ws_path });
+            if !link.ws_host.is_empty() {
+                ws["host"] = json!(link.ws_host);
+            }
+            stream["wsSettings"] = ws;
         }
-        stream["wsSettings"] = ws;
+        "grpc" => {
+            let mut grpc = json!({
+                "serviceName": link.grpc_service,
+                "multiMode": link.grpc_multi,
+            });
+            if !link.grpc_authority.is_empty() {
+                grpc["authority"] = json!(link.grpc_authority);
+            }
+            stream["grpcSettings"] = grpc;
+        }
+        "httpupgrade" => {
+            let mut upgrade = json!({ "path": link.ws_path });
+            if !link.ws_host.is_empty() {
+                upgrade["host"] = json!(link.ws_host);
+            }
+            stream["httpupgradeSettings"] = upgrade;
+        }
+        "xhttp" => {
+            let mut xhttp = json!({
+                "path": link.ws_path,
+                "mode": link.xhttp_mode,
+            });
+            if !link.ws_host.is_empty() {
+                xhttp["host"] = json!(link.ws_host);
+            }
+            stream["xhttpSettings"] = xhttp;
+        }
+        _ if link.header_type == "http" => {
+            let mut request = json!({ "path": [link.ws_path] });
+            if !link.ws_host.is_empty() {
+                request["headers"] = json!({ "Host": [link.ws_host] });
+            }
+            stream["tcpSettings"] = json!({
+                "header": { "type": "http", "request": request }
+            });
+        }
+        _ => {}
     }
     match link.security.as_str() {
         "tls" => {
@@ -619,6 +808,76 @@ mod tests {
     }
 
     #[test]
+    fn broader_transports_and_vmess_forms_parse() {
+        // gRPC + TLS, serviceName carried through.
+        let grpc = parse_link(
+            &format!("vless://{UUID}@example.com:443?security=tls&type=grpc&serviceName=GunService&sni=example.com"),
+            "en",
+        )
+        .unwrap();
+        assert_eq!(grpc.summary(), "VLESS · gRPC + TLS");
+        let config = build_xray_config(&grpc, 10811);
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["grpcSettings"]["serviceName"],
+            "GunService"
+        );
+        // HTTPUpgrade and XHTTP.
+        for (kind, label, key) in [
+            ("httpupgrade", "HTTPUpgrade", "httpupgradeSettings"),
+            ("xhttp", "XHTTP", "xhttpSettings"),
+        ] {
+            let parsed = parse_link(
+                &format!("vless://{UUID}@example.com:443?security=tls&type={kind}&host=cdn.example.com&path=%2Fup"),
+                "en",
+            )
+            .unwrap();
+            assert_eq!(parsed.summary(), format!("VLESS · {label} + TLS"));
+            let config = build_xray_config(&parsed, 10812);
+            assert_eq!(config["outbounds"][0]["streamSettings"][key]["path"], "/up");
+        }
+        // TCP + HTTP header camouflage.
+        let header = parse_link(
+            &format!("vless://{UUID}@example.com:443?security=tls&type=tcp&headerType=http&host=www.example.com&path=%2F"),
+            "en",
+        )
+        .unwrap();
+        assert_eq!(header.summary(), "VLESS · TCP+HTTP header + TLS");
+        let config = build_xray_config(&header, 10813);
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["tcpSettings"]["header"]["type"],
+            "http"
+        );
+        // VMess URL form (no base64), and base64 without "v" field.
+        let url_form = parse_link(
+            &format!("vmess://{UUID}@vm.example.com:443?security=tls&type=ws&host=vm.example.com&path=%2Fray#VM%20URL"),
+            "en",
+        )
+        .unwrap();
+        assert_eq!(url_form.name, "VM URL");
+        assert_eq!(url_form.summary(), "VMess · WebSocket + TLS");
+        let payload = json!({
+            "ps": "no-version", "add": "vm.example.com", "port": "443",
+            "id": UUID, "aid": "0", "net": "grpc", "path": "GunService",
+            "host": "vm.example.com", "tls": "tls"
+        })
+        .to_string();
+        let no_v = parse_link(
+            &format!(
+                "vmess://{}",
+                base64::engine::general_purpose::STANDARD.encode(payload)
+            ),
+            "en",
+        )
+        .unwrap();
+        assert_eq!(no_v.summary(), "VMess · gRPC + TLS");
+        let config = build_xray_config(&no_v, 10814);
+        assert_eq!(
+            config["outbounds"][0]["streamSettings"]["grpcSettings"]["serviceName"],
+            "GunService"
+        );
+    }
+
+    #[test]
     fn broken_and_unsupported_links_are_refused_in_both_languages() {
         // Not a link at all.
         assert!(parse_link("https://example.com", "en")
@@ -632,10 +891,10 @@ mod tests {
         assert!(parse_link(bad, "en").unwrap_err().contains("UUID"));
         assert!(parse_link(bad, "id").unwrap_err().contains("UUID"));
         // Unsupported transport is named, not silently accepted.
-        let grpc = format!("vless://{UUID}@example.com:443?security=tls&type=grpc");
-        let message = parse_link(&grpc, "en").unwrap_err();
-        assert!(message.contains("grpc"), "{message}");
-        assert!(parse_link(&grpc, "id").unwrap_err().contains("grpc"));
+        let kcp = format!("vless://{UUID}@example.com:443?security=tls&type=kcp");
+        let message = parse_link(&kcp, "en").unwrap_err();
+        assert!(message.contains("kcp"), "{message}");
+        assert!(parse_link(&kcp, "id").unwrap_err().contains("kcp"));
         // REALITY without its public key.
         let reality = format!("vless://{UUID}@example.com:443?security=reality&type=tcp");
         assert!(parse_link(&reality, "en")
