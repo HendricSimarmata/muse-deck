@@ -1110,6 +1110,31 @@ def main():
     print("[ok] artifact storage persisten di akun yang sama", flush=True)
     assert_no_crash()
 
+    # --- tautan eksternal: ketuk link keluar -> browser sistem ---
+    # Halaman akun tidak boleh berpindah; sesudah Back, artifact
+    # yang sama harus tampil lagi.
+    node, _ = wait_for("link keluar artifact", text="Link keluar",
+                       timeout=15)
+    tap_node(node)
+    deadline = time.time() + 30
+    foreground = ""
+    while time.time() < deadline:
+        foreground = adb("shell", "dumpsys", "window", "windows")
+        if "example.com" in foreground or "chrome" in foreground.lower() \
+                or "browser" in foreground.lower():
+            break
+        time.sleep(2)
+    screenshot("external-link-browser")
+    assert ("example.com" in foreground
+            or "chrome" in foreground.lower()
+            or "browser" in foreground.lower()), \
+        "link eksternal tidak membuka browser sistem"
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    time.sleep(2)
+    wait_for("kembali ke halaman akun", text="Link keluar", timeout=15)
+    print("[ok] link eksternal membuka browser sistem, "
+          "halaman akun utuh", flush=True)
+
     # --- tidurkan akun: WebView mati, sesi tetap, bangun lagi ---
     # Akun aktif Akun 2 sesudah artifact. Switch On/Off di baris
     # akun + status "Tidur (hemat RAM)" adalah penandanya.

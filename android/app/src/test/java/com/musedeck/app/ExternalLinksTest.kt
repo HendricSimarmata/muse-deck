@@ -1,0 +1,59 @@
+package com.musedeck.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.URLEncoder
+
+class ExternalLinksTest {
+    @Test
+    fun externalHttpsLinkIsOpened() {
+        assertEquals(
+            "https://github.com/moccalatte/muse-deck/releases",
+            ExternalLinks.externalTarget(
+                "https://github.com/moccalatte/muse-deck/releases"
+            )
+        )
+    }
+
+    @Test
+    fun internalAndAuthLinksStayInApp() {
+        for (raw in listOf(
+            "https://muse.ai/chat/123",
+            "https://www.muse.ai/",
+            "https://accounts.google.com/signin",
+            "https://www.facebook.com/login"
+        )) {
+            assertNull(raw, ExternalLinks.externalTarget(raw))
+        }
+    }
+
+    @Test
+    fun dangerousSchemesAreRefused() {
+        for (raw in listOf(
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "intent://scan/#Intent;scheme=zxing;end"
+        )) {
+            assertNull(raw, ExternalLinks.externalTarget(raw))
+        }
+    }
+
+    @Test
+    fun signalRoundTrips() {
+        val target =
+            "https://github.com/moccalatte/muse-deck/releases/tag/v0.3.3?x=1&y=2"
+        val path = ExternalLinks.SIGNAL_PREFIX +
+            URLEncoder.encode(target, "UTF-8")
+        assertTrue(ExternalLinks.isSignalPath(path))
+        assertEquals(target, ExternalLinks.parseSignal(path))
+    }
+
+    @Test
+    fun signalToInternalIsRefused() {
+        val path = ExternalLinks.SIGNAL_PREFIX +
+            URLEncoder.encode("https://muse.ai/chat", "UTF-8")
+        assertNull(ExternalLinks.parseSignal(path))
+    }
+}

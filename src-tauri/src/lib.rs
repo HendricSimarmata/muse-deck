@@ -4,6 +4,7 @@ mod backup;
 mod cookie;
 mod diag;
 mod download;
+mod extlink;
 mod forwarder;
 mod ip;
 mod isolation;
@@ -346,6 +347,21 @@ fn toast(app: &AppHandle, text: &str) {
     let _ = app.emit("toast", text.to_string());
 }
 
+/// Hand an external http/https link to the system browser. Failures
+/// are surfaced as a toast instead of dying silently — a click that
+/// does nothing is the bug this replaces.
+fn open_external_system(app: &AppHandle, url: &Url) {
+    let Some(target) = extlink::external_target(url) else {
+        return;
+    };
+    if let Err(error) = tauri_plugin_opener::open_url(&target, None::<&str>) {
+        toast(
+            app,
+            &format!("Could not open the link in your browser: {error}"),
+        );
+    }
+}
+
 /// System notification for app events only (route drop/reconnect,
 /// update available, download finished) — never chat content.
 /// Respects the user's toggle; the optional sound is played by the
@@ -634,9 +650,10 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         let store = state.store.lock().unwrap();
         (
             format!(
-                "{}{}",
+                "{}{}{}",
                 isolation::init_script(&current_effective_for(&store, &account.id)),
-                autofill::init_script(account.email.as_deref(), account.email_autofill)
+                autofill::init_script(account.email.as_deref(), account.email_autofill),
+                extlink::init_script()
             ),
             store.state.zoom,
         )
@@ -646,6 +663,16 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .initialization_script(init_script)
         .zoom_hotkeys_enabled(true)
         .on_navigation(move |url| {
+            // External-link signal from the init script: open in the
+            // system browser, never navigate the account page away.
+            if extlink::is_signal(url) {
+                if let Some(target) = extlink::parse_signal(url) {
+                    if let Ok(parsed) = Url::parse(&target) {
+                        open_external_system(&app_nav, &parsed);
+                    }
+                }
+                return false;
+            }
             // Account-switch signal from the init script
             // (Ctrl+1..9 / Ctrl+Tab inside the page): intercept,
             // deny the navigation, switch in the shell instead.
@@ -686,13 +713,13 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             if navigation_allowed(url) {
                 true
             } else {
-                let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                open_external_system(&app_nav, url);
                 false
             }
         })
         .on_new_window(move |url, features| {
             if !navigation_allowed(&url) {
-                let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                open_external_system(&app_popup, &url);
                 return NewWindowResponse::Deny;
             }
             // Auth popup: same isolated profile and same proxy as the account.
@@ -717,12 +744,13 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 let state = app_popup.state::<AppState>();
                 let store = state.store.lock().unwrap();
                 format!(
-                    "{}{}",
+                    "{}{}{}",
                     isolation::init_script(&current_effective_for(&store, &popup_account.id)),
                     autofill::init_script(
                         popup_account.email.as_deref(),
                         popup_account.email_autofill
-                    )
+                    ),
+                    extlink::init_script()
                 )
             };
             let mut window_builder = tauri::WebviewWindowBuilder::new(
@@ -736,6 +764,14 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             .initialization_script(popup_init)
             .window_features(features)
             .on_navigation(move |url| {
+                if extlink::is_signal(url) {
+                    if let Some(target) = extlink::parse_signal(url) {
+                        if let Ok(parsed) = Url::parse(&target) {
+                            open_external_system(&app_close, &parsed);
+                        }
+                    }
+                    return false;
+                }
                 if url
                     .host_str()
                     .map(|h| h == "muse.ai" || h.ends_with(".muse.ai"))
@@ -752,7 +788,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 if navigation_allowed(url) {
                     true
                 } else {
-                    let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                    open_external_system(&app_close, url);
                     false
                 }
             });

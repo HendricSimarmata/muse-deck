@@ -1674,7 +1674,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun configureWebView(web: WebView, accountId: String) {
+    private fun configureWebView(
+        web: WebView,
+        accountId: String,
+        isPopup: Boolean = false
+    ) {
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -1696,7 +1700,7 @@ class MainActivity : AppCompatActivity() {
         ) {
             androidx.webkit.WebSettingsCompat.setAlgorithmicDarkeningAllowed(web.settings, true)
         }
-        web.webViewClient = DeckWebViewClient(accountId)
+        web.webViewClient = DeckWebViewClient(accountId, isPopup)
         web.webChromeClient = DeckWebChromeClient(accountId)
         web.setDownloadListener(DeckDownloadListener(accountId))
         // Blob downloads: the page can only stream bytes for a
@@ -1724,7 +1728,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyIsolation(web: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
-        val script = isolationScript(currentEffectiveIsolation())
+        val script = isolationScript(currentEffectiveIsolation()) +
+            ExternalLinks.initScript
         lastIsolationScript = script
         isolationHandlers.remove(web)?.remove()
         isolationHandlers[web] =
@@ -1733,7 +1738,8 @@ class MainActivity : AppCompatActivity() {
 
     /** Pasang ulang script bila nilai efektif berubah; reload bila perlu. */
     private fun refreshIsolation(reload: Boolean = false) {
-        val script = isolationScript(currentEffectiveIsolation())
+        val script = isolationScript(currentEffectiveIsolation()) +
+            ExternalLinks.initScript
         if (script == lastIsolationScript && !reload) return
         for (web in webViews.values) applyIsolation(web)
         popupWebView?.let { applyIsolation(it) }
@@ -2548,13 +2554,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private inner class DeckWebViewClient(
-        private val accountId: String
+        private val accountId: String,
+        private val isPopup: Boolean = false
     ) : WebViewClient() {
+        private var popupNavigated = false
         override fun shouldOverrideUrlLoading(
             view: WebView?,
             request: WebResourceRequest?
         ): Boolean {
             val url = request?.url ?: return false
+            // Sinyal tautan eksternal dari script halaman: buka di
+            // browser sistem, halaman akun tidak berpindah.
+            if (ExternalLinks.isSignalPath(url.path)) {
+                ExternalLinks.parseSignal(url.path)?.let {
+                    openExternal(Uri.parse(it))
+                }
+                return true
+            }
+            // Popup yang navigasi pertamanya ke host luar adalah
+            // tautan target=_blank, bukan popup login: lempar ke
+            // browser sistem dan tutup popup-nya.
+            if (isPopup && !popupNavigated &&
+                (url.scheme == "http" || url.scheme == "https") &&
+                !isInAppHost(url.host)
+            ) {
+                popupNavigated = true
+                openExternal(url)
+                mainHandler.post { closePopup() }
+                return true
+            }
+            if (isPopup) popupNavigated = true
             if (url.scheme != "http" && url.scheme != "https") {
                 // Deep-link intent:// (mis. ajakan buka aplikasi Muse)
                 // jangan lempar keluar: sesi akun harus tetap di sini.
@@ -2646,7 +2675,7 @@ class MainActivity : AppCompatActivity() {
                     ProfileStore.getInstance().getOrCreateProfile(profileName(accountId))
                 profile.cookieManager.setAcceptThirdPartyCookies(popup, true)
             }
-            configureWebView(popup, accountId)
+            configureWebView(popup, accountId, isPopup = true)
             popupWebView = popup
             popupDialog = AlertDialog.Builder(this@MainActivity)
                 .setView(popup)
@@ -3355,6 +3384,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openExternal(uri: Uri) {
+        // Hanya http/https yang boleh keluar; skema lain (file:,
+        // intent:, handler aplikasi sembarang) ditolak diam-diam.
+        if (uri.scheme != "http" && uri.scheme != "https") return
         try {
             startActivity(Intent(Intent.ACTION_VIEW, uri))
         } catch (e: Exception) {

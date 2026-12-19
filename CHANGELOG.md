@@ -3,6 +3,17 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.3.4 (unified release — all platforms)
+
+- **External links open in your system browser.** Clicking a link
+  to another site inside a Muse account page (a GitHub release
+  link in a chat, say) now reliably opens the OS default browser
+  on desktop and Android, instead of sometimes doing nothing.
+  Internal muse.ai and sign-in links stay inside the account,
+  downloads stay in-app, and only http/https links ever leave
+  the app. If the browser cannot be opened, the app says so
+  instead of failing silently.
+
 ## v0.3.3 (unified release — all platforms)
 
 - **Leak test no longer cries LEAK on a healthy VPN.** The exit
