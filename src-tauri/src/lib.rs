@@ -11,6 +11,7 @@ mod isolation;
 mod leak;
 mod lock;
 mod media;
+mod memory;
 mod route;
 mod sshroute;
 mod store;
@@ -1755,6 +1756,73 @@ async fn set_account_sleeping(
     show_active_account_webview(&app);
     emit_state(&app);
     Ok(snapshot(&app))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanupReport {
+    before_mb: Option<u64>,
+    after_mb: Option<u64>,
+    slept_accounts: usize,
+}
+
+/// Clear Cache Storage on every awake account page. Cookies, local
+/// storage and the login session are deliberately untouched.
+fn clear_page_caches(app: &AppHandle) {
+    let accounts = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.accounts.clone()
+    };
+    for account in accounts.iter().filter(|a| !a.sleeping) {
+        if let Some(webview) = app.get_webview(&account_label(&account.id)) {
+            let _ = webview.eval(
+                "if (window.caches) { caches.keys().then(function (ks) {                  ks.forEach(function (k) { caches.delete(k); }); }); }",
+            );
+        }
+    }
+}
+
+/// Clean up: sleep every non-active awake account (closing its
+/// webview frees the renderer), clear page caches, and report the
+/// process-tree RSS before/after honestly. The active account and
+/// every login session stay exactly as they were.
+#[tauri::command]
+async fn clean_up(app: AppHandle) -> Result<CleanupReport, String> {
+    let before = memory::process_tree_rss_bytes();
+    let slept_ids: Vec<String> = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let active = store.state.active_account_id.clone();
+        let mut slept = Vec::new();
+        for account in store.state.accounts.iter_mut() {
+            if !account.sleeping && Some(&account.id) != active.as_ref() {
+                account.sleeping = true;
+                slept.push(account.id.clone());
+            }
+        }
+        if !slept.is_empty() {
+            store.save_state()?;
+        }
+        slept
+    };
+    for id in &slept_ids {
+        if let Some(webview) = app.get_webview(&account_label(id)) {
+            let _ = webview.close();
+        }
+    }
+    clear_page_caches(&app);
+    show_active_account_webview(&app);
+    emit_state(&app);
+    // Give the OS a moment to reclaim renderer processes before
+    // measuring, or the after number is meaningless.
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    let after = memory::process_tree_rss_bytes();
+    Ok(CleanupReport {
+        before_mb: before.map(|b| b / (1024 * 1024)),
+        after_mb: after.map(|b| b / (1024 * 1024)),
+        slept_accounts: slept_ids.len(),
+    })
 }
 
 #[tauri::command]
@@ -3547,6 +3615,12 @@ fn monitor_loop(app: AppHandle) {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             tick += 1;
+            // Every ~30 minutes, drop Cache Storage on awake pages
+            // so a long-lived account page does not grow without
+            // bound. Sessions/cookies are untouched.
+            if tick.is_multiple_of(900) {
+                clear_page_caches(&app);
+            }
             let state = app.state::<AppState>();
             // Auto-lock after idle minutes (shell activity, account
             // page traffic through the forwarder, or URL changes all
@@ -4052,6 +4126,7 @@ pub fn run() {
             add_account,
             switch_account,
             set_account_sleeping,
+            clean_up,
             rename_account,
             delete_account,
             set_modal_open,

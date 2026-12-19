@@ -3,6 +3,16 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.3.5 (unified release — all platforms)
+
+- **Clean up button (App, backup & lock).** Puts every non-active
+  awake account to sleep (closing its webview frees the renderer;
+  the login session stays on disk), clears page caches without
+  touching cookies/sessions, and shows honest process-tree memory
+  before → after. Page caches are also cleared automatically
+  every ~30 minutes, and the WireGuard/Xray sidecars now run with
+  a capped Go heap so the tunnel process stays small.
+
 ## v0.3.4 (unified release — all platforms)
 
 - **External links open in your system browser.** Clicking a link

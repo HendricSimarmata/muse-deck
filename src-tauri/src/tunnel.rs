@@ -181,7 +181,11 @@ impl Tunnel {
             .arg(format!("127.0.0.1:{health_port}"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // Go sidecars otherwise keep a generous heap resident
+            // (tens of MB in Task Manager for a tiny tunnel).
+            .env("GOMEMLIMIT", "32MiB")
+            .env("GOGC", "50");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -331,7 +335,11 @@ impl XrayTunnel {
             .arg(&config_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // Go sidecars otherwise keep a generous heap resident
+            // (tens of MB in Task Manager for a tiny tunnel).
+            .env("GOMEMLIMIT", "32MiB")
+            .env("GOGC", "50");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

@@ -85,6 +85,15 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   takeTour: { en: "Take the tour", id: "Lihat panduan" },
   leakTest: { en: "Leak test", id: "Tes kebocoran" },
+  cleanUp: { en: "Clean up", id: "Bersih-bersih" },
+  cleanUpDone: {
+    en: "Cleaned up: {slept} account(s) put to sleep. Memory {before} MB → {after} MB.",
+    id: "Bersih-bersih selesai: {slept} akun ditidurkan. Memori {before} MB → {after} MB.",
+  },
+  cleanUpDoneNoMeasure: {
+    en: "Cleaned up: {slept} account(s) put to sleep. Memory use could not be measured on this system.",
+    id: "Bersih-bersih selesai: {slept} akun ditidurkan. Pemakaian memori tidak bisa diukur di sistem ini.",
+  },
   checkUpdates: { en: "Check for updates", id: "Cek pembaruan" },
   checkUpdatesStartup: {
     en: "Check for updates on startup",

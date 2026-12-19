@@ -1519,6 +1519,30 @@ function wireEvents() {
   $("set-notifications").addEventListener("change", applyNotificationSettings);
   $("set-notification-sound").addEventListener("change", applyNotificationSettings);
 
+  $("clean-up").addEventListener("click", async () => {
+    try {
+      const report = await invoke<{
+        beforeMb: number | null;
+        afterMb: number | null;
+        sleptAccounts: number;
+      }>("clean_up");
+      const note = $("cleanup-note");
+      note.textContent =
+        report.beforeMb !== null && report.afterMb !== null
+          ? t("cleanUpDone", {
+              slept: String(report.sleptAccounts),
+              before: String(report.beforeMb),
+              after: String(report.afterMb),
+            })
+          : t("cleanUpDoneNoMeasure", {
+              slept: String(report.sleptAccounts),
+            });
+      note.classList.remove("hidden");
+    } catch (error) {
+      fail(error);
+    }
+  });
+
   $("leak-test").addEventListener("click", async () => {
     try {
       await invoke("open_leak_test");
