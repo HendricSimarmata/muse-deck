@@ -1046,7 +1046,7 @@ def main():
         for folder in ("/sdcard/Download",
                        "/sdcard/Pictures/Muse Deck",
                        "/sdcard/Movies/Muse Deck"):
-            listing = adb("shell", "ls", folder)
+            listing = adb("shell", f"ls '{folder}' 2>/dev/null")
             names.update(listing.splitlines())
         generic = [n for n in names
                    if n.startswith("muse-image-") and n.endswith(".png")]
