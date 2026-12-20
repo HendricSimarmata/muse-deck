@@ -2686,6 +2686,10 @@ class MainActivity : AppCompatActivity() {
             holder.menu.setOnClickListener {
                 account?.let { accountMenuDialog(it) }
             }
+            // Ketuk baris = pindah akun. Listener eksplisit di
+            // inner: anak clickable (switch/menu) tidak boleh
+            // menelan ketukan nama/avatar.
+            holder.inner.setOnClickListener { switchAccount(item.id) }
             holder.inner.contentDescription = buildString {
                 append(item.name)
                 if (item.pinned) {
