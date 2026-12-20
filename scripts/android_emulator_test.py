@@ -205,8 +205,11 @@ def privacy_open(xml=None):
 
 def settings_open(xml=None):
     xml = xml or dump_ui()
-    return (find(xml, text="Jalur internet / VPN") is not None
-            or find(xml, text="Internet route / VPN") is not None)
+    # Halaman bisa sedang ter-scroll: baris mana pun cukup bukti.
+    return any(find(xml, text=row) is not None for row in (
+        "Jalur internet / VPN", "Internet route / VPN",
+        "Ulangi tour", "Replay tour", "Notifikasi", "Notifications",
+    ))
 
 
 def files_open(xml=None):
@@ -293,6 +296,11 @@ def open_files():
 def open_settings():
     if not settings_open():
         tap_tab("Setelan", "Settings")
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        if settings_open():
+            return
+        time.sleep(1.0)
     assert settings_open(), "tab Setelan tidak terbuka"
 
 
