@@ -311,6 +311,13 @@ def open_settings():
 def scroll_hub_until(desc=None, text=None, contains=None, tries=22):
     open_hub()
     height = screen_height()
+    # Daftar bisa tertinggal ter-scroll ke bawah (mis. sesudah
+    # landscape): kembali ke atas dulu, baru cari ke bawah.
+    for _ in range(6):
+        adb("shell", "input", "swipe", str(screen_width() // 2),
+            str(int(height * 0.45)), str(screen_width() // 2),
+            str(int(height * 0.72)), "250")
+    time.sleep(0.8)
     for _ in range(tries):
         xml = dump_ui()
         if desc:
