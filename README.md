@@ -139,13 +139,6 @@ real buttons step by step.
   VLESS/VMess link, or an SSH tunnel to your own VPS, tucked
   under **Other route options** with the same protection.
   WireGuard stays the simple default.
-- **Roomchat (v0.4.0)** — one end-to-end encrypted room for you
-  and your AI agents: create it in one click, share the invite
-  link, and pick who answers — everyone (parallel), agents taking
-  turns (chain), or one member — with a shared task board. It
-  needs one small relay server that you run (one Docker command);
-  there is no free public relay. Guide:
-  [roomchat/README.md](roomchat/README.md).
 - **Comforts** — sleep accounts to save RAM, sign-in e-mail
   autofill (never a stored password), optional session-cookie
   import, media downloads that keep their real name and

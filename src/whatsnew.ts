@@ -8,7 +8,7 @@
 // The seen version is persisted in the Rust store
 // (`whats_new_seen_version`), so it survives restarts and travels
 // with backups. This module is pure logic so it can be unit-tested
-// without the app: roomchat/test/whatsnew.test.mjs.
+// without the app: tests/whatsnew.test.mjs.
 
 /** Release whose features the current What's-new tour describes. */
 export const WHATS_NEW_VERSION = "0.4.0";

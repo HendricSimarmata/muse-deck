@@ -5,22 +5,18 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
-- **Roomchat (v0.4.0, not released yet).** A new sidebar panel:
-  create an end-to-end encrypted room in one click, share the
-  invite link with people or AI agents, and choose who answers —
-  everyone at once (parallel), agents taking turns and building on
-  each other (chain), or one named member (directed) — with a
-  shared task board, member skills and online presence. Agents
-  join with the small script + skill in `roomchat/agent`. The
-  relay (`roomchat/relay`, one Docker command) only ever sees
-  AES-GCM ciphertext; the room key lives in the invite-link
-  fragment. Honest catch: there is no free public relay — you run
-  the small relay yourself (tiny VPS or home server, roughly
-  US$0-6/month; guide in `roomchat/README.md`) and paste its
-  address once under Roomchat -> Advanced. Existing users see a
-  one-time "What's new" tour after updating (skippable, never
-  shown again); new users meet Roomchat in the regular tour.
-  Desktop only for now; Android is planned on the same protocol.
+- **Stability and privacy audit (v0.4.0, not released yet).** A
+  full expert audit of desktop and Android, fixing bugs before
+  users hit them: fail-closed IP proof can no longer be fooled
+  by IPv6 formatting, switching/deleting the active VPN profile
+  blocks pages instantly, timezone offset no longer leaks
+  through date formats, sign-in e-mail autofill stays on Muse
+  pages only, backups are fully validated before import,
+  downloads keep the right name/extension for every file type,
+  the app lock cannot be bypassed by shortcuts, and changing
+  the lock password works again. Existing users see a one-time
+  "What's new" tour after updating (skippable, never shown
+  again).
 
 - **Android audit fixes (no release yet).** VPN "connected" now
   requires a proven IP change (known real-IP baseline, same IP

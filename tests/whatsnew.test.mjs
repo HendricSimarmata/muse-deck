@@ -1,7 +1,7 @@
 // What's-new gate logic test. Imports the real src/whatsnew.ts
-// (Node >= 22.6 strips the types). Run: node roomchat/test/whatsnew.test.mjs
+// (Node >= 22.6 strips the types). Run: node tests/whatsnew.test.mjs
 import assert from "node:assert/strict";
-import { compareVersions, shouldShowWhatsNew, WHATS_NEW_VERSION } from "../../src/whatsnew.ts";
+import { compareVersions, shouldShowWhatsNew, WHATS_NEW_VERSION } from "../src/whatsnew.ts";
 
 let passed = 0;
 const ok = (label) => console.log(`PASS ${++passed} ${label}`);

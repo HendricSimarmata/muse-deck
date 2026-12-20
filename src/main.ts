@@ -2,7 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PROVIDERS, providerById } from "./providers";
 import { setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
-import { initRoomchat } from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 
 interface Account {
@@ -2156,7 +2155,6 @@ const TOUR_STEPS: TourStep[] = [
     bodyKey: "tourAltBody",
     openDetails: "alt-box",
   },
-  { target: "#roomchat-card", titleKey: "tourRoomchatTitle", bodyKey: "tourRoomchatBody" },
   {
     target: "#privacy-box",
     titleKey: "tourPrivacyTitle",
@@ -2173,12 +2171,22 @@ const TOUR_STEPS: TourStep[] = [
 ];
 
 // Existing users updating see this once (see whatsnew.ts); new
-// users get Roomchat inside the regular tour instead.
+// users get the regular tour instead. v0.4.0 is a stability and
+// privacy release, so the steps point at what actually changed.
 const WHATS_NEW_STEPS: TourStep[] = [
   { target: null, titleKey: "whatsNewTitle", bodyKey: "whatsNewBody" },
-  { target: "#roomchat-card", titleKey: "tourRoomchatTitle", bodyKey: "tourRoomchatBody" },
-  { target: "#roomchat-card", titleKey: "whatsNewModesTitle", bodyKey: "whatsNewModesBody" },
-  { target: "#roomchat-card", titleKey: "whatsNewRelayTitle", bodyKey: "whatsNewRelayBody" },
+  {
+    target: "#privacy-box",
+    titleKey: "whatsNewPrivacyTitle",
+    bodyKey: "whatsNewPrivacyBody",
+    openDetails: "privacy-box",
+  },
+  {
+    target: "#app-box",
+    titleKey: "whatsNewStabilityTitle",
+    bodyKey: "whatsNewStabilityBody",
+    openDetails: "app-box",
+  },
   { target: null, titleKey: "whatsNewFinishTitle", bodyKey: "whatsNewFinishBody" },
 ];
 
@@ -2390,7 +2398,6 @@ async function main() {
   });
   wireEvents();
   wireOnboarding();
-  initRoomchat(toast);
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
   await listen<string>("toast", (event) => toast(event.payload));
   await listen<MediaPermissionRequest>("media-permission-request", (event) =>

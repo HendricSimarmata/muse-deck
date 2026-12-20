@@ -560,35 +560,3 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   font: inherit; cursor: pointer; align-self: flex-start;
 }
 
-/* ---------- Roomchat (v0.4.0) ---------- */
-.roomchat .note { margin-top: 6px; }
-.roomchat-members, .roomchat-tasks { list-style: none; margin-top: 4px; }
-.roomchat-members li {
-  display: flex; align-items: center; gap: 8px;
-  padding: 6px 0; border-top: 1px solid var(--hairline); font-size: 13px;
-  min-width: 0;
-}
-.roomchat-members li.left { opacity: 0.5; }
-.roomchat-member-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.roomchat-member-meta { color: var(--ink-2); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
-.roomchat-tasks li { padding: 4px 0; font-size: 14px; }
-.roomchat-task { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; overflow-wrap: anywhere; }
-.roomchat-task input { margin-top: 3px; flex: none; width: 18px; height: 18px; }
-.roomchat-task.done span { text-decoration: line-through; color: var(--ink-2); }
-.roomchat-messages {
-  margin-top: 14px; max-height: 320px; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 8px;
-  scrollbar-width: thin;
-}
-.roomchat-msg {
-  background: var(--fill); border-radius: 14px; padding: 8px 12px;
-  max-width: 92%; align-self: flex-start; overflow-wrap: anywhere;
-}
-.roomchat-msg.mine { background: rgba(0, 113, 227, 0.14); align-self: flex-end; }
-.roomchat-msg-head { font-size: 12px; font-weight: 600; color: var(--ink-2); }
-.roomchat-msg-head span { font-weight: 400; }
-.roomchat-msg-body { font-size: 14px; white-space: pre-wrap; }
-.roomchat-inline { display: flex; gap: 8px; margin-top: 10px; }
-.roomchat-inline input { flex: 1; min-width: 0; }
-.roomchat-inline .btn { flex: none; }
-.btn.danger, .btn-ghost.danger { color: var(--danger); }
