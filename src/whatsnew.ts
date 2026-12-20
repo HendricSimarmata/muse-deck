@@ -1,0 +1,46 @@
+// "What's new" tour gating.
+//
+// Existing users updating to a release with new features see a short
+// What's-new tour exactly once; new users never see it (they get the
+// language picker -> regular tour, which already covers the new
+// feature, and finishing that tour marks What's-new as seen).
+//
+// The seen version is persisted in the Rust store
+// (`whats_new_seen_version`), so it survives restarts and travels
+// with backups. This module is pure logic so it can be unit-tested
+// without the app: roomchat/test/whatsnew.test.mjs.
+
+/** Release whose features the current What's-new tour describes. */
+export const WHATS_NEW_VERSION = "0.4.0";
+
+/** Compare dotted numeric versions: -1, 0 or 1. Non-numeric or
+ *  missing parts count as 0, so a damaged stored value can never
+ *  crash the gate — worst case the tour shows once more. */
+export function compareVersions(a: string, b: string): number {
+  const pa = String(a).split(".");
+  const pb = String(b).split(".");
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = Number.parseInt(pa[i] ?? "0", 10) || 0;
+    const nb = Number.parseInt(pb[i] ?? "0", 10) || 0;
+    if (na !== nb) return na < nb ? -1 : 1;
+  }
+  return 0;
+}
+
+export interface WhatsNewGate {
+  /** True while first-run onboarding (language -> tour) is pending. */
+  needsOnboarding: boolean;
+  /** Version whose What's-new tour was already dismissed, if any. */
+  seenVersion: string | null;
+  /** Version the current What's-new tour describes. */
+  currentVersion?: string;
+}
+
+export function shouldShowWhatsNew(gate: WhatsNewGate): boolean {
+  // New users get the regular tour instead — never stack both.
+  if (gate.needsOnboarding) return false;
+  const current = gate.currentVersion ?? WHATS_NEW_VERSION;
+  if (!gate.seenVersion) return true; // updating from before this existed
+  return compareVersions(gate.seenVersion, current) < 0;
+}

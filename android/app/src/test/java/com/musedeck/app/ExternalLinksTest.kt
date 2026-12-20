@@ -41,6 +41,19 @@ class ExternalLinksTest {
     }
 
     @Test
+    fun schemeCaseAndTrailingDotHost() {
+        assertEquals(
+            "HTTPS://github.com/moccalatte/muse-deck",
+            ExternalLinks.externalTarget(
+                "HTTPS://github.com/moccalatte/muse-deck"
+            )
+        )
+        // Titik akar FQDN: host internal yang sama, tetap di aplikasi.
+        assertNull(ExternalLinks.externalTarget("https://muse.ai./chat"))
+        assertTrue(ExternalLinks.isInAppHost("www.muse.ai."))
+    }
+
+    @Test
     fun signalRoundTrips() {
         val target =
             "https://github.com/moccalatte/muse-deck/releases/tag/v0.3.3?x=1&y=2"

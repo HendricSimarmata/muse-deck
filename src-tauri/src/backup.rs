@@ -72,6 +72,184 @@ pub fn encrypt_backup(payload: &BackupPayload, password: &str) -> Result<String,
     serde_json::to_string_pretty(&file).map_err(|e| e.to_string())
 }
 
+/// Validate + sanitize a decrypted backup before it replaces live
+/// data. A backup is external input (it may come from another
+/// machine or another person): without this, crafted ids could
+/// traverse paths on profile delete, duplicate ids could mix up
+/// accounts/profiles, a planted media permission could pre-grant
+/// the microphone, a cookie entry could target a foreign domain,
+/// and a machine-specific download folder could silently redirect
+/// future downloads. Anything structurally wrong rejects the whole
+/// import; soft settings are sanitized to safe values.
+pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
+    use crate::route::RoutePref;
+    use std::collections::HashSet;
+    let state = &mut payload.state;
+    if state.accounts.len() > 100
+        || state.profiles.len() > 200
+        || state.alt_profiles.len() > 200
+        || payload.vault_entries.len() > 500
+    {
+        return Err(
+            "That backup contains an implausible number of items. Nothing was changed.".into(),
+        );
+    }
+    let mut ids: HashSet<&str> = HashSet::new();
+    for account in &mut state.accounts {
+        if crate::store::safe_id_component(&account.id) != account.id
+            || !ids.insert(account.id.as_str())
+        {
+            return Err(
+                "That backup contains a duplicate or invalid account. Nothing was changed.".into(),
+            );
+        }
+        if uuid::Uuid::parse_str(&account.profile_id).is_err() {
+            return Err(
+                "That backup contains an account with an invalid profile. Nothing was changed."
+                    .into(),
+            );
+        }
+        // last_url is re-opened on wake; keep only muse.ai pages.
+        // Sanitize rather than reject: backups exported by older
+        // versions can legitimately contain an auth-provider URL
+        // here (the page-load handler used to persist those).
+        if let Some(url) = &account.last_url {
+            let ok = url::Url::parse(url)
+                .map(|u| {
+                    u.scheme() == "https"
+                        && u.host_str()
+                            .map(|h| h == "muse.ai" || h.ends_with(".muse.ai"))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !ok {
+                account.last_url = None;
+            }
+        }
+    }
+    // Vault keys share one namespace across profile kinds.
+    let mut vault_ids: HashSet<&str> = HashSet::new();
+    for profile in &state.profiles {
+        if crate::store::safe_id_component(&profile.id) != profile.id
+            || !vault_ids.insert(profile.id.as_str())
+        {
+            return Err(
+                "That backup contains a duplicate or invalid VPN profile. Nothing was changed."
+                    .into(),
+            );
+        }
+    }
+    for profile in &state.alt_profiles {
+        if crate::store::safe_id_component(&profile.id) != profile.id
+            || !vault_ids.insert(profile.id.as_str())
+            || !matches!(profile.kind.as_str(), "vless" | "vmess" | "ssh")
+            || profile.port == 0
+        {
+            return Err(
+                "That backup contains a duplicate or invalid route profile. Nothing was changed."
+                    .into(),
+            );
+        }
+    }
+    if let Some(active) = &state.active_account_id {
+        if !state.accounts.iter().any(|a| &a.id == active) {
+            state.active_account_id = state.accounts.first().map(|a| a.id.clone());
+        }
+    }
+    if let Some(selected) = &state.selected_profile_id {
+        if !state.profiles.iter().any(|p| &p.id == selected) {
+            state.selected_profile_id = None;
+        }
+    }
+    match &state.route {
+        RoutePref::Manual { host, port, .. } => {
+            let host_ok = !host.is_empty()
+                && host.len() <= 253
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+            if !host_ok || *port == 0 {
+                return Err(
+                    "That backup contains an invalid manual proxy route. Nothing was changed."
+                        .into(),
+                );
+            }
+        }
+        RoutePref::Xray { profile_id } | RoutePref::Ssh { profile_id }
+            if !state.alt_profiles.iter().any(|p| &p.id == profile_id) =>
+        {
+            state.route = RoutePref::Direct;
+        }
+        _ => {}
+    }
+    // Vault entries: only known keys, and cookie entries must be
+    // valid muse.ai cookies (same guard as cookie import).
+    for (key, value) in &payload.vault_entries {
+        if key == crate::store::MANUAL_PASSWORD_KEY || vault_ids.contains(key.as_str()) {
+            continue;
+        }
+        if let Some(account_id) = key.strip_prefix("cookie:") {
+            if !state.accounts.iter().any(|a| a.id == account_id) {
+                return Err(
+                    "That backup contains a cookie for an unknown account. Nothing was changed."
+                        .into(),
+                );
+            }
+            let cookies: Vec<crate::cookie::StoredCookie> =
+                serde_json::from_str(value).map_err(|_| {
+                    "That backup contains a damaged stored cookie. Nothing was changed.".to_string()
+                })?;
+            crate::cookie::validate_stored(&cookies).map_err(|_| {
+                "That backup contains an invalid stored cookie. Nothing was changed.".to_string()
+            })?;
+            continue;
+        }
+        return Err("That backup contains an unknown stored item. Nothing was changed.".into());
+    }
+    // Soft settings: sanitize instead of trusting.
+    state.isolation = state.isolation.clone().sanitized();
+    if !state.zoom.is_finite() {
+        state.zoom = 1.0;
+    }
+    state.zoom = state.zoom.clamp(0.5, 1.5);
+    if !matches!(state.theme.as_str(), "auto" | "light" | "dark") {
+        state.theme = "auto".to_string();
+    }
+    if !matches!(
+        state.hotkey.as_str(),
+        "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off"
+    ) {
+        state.hotkey = "ctrl+alt+v".to_string();
+    }
+    if !matches!(state.ui_language.as_deref(), None | Some("en") | Some("id")) {
+        state.ui_language = None;
+    }
+    // What's-new marker: keep only a plain dotted version.
+    let whats_new_ok = state.whats_new_seen_version.as_deref().is_some_and(|v| {
+        !v.is_empty()
+            && v.len() <= 16
+            && v.split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if !whats_new_ok {
+        state.whats_new_seen_version = None;
+    }
+    // Machine-specific: never import another machine's download
+    // folder (it could point at a Startup folder or shared drive).
+    state.download_dir = None;
+    // Media grants are per-machine consent; keep only well-formed
+    // entries for accounts in this backup.
+    let account_ids: HashSet<&str> = state.accounts.iter().map(|a| a.id.as_str()).collect();
+    state.media_permissions.retain(|perm| {
+        account_ids.contains(perm.account_id.as_str())
+            && crate::media::valid_kind(&perm.kind)
+            && matches!(perm.decision.as_str(), "allow" | "block")
+            && crate::media::host_may_prompt(&perm.host)
+            && crate::media::sanitize_host(&perm.host).as_deref() == Some(perm.host.as_str())
+    });
+    Ok(())
+}
+
 pub fn decrypt_backup(text: &str, password: &str) -> Result<BackupPayload, String> {
     use aes_gcm::aead::{Aead, KeyInit};
     let file: BackupFile = serde_json::from_str(text)
@@ -149,6 +327,57 @@ mod tests {
         assert_eq!(back.state.accounts[0].name, "Work");
         assert_eq!(back.state.profiles[0].name, "NL-FREE");
         assert!(back.vault_entries["p1"].contains("super-secret-key"));
+    }
+
+    #[test]
+    fn crafted_backup_is_rejected_or_sanitized() {
+        // Path-traversal account id.
+        let mut bad = payload();
+        bad.state.accounts[0].id = "../../Documents".into();
+        assert!(validate_payload(&mut bad).is_err());
+        // Duplicate profile id across vault namespace.
+        let mut bad = payload();
+        bad.state.alt_profiles.push(crate::store::AltProfileMeta {
+            id: "p1".into(),
+            name: "dup".into(),
+            kind: "vless".into(),
+            host: "example.com".into(),
+            port: 443,
+            summary: String::new(),
+            config_hash: None,
+            username: None,
+            host_key_fingerprint: None,
+        });
+        assert!(validate_payload(&mut bad).is_err());
+        // Foreign-domain cookie entry.
+        let mut bad = payload();
+        bad.vault_entries.insert(
+            "cookie:a1".into(),
+            r#"[{"name":"s","value":"x","domain":"google.com","path":"/"}]"#.into(),
+        );
+        assert!(validate_payload(&mut bad).is_err());
+        // Unknown vault key.
+        let mut bad = payload();
+        bad.vault_entries.insert("surprise".into(), "x".into());
+        assert!(validate_payload(&mut bad).is_err());
+        // Soft settings sanitize; download dir never imports.
+        let mut soft = payload();
+        soft.state.download_dir = Some("C:\\Startup".into());
+        soft.state.zoom = 99.0;
+        soft.state.hotkey = "ctrl+alt+delete".into();
+        soft.state
+            .media_permissions
+            .push(crate::media::MediaPermission {
+                account_id: "a1".into(),
+                host: "evil.example".into(),
+                kind: "microphone".into(),
+                decision: "allow".into(),
+            });
+        validate_payload(&mut soft).unwrap();
+        assert!(soft.state.download_dir.is_none());
+        assert_eq!(soft.state.zoom, 1.5);
+        assert_eq!(soft.state.hotkey, "ctrl+alt+v");
+        assert!(soft.state.media_permissions.is_empty());
     }
 
     #[test]

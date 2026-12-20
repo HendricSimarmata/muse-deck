@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PROVIDERS, providerById } from "./providers";
 import { setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
+import { initRoomchat } from "./roomchat";
+import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 
 interface Account {
   id: string;
@@ -118,6 +120,7 @@ interface Snapshot {
   mediaPermissions: MediaPermission[];
   uiLanguage: string | null;
   tourDone: boolean;
+  whatsNewSeenVersion: string | null;
   needsOnboarding: boolean;
   altProfiles: AltProfileMeta[];
   skippedUpdateVersion: string | null;
@@ -137,18 +140,67 @@ let toastTimer: number | undefined;
 
 function toast(text: string) {
   const el = $("toast");
-  // Never stack the same message the route panel already shows, and
-  // never repeat a toast that is already on screen.
+  // Never stack the same message the route panel already shows.
   if (snapshot?.message && text === snapshot.message) return;
-  if (!el.classList.contains("hidden") && el.textContent === text) return;
   el.textContent = text;
   el.classList.remove("hidden");
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => el.classList.add("hidden"), 3400);
+  // Long messages stay long enough to read; a repeat of the same
+  // toast restarts the clock instead of expiring immediately.
+  const duration = Math.min(9000, 3400 + text.length * 35);
+  toastTimer = window.setTimeout(() => el.classList.add("hidden"), duration);
+}
+
+/**
+ * While any overlay (modal, tour, language picker, lock screen) is
+ * up, the shell behind it must not be reachable by keyboard: Tab
+ * used to walk into the sidebar and Enter could toggle the VPN or
+ * switch accounts behind the lock screen. `inert` blocks focus and
+ * clicks on #app; overlays live outside #app and stay usable.
+ */
+function syncOverlayInert() {
+  const overlayOpen =
+    modalOpen ||
+    tourIndex >= 0 ||
+    !$("language-picker").classList.contains("hidden") ||
+    !$("lock-screen").classList.contains("hidden");
+  const app = $("app") as HTMLElement & { inert?: boolean };
+  app.inert = overlayOpen;
+  if (overlayOpen) app.setAttribute("inert", "");
+  else app.removeAttribute("inert");
+}
+
+function overlayBlockingShortcuts(): boolean {
+  return (
+    modalOpen ||
+    tourIndex >= 0 ||
+    !$("language-picker").classList.contains("hidden") ||
+    !$("lock-screen").classList.contains("hidden")
+  );
 }
 
 function fail(error: unknown) {
   toast(typeof error === "string" ? error : t("somethingWrong"));
+}
+
+/**
+ * Double-click guard for actions where a second click creates a
+ * duplicate (alt/SSH profile) or repeats work (update check,
+ * clean-up). The button disables until the action settles. Not used
+ * for route/VPN buttons: those must stay clickable to escape a
+ * connecting route.
+ */
+function busyClick(id: string, handler: () => Promise<void>) {
+  const button = $<HTMLButtonElement>(id);
+  button.addEventListener("click", async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await handler();
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 // --------------------------------------------------------------- modal
@@ -179,8 +231,11 @@ let modalOpen = false;
  */
 function fitModal() {
   const modal = $("modal");
-  modal.style.maxHeight = `${Math.max(240, window.innerHeight - 32)}px`;
-  modal.style.maxWidth = `${Math.max(280, window.innerWidth - 32)}px`;
+  // No minimum-height floor: on a short window a floor taller than
+  // the viewport pushes the footer below the fold again. The body
+  // scrolls; title + actions stay inside.
+  modal.style.maxHeight = `${Math.max(120, window.innerHeight - 32)}px`;
+  modal.style.maxWidth = `${Math.max(240, window.innerWidth - 32)}px`;
 }
 
 /**
@@ -197,10 +252,21 @@ async function setNativeViewsHiddenForModal(open: boolean) {
   }
 }
 
+// A modal can open another modal from its OK handler (change-lock
+// asks current password, then the new one). The generation token
+// stops the outer handler's close() from closing the inner modal —
+// that bug made "change app lock password" impossible.
+let modalGeneration = 0;
+let modalBusy = false;
+let pendingMediaRequest: MediaPermissionRequest | null = null;
+
 function showModal(options: ModalOptions) {
+  const generation = ++modalGeneration;
+  modalBusy = false;
   const backdrop = $("modal-backdrop");
   const modal = $("modal");
   const input = $<HTMLInputElement>("modal-input");
+  const previouslyFocused = document.activeElement as HTMLElement | null;
   $("modal-title").textContent = options.title;
   $("modal-body").innerHTML = options.bodyHtml ?? "";
   modal.classList.toggle("wide", Boolean(options.wide));
@@ -251,10 +317,27 @@ function showModal(options: ModalOptions) {
   $("modal-body").scrollTop = 0;
   backdrop.scrollTop = 0;
   void setNativeViewsHiddenForModal(true);
-  if (options.input) input.focus();
+  syncOverlayInert();
+  // Focus inside the dialog: the field to fill if there is one,
+  // otherwise Cancel (safe default — Enter must not delete), or OK
+  // when there is no Cancel. Focus used to stay on the opener
+  // behind the modal, so Enter/Space could re-trigger it.
+  const bodyField = $("modal-body").querySelector<HTMLElement>(
+    "input, select, textarea",
+  );
+  if (options.input) {
+    input.focus();
+    input.select();
+  } else if (bodyField) {
+    bodyField.focus();
+  } else if (options.cancelLabel !== null) {
+    cancel.focus();
+  } else {
+    ok.focus();
+  }
 
   const close = () => {
-    if (!modalOpen) return;
+    if (!modalOpen || generation !== modalGeneration) return;
     modalOpen = false;
     backdrop.classList.add("hidden");
     window.removeEventListener("resize", fitModal);
@@ -263,47 +346,91 @@ function showModal(options: ModalOptions) {
     extra.onclick = null;
     backdrop.onclick = null;
     document.onkeydown = null;
-    void setNativeViewsHiddenForModal(false);
+    syncOverlayInert();
+    if (!pendingMediaRequest) void setNativeViewsHiddenForModal(false);
+    if (previouslyFocused?.isConnected) previouslyFocused.focus();
+    // A mic/camera prompt that arrived while this modal was open
+    // was queued, not dropped.
+    flushPendingMedia();
   };
   cancel.onclick = async () => {
+    if (modalBusy) return;
+    modalBusy = true;
     try {
       await options.onCancel?.();
     } catch {
       // Closing must never be blocked by the cancel action.
     }
+    modalBusy = false;
     close();
   };
   extra.onclick = async () => {
-    if (extra.disabled) return;
+    if (extra.disabled || modalBusy) return;
+    modalBusy = true;
     extra.disabled = true;
     try {
       await options.onExtra?.();
+      modalBusy = false;
       close();
     } catch {
-      extra.disabled = false;
+      modalBusy = false;
+      if (generation === modalGeneration) extra.disabled = false;
     }
   };
   backdrop.onclick = (event) => {
-    if (event.target === backdrop) close();
+    // While OK is running (import/delete/backup) a stray backdrop
+    // click or Escape must not close the dialog mid-action: the
+    // action would finish invisibly behind the account page.
+    if (event.target === backdrop && !modalBusy) close();
   };
   document.onkeydown = (event) => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape" && !modalBusy) close();
+    if (event.key === "Tab") {
+      // Keep Tab inside the dialog (aria-modal promise).
+      const focusables = Array.from(
+        modal.querySelectorAll<HTMLElement>(
+          "button, input, select, textarea, summary, a[href], [tabindex]",
+        ),
+      ).filter(
+        (el) =>
+          !el.classList.contains("hidden") &&
+          !(el as HTMLButtonElement).disabled &&
+          el.offsetParent !== null,
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
   };
   ok.onclick = async () => {
-    if (ok.disabled) return;
+    if (ok.disabled || modalBusy) return;
     const value = input.value;
     const wasDisabled = ok.disabled;
+    modalBusy = true;
     ok.disabled = true;
     cancel.disabled = true;
+    extra.disabled = true;
     try {
       const keepOpen = (await options.onOk?.(value)) === false;
+      modalBusy = false;
+      if (generation !== modalGeneration) return; // a newer modal owns the UI
       if (keepOpen) {
         ok.disabled = wasDisabled;
         cancel.disabled = false;
+        extra.disabled = false;
         return;
       }
       close();
     } catch (error) {
+      modalBusy = false;
+      if (generation !== modalGeneration) return;
       // Show the error inside the modal (visible, copyable) instead of
       // only a toast that the native account view could cover.
       const text = typeof error === "string" ? error : t("somethingWrong");
@@ -315,8 +442,10 @@ function showModal(options: ModalOptions) {
         $("modal-body").appendChild(errorEl);
       }
       errorEl.textContent = text;
+      errorEl.scrollIntoView({ block: "nearest" });
       ok.disabled = wasDisabled;
       cancel.disabled = false;
+      extra.disabled = false;
       // No toast here: the in-modal error is the single source.
     }
   };
@@ -341,27 +470,42 @@ function applyTheme(theme: string) {
     (theme === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   document.querySelectorAll<HTMLButtonElement>(".theme-seg").forEach((button) => {
-    button.classList.toggle("active", button.dataset.theme === theme);
+    const active = button.dataset.theme === theme;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
   });
 }
 
-function render(snap: Snapshot) {
+// List rebuild signatures: render() runs on every state-changed
+// event, and rebuilding the account/profile lists each time dropped
+// keyboard focus and swallowed clicks that landed mid-rebuild.
+// Rebuild only when what the list shows actually changed.
+let lastAccountSig = "";
+let lastProfileSig = "";
+let lastAltSig = "";
+let lastMediaSig = "";
+
+function snapshotLanguage(snap: Snapshot): UiLanguage {
+  return snap.uiLanguage === "id" || snap.uiLanguage === "en"
+    ? snap.uiLanguage
+    : navigator.language?.toLowerCase().startsWith("id")
+      ? "id"
+      : "en";
+}
+
+function render(snap: Snapshot, force = false) {
   snapshot = snap;
   // App UI language: the stored choice wins; until the user picks,
   // follow the system language (Indonesian system -> Bahasa
   // Indonesia, anything else -> English). Separate from the
   // privacy-isolation language pages see.
-  const lang: UiLanguage =
-    snap.uiLanguage === "id" || snap.uiLanguage === "en"
-      ? snap.uiLanguage
-      : navigator.language?.toLowerCase().startsWith("id")
-        ? "id"
-        : "en";
+  const lang = snapshotLanguage(snap);
   if (lang !== uiLanguage()) setUiLanguage(lang);
   const langSelect = $<HTMLSelectElement>("set-ui-language");
-  if (document.activeElement !== langSelect) langSelect.value = lang;
+  if (force || document.activeElement !== langSelect) langSelect.value = lang;
   applyTheme(snap.theme);
   $("version-note").textContent = `Muse Deck v${snap.version} · Rust + Tauri`;
+  $("version-note").title = t("diagnosticsTitle");
 
   const dot = $("route-dot");
   const status = $("route-status");
@@ -446,8 +590,8 @@ function render(snap: Snapshot) {
         : snap.publicIp
           ? `${t("publicIp")} <strong>${escapeHtml(snap.publicIp)}</strong>`
           : "";
-    placeholderTitle.textContent = "Preparing your account…";
-    placeholderText.textContent = "One moment.";
+    placeholderTitle.textContent = t("preparing");
+    placeholderText.textContent = t("oneMoment");
   } else {
     dot.className = "dot dot-fail";
     status.textContent = t("blockedRouteFailed");
@@ -508,8 +652,16 @@ function render(snap: Snapshot) {
     .map((w) => `<p class="note note-warn">${escapeHtml(w)}</p>`)
     .join("");
 
-  // Profiles
+  // Profiles (rebuild only when the shown data changed)
+  const profileSig = JSON.stringify([
+    uiLanguage(),
+    snap.selectedProfileId,
+    snap.profiles,
+  ]);
   const select = $<HTMLSelectElement>("profile-select");
+  if (profileSig !== lastProfileSig) {
+  lastProfileSig = profileSig;
+  const selectWasFocused = document.activeElement === select;
   select.innerHTML = "";
   if (snap.profiles.length === 0) {
     const option = document.createElement("option");
@@ -530,8 +682,8 @@ function render(snap: Snapshot) {
   for (const profile of snap.profiles) {
     const li = document.createElement("li");
     li.innerHTML = `
-      <span class="p-name">${escapeHtml(profile.name)}</span>
-      <span class="p-meta">${escapeHtml(profile.endpointHost)}:${profile.endpointPort}</span>
+      <span class="p-name" title="${escapeHtml(profile.name)}">${escapeHtml(profile.name)}</span>
+      <span class="p-meta" title="${escapeHtml(profile.endpointHost)}:${profile.endpointPort}">${escapeHtml(profile.endpointHost)}:${profile.endpointPort}</span>
       ${profile.needsReimport ? `<span class="badge badge-no">${t("needsReimport")}</span><button class="mini-btn" data-action="reimport">${t("reimportConf")}</button>` : ""}
       <button class="mini-btn" data-action="rename">${t("rename")}</button>
       <button class="mini-btn danger" data-action="delete">${t("delete")}</button>`;
@@ -544,7 +696,11 @@ function render(snap: Snapshot) {
         input: { value: profile.name, placeholder: t("profileName") },
         okLabel: t("save"),
         onOk: async (value) => {
-          await invoke("rename_profile", { profileId: profile.id, name: value });
+          if (!value.trim()) throw t("nameRequired");
+          await invoke("rename_profile", {
+            profileId: profile.id,
+            name: value.trim(),
+          });
         },
       });
     });
@@ -560,16 +716,38 @@ function render(snap: Snapshot) {
     });
     profileList.appendChild(li);
   }
+  select.title =
+    snap.profiles.find((profile) => profile.id === snap.selectedProfileId)
+      ?.name ?? "";
+  if (selectWasFocused) select.focus();
+  }
 
   // Accounts: one compact list. Each row is avatar + name/status +
   // an On/Off switch (On = awake, Off = sleeping to save RAM) and a
   // "…" menu holding E-mail/Cookie/Rename/Delete, so a row can never
   // overflow the sidebar the way the old button row did.
   const accountList = $("account-list");
+  const accountSig = JSON.stringify([
+    uiLanguage(),
+    snap.activeAccountId,
+    snap.accounts.map((a) => [
+      a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
+      a.email, a.emailAutofill, a.hasStoredCookie,
+    ]),
+  ]);
+  if (accountSig !== lastAccountSig) {
+  lastAccountSig = accountSig;
+  closeAccountMenu();
   accountList.innerHTML = "";
   for (const account of snap.accounts) {
     const li = document.createElement("li");
     li.className = `${account.id === snap.activeAccountId ? "active" : ""}${account.sleeping ? " sleeping" : ""}`;
+    // Rows are keyboard-switchable too (Ctrl+1…9 stops at nine
+    // accounts); the full name is a tooltip since long names
+    // ellipsize in the sidebar.
+    li.tabIndex = 0;
+    li.title = account.name;
+    li.setAttribute("aria-label", account.name);
     const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
     const status = account.sleeping
       ? t("sleepingNow")
@@ -605,12 +783,22 @@ function render(snap: Snapshot) {
       <button class="account-menu-btn" data-action="menu" type="button"
         aria-haspopup="menu" aria-label="${escapeHtml(t("accountMenu"))}"
         title="${escapeHtml(t("accountMenu"))}">…</button>`;
-    li.addEventListener("click", async (event) => {
-      if ((event.target as HTMLElement).closest("button")) return;
+    const switchTo = async () => {
       try {
         await invoke("switch_account", { accountId: account.id });
       } catch (error) {
         fail(error);
+      }
+    };
+    li.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest("button")) return;
+      void switchTo();
+    });
+    li.addEventListener("keydown", (event) => {
+      if (event.target !== li) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        void switchTo();
       }
     });
     li.querySelector('[data-action="sleep"]')?.addEventListener("click", async () => {
@@ -629,6 +817,7 @@ function render(snap: Snapshot) {
     });
     accountList.appendChild(li);
   }
+  }
 
   const active = snap.accounts.find((a) => a.id === snap.activeAccountId);
   const urlPill = $("url-pill");
@@ -641,7 +830,10 @@ function render(snap: Snapshot) {
   const eff = snap.effectiveIsolation;
   const setSelect = (id: string, value: string) => {
     const el = $<HTMLSelectElement>(id);
-    if (document.activeElement !== el) el.value = value;
+    // force = revert after a failed save, even though the control
+    // still has focus (the focus guard otherwise kept the unsaved
+    // value on screen as if it had stuck).
+    if (force || document.activeElement !== el) el.value = value;
   };
   setSelect("iso-tz-mode", iso.timezoneMode);
   setSelect("iso-tz-custom", iso.customTimezone);
@@ -649,7 +841,7 @@ function render(snap: Snapshot) {
   setSelect("iso-lang-custom", iso.customLanguage);
   setSelect("iso-geo", iso.geolocation);
   const webrtc = $<HTMLInputElement>("iso-webrtc");
-  if (document.activeElement !== webrtc) webrtc.checked = iso.blockWebrtc;
+  if (force || document.activeElement !== webrtc) webrtc.checked = iso.blockWebrtc;
   $("iso-tz-custom").classList.toggle("hidden", iso.timezoneMode !== "custom");
   $("iso-lang-custom").classList.toggle("hidden", iso.languageMode !== "custom");
   const effTz = eff.timezone ?? t("systemTimezone");
@@ -668,7 +860,7 @@ function render(snap: Snapshot) {
   // App settings + lock screen.
   const setChecked = (id: string, value: boolean) => {
     const el = $<HTMLInputElement>(id);
-    if (document.activeElement !== el) el.checked = value;
+    if (force || document.activeElement !== el) el.checked = value;
   };
   setChecked("set-check-updates", snap.checkUpdates);
   setChecked("set-close-tray", snap.closeToTray);
@@ -688,11 +880,18 @@ function render(snap: Snapshot) {
   const lockScreen = $("lock-screen");
   const wasLocked = !lockScreen.classList.contains("hidden");
   lockScreen.classList.toggle("hidden", !snap.locked);
+  syncOverlayInert();
   if (snap.locked && !wasLocked) {
     $<HTMLInputElement>("lock-password").value = "";
     $("lock-error").classList.add("hidden");
     $<HTMLInputElement>("lock-password").focus();
   }
+  if (!snap.locked && wasLocked && (modalOpen || tourIndex >= 0)) {
+    // Unlocking must not resurrect the account webview over a modal
+    // or tour that was open when the lock engaged.
+    void setNativeViewsHiddenForModal(true);
+  }
+  if (!snap.locked && wasLocked) flushPendingMedia();
 
   renderAltProfiles(snap);
   $("download-dir-note").textContent = snap.downloadDir ?? t("downloadFolderDefault");
@@ -722,8 +921,13 @@ function render(snap: Snapshot) {
 // --------------------------------------------------------------- actions
 
 function updateManualSegments() {
-  $("manual-type-socks5").classList.toggle("active", manualType === "socks5");
-  $("manual-type-http").classList.toggle("active", manualType === "http");
+  for (const [id, type] of [
+    ["manual-type-socks5", "socks5"],
+    ["manual-type-http", "http"],
+  ] as const) {
+    $(id).classList.toggle("active", manualType === type);
+    $(id).setAttribute("aria-pressed", String(manualType === type));
+  }
 }
 
 async function setRoute(pref: RoutePref) {
@@ -888,6 +1092,9 @@ function showDiagnostics() {
 // default route and its switch/profile UI is untouched.
 
 function renderAltProfiles(snap: Snapshot) {
+  const sig = JSON.stringify([uiLanguage(), snap.route, snap.altProfiles]);
+  if (sig === lastAltSig) return;
+  lastAltSig = sig;
   const renderList = (listId: string, profiles: AltProfileMeta[]) => {
     const list = $(listId);
     list.innerHTML = "";
@@ -903,7 +1110,7 @@ function renderAltProfiles(snap: Snapshot) {
           : "";
       li.innerHTML = `
         <span class="p-main">
-          <span class="p-name">${escapeHtml(profile.name)}</span>
+          <span class="p-name" title="${escapeHtml(profile.name)}">${escapeHtml(profile.name)}</span>
           <span class="alt-meta">${escapeHtml(profile.summary)} · ${escapeHtml(profile.host)}:${profile.port}</span>
           ${hostKey}
         </span>
@@ -948,8 +1155,13 @@ let sshAuthMethod = "password";
 let sshKeyPath: string | null = null;
 
 function updateSshAuthSegments() {
-  $("ssh-auth-password").classList.toggle("active", sshAuthMethod === "password");
-  $("ssh-auth-key").classList.toggle("active", sshAuthMethod === "key");
+  for (const [id, method] of [
+    ["ssh-auth-password", "password"],
+    ["ssh-auth-key", "key"],
+  ] as const) {
+    $(id).classList.toggle("active", sshAuthMethod === method);
+    $(id).setAttribute("aria-pressed", String(sshAuthMethod === method));
+  }
   $("ssh-password-box").classList.toggle("hidden", sshAuthMethod !== "password");
   $("ssh-key-box").classList.toggle("hidden", sshAuthMethod !== "key");
 }
@@ -1000,8 +1212,10 @@ function showEmailModal(account: Account) {
 /** Small "…" menu for one account: E-mail / Cookie / Rename / Delete.
  *  Fixed-position so the sidebar never clips it; closes on outside
  *  click, Escape, or after choosing an action. */
+let closeAccountMenu: () => void = () => {};
+
 function showAccountMenu(account: Account, anchor: HTMLElement) {
-  document.querySelector(".account-menu")?.remove();
+  closeAccountMenu();
   const menu = document.createElement("div");
   menu.className = "account-menu";
   menu.setAttribute("role", "menu");
@@ -1015,40 +1229,47 @@ function showAccountMenu(account: Account, anchor: HTMLElement) {
   const width = 180;
   menu.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`;
   menu.style.top = `${Math.min(rect.bottom + 4, window.innerHeight - menu.offsetHeight - 8)}px`;
-  const close = () => {
+  const close = (restoreFocus = false) => {
     menu.remove();
     document.removeEventListener("click", onOutside, true);
     document.removeEventListener("keydown", onKey, true);
+    if (closeAccountMenu === close) closeAccountMenu = () => {};
+    if (restoreFocus && anchor.isConnected) anchor.focus();
   };
+  closeAccountMenu = close;
   const onOutside = (event: Event) => {
     if (!menu.contains(event.target as Node)) close();
   };
   const onKey = (event: KeyboardEvent) => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape") close(true);
   };
   document.addEventListener("click", onOutside, true);
   document.addEventListener("keydown", onKey, true);
   menu.querySelector('[data-menu="email"]')?.addEventListener("click", () => {
-    close();
+    close(true);
     showEmailModal(account);
   });
   menu.querySelector('[data-menu="cookie"]')?.addEventListener("click", () => {
-    close();
+    close(true);
     showCookieModal(account);
   });
   menu.querySelector('[data-menu="rename"]')?.addEventListener("click", () => {
-    close();
+    close(true);
     showModal({
       title: t("renameAccount"),
       input: { value: account.name, placeholder: t("accountName") },
       okLabel: t("save"),
       onOk: async (value) => {
-        await invoke("rename_account", { accountId: account.id, name: value });
+        if (!value.trim()) throw t("nameRequired");
+        await invoke("rename_account", {
+          accountId: account.id,
+          name: value.trim(),
+        });
       },
     });
   });
   menu.querySelector('[data-menu="delete"]')?.addEventListener("click", () => {
-    close();
+    close(true);
     showModal({
       title: t("deleteAccountTitle"),
       bodyHtml: `<p>${t("deleteAccountBody", { name: escapeHtml(account.name) })}</p>`,
@@ -1058,6 +1279,8 @@ function showAccountMenu(account: Account, anchor: HTMLElement) {
       },
     });
   });
+  // Keyboard users land inside the menu, not on the next account row.
+  menu.querySelector<HTMLButtonElement>("button")?.focus();
 }
 
 function showCookieModal(account: Account) {
@@ -1077,6 +1300,7 @@ function showCookieModal(account: Account) {
     okLabel: t("cookieImportApply"),
     onOk: async () => {
       const paste = $<HTMLTextAreaElement>("cookie-paste").value;
+      if (!paste.trim()) throw t("cookiePasteRequired");
       await invoke("import_cookie", { accountId: account.id, paste });
       toast(t("cookieApplied"));
     },
@@ -1176,6 +1400,9 @@ function showTidyModal() {
 }
 
 function wireEvents() {
+  document
+    .querySelector<HTMLLabelElement>('label[for="vpn-switch"]')
+    ?.addEventListener("click", () => $("vpn-switch").click());
   $<HTMLButtonElement>("vpn-switch").addEventListener("click", async () => {
     if (!snapshot) return;
     if (snapshot.route.kind === "vpn" && snapshot.phase !== "failed") {
@@ -1208,8 +1435,6 @@ function wireEvents() {
   });
 
   $("version-note").addEventListener("click", showDiagnostics);
-  $("version-note").title = t("diagnosticsTitle");
-  $("version-note").style.cursor = "pointer";
   $("import-profile").addEventListener("click", () => showImportFlow());
   $("profile-help").addEventListener("click", () => showImportFlow());
   $("route-retry").addEventListener("click", async () => {
@@ -1254,9 +1479,13 @@ function wireEvents() {
   });
 
   // Optional alternative routes.
-  $("alt-add").addEventListener("click", async () => {
+  busyClick("alt-add", async () => {
     const link = $<HTMLTextAreaElement>("alt-link").value.trim();
     const name = $<HTMLInputElement>("alt-name").value.trim();
+    if (!link) {
+      toast(t("fillRequired"));
+      return;
+    }
     try {
       await invoke("import_alt_link", { name, link });
       $<HTMLTextAreaElement>("alt-link").value = "";
@@ -1285,11 +1514,15 @@ function wireEvents() {
       fail(error);
     }
   });
-  $("ssh-add").addEventListener("click", async () => {
+  busyClick("ssh-add", async () => {
     const name = $<HTMLInputElement>("ssh-name").value.trim();
     const host = $<HTMLInputElement>("ssh-host").value.trim();
     const port = Number($<HTMLInputElement>("ssh-port").value) || 22;
     const username = $<HTMLInputElement>("ssh-user").value.trim();
+    if (!host || !username || port < 1 || port > 65535) {
+      toast(t("fillRequired"));
+      return;
+    }
     try {
       await invoke("save_ssh_profile", {
         input: {
@@ -1318,16 +1551,32 @@ function wireEvents() {
   updateSshAuthSegments();
 
   $("tidy-accounts").addEventListener("click", showTidyModal);
+  $("sidebar").addEventListener("scroll", () => closeAccountMenu(), {
+    passive: true,
+  });
+  window.addEventListener("resize", () => closeAccountMenu());
 
   $("add-account").addEventListener("click", () => {
-    const count = (snapshot?.accounts.length ?? 0) + 1;
+    // Smallest unused "Account N": length+1 reissued numbers after a
+    // deletion, creating the duplicates Tidy up then flags.
+    const taken = new Set(
+      (snapshot?.accounts ?? []).map((a) => a.name.trim().toLowerCase()),
+    );
+    let count = 1;
+    while (
+      taken.has(t("accountN", { n: count }).toLowerCase()) ||
+      taken.has(`account ${count}`)
+    ) {
+      count += 1;
+    }
     showModal({
       title: t("addAccountTitle"),
       bodyHtml: `<p>${t("addAccountBody")}</p>`,
       input: { value: t("accountN", { n: count }), placeholder: t("accountName") },
       okLabel: t("add"),
       onOk: async (value) => {
-        await invoke("add_account", { name: value });
+        if (!value.trim()) throw t("nameRequired");
+        await invoke("add_account", { name: value.trim() });
       },
     });
   });
@@ -1357,7 +1606,7 @@ function wireEvents() {
     });
   }
 
-  $("ip-chip").addEventListener("click", async () => {
+  busyClick("ip-chip", async () => {
     try {
       await invoke("check_ip");
       toast(t("checkingIp"));
@@ -1399,6 +1648,9 @@ function wireEvents() {
       toast(t("isolationUpdated"));
     } catch (error) {
       fail(error);
+      // Revert the controls to the saved truth; without this the
+      // custom picker stayed hidden under a "Custom" select.
+      if (snapshot) render(snapshot, true);
     }
   };
   for (const id of ["iso-tz-mode", "iso-tz-custom", "iso-lang-mode", "iso-lang-custom", "iso-geo", "iso-webrtc"]) {
@@ -1423,11 +1675,13 @@ function wireEvents() {
   document.addEventListener("keydown", async (event) => {
     const mod = event.ctrlKey || event.metaKey;
     const target = event.target as HTMLElement;
-    const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
-    if (modalOpen) return;
+    const typing = ["INPUT", "TEXTAREA"].includes(target.tagName);
+    // No shell shortcuts behind modal/tour/picker/lock: Ctrl+1 used
+    // to switch accounts while the app was locked.
+    if (overlayBlockingShortcuts()) return;
     // Account switching from the shell (inside the account page the
     // init script signals the same switch; see isolation.rs).
-    if (mod && !typing && /^[1-9]$/.test(event.key) && snapshot) {
+    if (mod && /^[1-9]$/.test(event.key) && snapshot) {
       const account = snapshot.accounts[Number(event.key) - 1];
       if (account) {
         event.preventDefault();
@@ -1448,19 +1702,19 @@ function wireEvents() {
     if ((mod && (event.key === "r" || event.key === "R")) || event.key === "F5") {
       event.preventDefault();
       try { await invoke("nav_action", { action: "reload" }); } catch (error) { fail(error); }
-    } else if (event.altKey && event.key === "ArrowLeft") {
+    } else if (event.altKey && !typing && event.key === "ArrowLeft") {
       event.preventDefault();
       try { await invoke("nav_action", { action: "back" }); } catch (error) { fail(error); }
-    } else if (event.altKey && event.key === "ArrowRight") {
+    } else if (event.altKey && !typing && event.key === "ArrowRight") {
       event.preventDefault();
       try { await invoke("nav_action", { action: "forward" }); } catch (error) { fail(error); }
-    } else if (mod && !typing && (event.key === "+" || event.key === "=")) {
+    } else if (mod && (event.key === "+" || event.key === "=")) {
       event.preventDefault();
       applyZoom((snapshot?.zoom ?? 1) + 0.1);
-    } else if (mod && !typing && event.key === "-") {
+    } else if (mod && event.key === "-") {
       event.preventDefault();
       applyZoom((snapshot?.zoom ?? 1) - 0.1);
-    } else if (mod && !typing && event.key === "0") {
+    } else if (mod && event.key === "0") {
       event.preventDefault();
       applyZoom(1);
     }
@@ -1484,14 +1738,14 @@ function wireEvents() {
       });
     } catch (error) {
       fail(error);
-      if (snapshot) render(snapshot);
+      if (snapshot) render(snapshot, true);
     }
   };
   for (const id of ["set-check-updates", "set-close-tray", "set-hotkey", "set-auto-lock"]) {
     $(id).addEventListener("change", applyAppSettings);
   }
 
-  $("download-dir-pick").addEventListener("click", async () => {
+  busyClick("download-dir-pick", async () => {
     try {
       const path = await invoke<string | null>("pick_download_dir");
       if (path) await invoke("set_download_dir", { path });
@@ -1499,7 +1753,7 @@ function wireEvents() {
       fail(error);
     }
   });
-  $("download-dir-default").addEventListener("click", async () => {
+  busyClick("download-dir-default", async () => {
     try {
       await invoke("set_download_dir", { path: null });
     } catch (error) {
@@ -1514,12 +1768,13 @@ function wireEvents() {
       });
     } catch (error) {
       fail(error);
+      if (snapshot) render(snapshot, true);
     }
   };
   $("set-notifications").addEventListener("change", applyNotificationSettings);
   $("set-notification-sound").addEventListener("change", applyNotificationSettings);
 
-  $("clean-up").addEventListener("click", async () => {
+  busyClick("clean-up", async () => {
     try {
       const report = await invoke<{
         beforeMb: number | null;
@@ -1543,7 +1798,7 @@ function wireEvents() {
     }
   });
 
-  $("leak-test").addEventListener("click", async () => {
+  busyClick("leak-test", async () => {
     try {
       await invoke("open_leak_test");
     } catch (error) {
@@ -1602,7 +1857,7 @@ function wireEvents() {
       note.classList.remove("hidden");
     }
   };
-  $("check-update").addEventListener("click", async () => {
+  busyClick("check-update", async () => {
     try {
       const info = await invoke<{ latestVersion: string; releaseUrl: string } | null>(
         "check_update",
@@ -1624,16 +1879,14 @@ function wireEvents() {
     title: string,
     bodyHtml: string,
     okLabel: string,
-    onPassword: (password: string) => Promise<void>,
+    onPassword: (password: string) => Promise<void | boolean>,
   ) => {
     showModal({
       title,
       bodyHtml,
       input: { value: "", placeholder: t("password"), password: true },
       okLabel,
-      onOk: async (value) => {
-        await onPassword(value);
-      },
+      onOk: async (value) => onPassword(value),
     });
   };
 
@@ -1643,6 +1896,7 @@ function wireEvents() {
       `<p>${t("exportBackupBody")}</p>`,
       t("chooseFileExport"),
       async (password) => {
+        if (password.length < 8) throw t("backupPasswordShort");
         await invoke("export_backup", { password });
       },
     );
@@ -1653,6 +1907,7 @@ function wireEvents() {
       `<p>${t("importBackupBody")}</p>`,
       t("chooseFileImport"),
       async (password) => {
+        if (!password) throw t("passwordRequired");
         await invoke("import_backup", { password });
       },
     );
@@ -1666,9 +1921,10 @@ function wireEvents() {
         `<p>${t("setLockBody")}</p>`,
         t("saveLockPassword"),
         async (password) => {
+          if (!password) throw t("passwordRequired");
           if (password.length < 10 || /^\d+$/.test(password)) {
             const sure = window.confirm(t("weakSecretConfirm"));
-            if (!sure) return;
+            if (!sure) return false;
           }
           await invoke("set_lock_password", {
             newPassword: password,
@@ -1708,7 +1964,11 @@ function wireEvents() {
     }
   });
 
+  let unlocking = false;
   const tryUnlock = async () => {
+    if (unlocking) return;
+    unlocking = true;
+    $<HTMLButtonElement>("lock-unlock").disabled = true;
     const password = $<HTMLInputElement>("lock-password").value;
     try {
       await invoke("unlock_app", { password });
@@ -1719,6 +1979,9 @@ function wireEvents() {
       el.textContent = typeof error === "string" ? error : t("wrongPassword");
       el.classList.remove("hidden");
       $<HTMLInputElement>("lock-password").select();
+    } finally {
+      unlocking = false;
+      $<HTMLButtonElement>("lock-unlock").disabled = false;
     }
   };
   $("lock-unlock").addEventListener("click", tryUnlock);
@@ -1777,6 +2040,13 @@ function wireEvents() {
 }
 
 function renderMediaPermissions(snap: Snapshot) {
+  const sig = JSON.stringify([
+    uiLanguage(),
+    snap.mediaPermissions,
+    snap.accounts.map((a) => [a.id, a.name]),
+  ]);
+  if (sig === lastMediaSig) return;
+  lastMediaSig = sig;
   const box = $("media-permissions");
   if (snap.mediaPermissions.length === 0) {
     box.innerHTML = `<p class="note">${t("noMediaDecisions")}</p>`;
@@ -1819,8 +2089,21 @@ interface MediaPermissionRequest {
  * attempt is denied while this prompt asks. After allowing, the user
  * taps the mic again and the stored/once grant answers.
  */
+function flushPendingMedia() {
+  if (!pendingMediaRequest || overlayBlockingShortcuts()) return;
+  const request = pendingMediaRequest;
+  pendingMediaRequest = null;
+  promptMediaPermission(request);
+}
+
 function promptMediaPermission(request: MediaPermissionRequest) {
-  if (modalOpen) return;
+  if (overlayBlockingShortcuts()) {
+    // Queue it: dropping the prompt left the page waiting with no
+    // explanation, and showing it now would put the modal (z 50)
+    // under the tour/picker/lock overlays. Flushed when they close.
+    pendingMediaRequest = request;
+    return;
+  }
   const device = request.kind === "microphone" ? t("micShort") : t("cameraShort");
   const deviceName = request.kind === "microphone" ? t("microphone") : t("camera");
   const decide = async (decision: string) => {
@@ -1873,6 +2156,7 @@ const TOUR_STEPS: TourStep[] = [
     bodyKey: "tourAltBody",
     openDetails: "alt-box",
   },
+  { target: "#roomchat-card", titleKey: "tourRoomchatTitle", bodyKey: "tourRoomchatBody" },
   {
     target: "#privacy-box",
     titleKey: "tourPrivacyTitle",
@@ -1888,37 +2172,63 @@ const TOUR_STEPS: TourStep[] = [
   { target: null, titleKey: "tourFinishTitle", bodyKey: "tourFinishBody" },
 ];
 
+// Existing users updating see this once (see whatsnew.ts); new
+// users get Roomchat inside the regular tour instead.
+const WHATS_NEW_STEPS: TourStep[] = [
+  { target: null, titleKey: "whatsNewTitle", bodyKey: "whatsNewBody" },
+  { target: "#roomchat-card", titleKey: "tourRoomchatTitle", bodyKey: "tourRoomchatBody" },
+  { target: "#roomchat-card", titleKey: "whatsNewModesTitle", bodyKey: "whatsNewModesBody" },
+  { target: "#roomchat-card", titleKey: "whatsNewRelayTitle", bodyKey: "whatsNewRelayBody" },
+  { target: null, titleKey: "whatsNewFinishTitle", bodyKey: "whatsNewFinishBody" },
+];
+
+let tourMode: "regular" | "whatsnew" = "regular";
+function activeTourSteps(): TourStep[] {
+  return tourMode === "whatsnew" ? WHATS_NEW_STEPS : TOUR_STEPS;
+}
+
 let tourIndex = -1;
+// Details sections the tour opened, with their pre-tour state, so
+// finishing the tour does not leave the sidebar fully expanded.
+let tourOpenedDetails: Array<[string, boolean]> = [];
 
 function renderTourStep() {
-  const step = TOUR_STEPS[tourIndex];
+  const steps = activeTourSteps();
+  const step = steps[tourIndex];
   const spotlight = $("tour-spotlight");
   const card = $("tour-card");
   $("tour-title").textContent = t(step.titleKey);
   $("tour-body").textContent = t(step.bodyKey);
   $("tour-progress").textContent = t("tourStepOf", {
     n: tourIndex + 1,
-    total: TOUR_STEPS.length,
+    total: steps.length,
   });
-  $("tour-bar-fill").style.width = `${((tourIndex + 1) / TOUR_STEPS.length) * 100}%`;
-  $("tour-skip").textContent = t("tourSkip");
+  $("tour-bar-fill").style.width = `${((tourIndex + 1) / steps.length) * 100}%`;
+  $("tour-skip").textContent = t(tourMode === "whatsnew" ? "whatsNewSkip" : "tourSkip");
   $("tour-back").textContent = t("tourBack");
   $("tour-back").classList.toggle("hidden", tourIndex === 0);
   $("tour-next").textContent =
-    tourIndex === TOUR_STEPS.length - 1 ? t("tourDone") : t("tourNext");
+    tourIndex === steps.length - 1 ? t("tourDone") : t("tourNext");
 
   if (step.openDetails) {
-    $<HTMLDetailsElement>(step.openDetails).open = true;
+    const details = $<HTMLDetailsElement>(step.openDetails);
+    if (!tourOpenedDetails.some(([id]) => id === step.openDetails)) {
+      tourOpenedDetails.push([step.openDetails, details.open]);
+    }
+    details.open = true;
   }
   const target = step.target
     ? document.querySelector<HTMLElement>(step.target)
     : null;
   if (target) {
-    target.scrollIntoView({ block: "center", behavior: "smooth" });
+    // Instant scroll: smooth scrolling a long sidebar took longer
+    // than the positioning timer, so the spotlight landed on the
+    // wrong place.
+    target.scrollIntoView({ block: "center", behavior: "auto" });
   }
-  // Position after scroll settles; spotlight hugs the sidebar target
-  // (all tour targets live in the shell sidebar, never under the
-  // native account webview, which is hidden during the tour anyway).
+  // Spotlight hugs the sidebar target (all tour targets live in the
+  // shell sidebar, never under the native account webview, which is
+  // hidden during the tour anyway).
   window.setTimeout(() => {
     if (tourIndex < 0) return;
     if (target) {
@@ -1930,26 +2240,54 @@ function renderTourStep() {
       spotlight.style.width = `${rect.width + pad * 2}px`;
       spotlight.style.height = `${rect.height + pad * 2}px`;
       const cardWidth = Math.min(380, window.innerWidth - 32);
-      card.style.left = `${Math.min(rect.right + 24, window.innerWidth - cardWidth - 16)}px`;
+      card.style.left = `${Math.max(16, Math.min(rect.right + 24, window.innerWidth - cardWidth - 16))}px`;
       card.style.top = `${Math.max(16, Math.min(rect.top, window.innerHeight - card.offsetHeight - 16))}px`;
     } else {
       spotlight.style.display = "none";
       card.style.left = `${Math.max(16, (window.innerWidth - card.offsetWidth) / 2)}px`;
       card.style.top = `${Math.max(16, (window.innerHeight - card.offsetHeight) / 2)}px`;
     }
-  }, 260);
+  }, 50);
 }
 
 async function endTour() {
   tourIndex = -1;
   $("tour").classList.add("hidden");
   document.removeEventListener("keydown", tourKeys);
+  window.removeEventListener("resize", tourResize);
+  for (const [id, wasOpen] of tourOpenedDetails) {
+    $<HTMLDetailsElement>(id).open = wasOpen;
+  }
+  tourOpenedDetails = [];
+  syncOverlayInert();
   await setNativeViewsHiddenForModal(false);
+  flushPendingMedia();
   try {
-    render(await invoke<Snapshot>("complete_onboarding", { tourDone: true }));
+    if (tourMode === "whatsnew") {
+      // Skip and Done both land here: mark seen so it never shows
+      // again for this version. localStorage is a belt-and-braces
+      // copy in case the store write ever fails.
+      try {
+        localStorage.setItem("muse-deck.whatsNewSeen", WHATS_NEW_VERSION);
+      } catch { /* storage unavailable; the Rust store is primary */ }
+      render(
+        await invoke<Snapshot>("mark_whats_new_seen", { version: WHATS_NEW_VERSION }),
+      );
+    } else {
+      render(await invoke<Snapshot>("complete_onboarding", { tourDone: true }));
+      // The regular tour already covered the new features, so a
+      // new user must not get the What's-new tour on next launch.
+      try {
+        localStorage.setItem("muse-deck.whatsNewSeen", WHATS_NEW_VERSION);
+      } catch { /* see above */ }
+      render(
+        await invoke<Snapshot>("mark_whats_new_seen", { version: WHATS_NEW_VERSION }),
+      );
+    }
   } catch {
     // Tour state is best-effort; never trap the user in the tour.
   }
+  tourMode = "regular";
 }
 
 function tourKeys(event: KeyboardEvent) {
@@ -1959,18 +2297,30 @@ function tourKeys(event: KeyboardEvent) {
   if (event.key === "ArrowLeft") $("tour-back").click();
 }
 
-function startTour() {
+function tourResize() {
+  // Re-anchor spotlight/card after a window resize mid-tour.
+  if (tourIndex >= 0) renderTourStep();
+}
+
+function startTour(mode: "regular" | "whatsnew" = "regular") {
+  if (modalOpen || tourIndex >= 0) return;
+  if (!$("language-picker").classList.contains("hidden")) return;
+  if (!$("lock-screen").classList.contains("hidden")) return;
+  tourMode = mode;
   tourIndex = 0;
+  tourOpenedDetails = [];
   $("tour").classList.remove("hidden");
   void setNativeViewsHiddenForModal(true);
+  syncOverlayInert();
   document.addEventListener("keydown", tourKeys);
+  window.addEventListener("resize", tourResize);
   renderTourStep();
   $("tour-next").focus();
 }
 
 function wireOnboarding() {
   $("tour-next").addEventListener("click", () => {
-    if (tourIndex >= TOUR_STEPS.length - 1) {
+    if (tourIndex >= activeTourSteps().length - 1) {
       void endTour();
     } else {
       tourIndex += 1;
@@ -1984,7 +2334,7 @@ function wireOnboarding() {
     }
   });
   $("tour-skip").addEventListener("click", () => void endTour());
-  $("take-tour").addEventListener("click", startTour);
+  $("take-tour").addEventListener("click", () => startTour("regular"));
 
   const choose = async (language: UiLanguage) => {
     setUiLanguage(language);
@@ -1992,9 +2342,17 @@ function wireOnboarding() {
     try {
       render(await invoke<Snapshot>("set_ui_language", { language }));
     } catch (error) {
+      // Stay on the picker: starting the tour with an unsaved
+      // language meant it silently reverted on next launch.
       fail(error);
+      if (snapshot) {
+        setUiLanguage(snapshotLanguage(snapshot));
+        render(snapshot, true);
+      }
+      return;
     }
     $("language-picker").classList.add("hidden");
+    syncOverlayInert();
     startTour();
   };
   $("pick-en").addEventListener("click", () => void choose("en"));
@@ -2013,6 +2371,10 @@ function wireOnboarding() {
       }
     } catch (error) {
       fail(error);
+      if (snapshot) {
+        setUiLanguage(snapshotLanguage(snapshot));
+        render(snapshot, true);
+      }
     }
   });
 }
@@ -2028,6 +2390,7 @@ async function main() {
   });
   wireEvents();
   wireOnboarding();
+  initRoomchat(toast);
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
   await listen<string>("toast", (event) => toast(event.payload));
   await listen<MediaPermissionRequest>("media-permission-request", (event) =>
@@ -2059,7 +2422,34 @@ async function main() {
     // that language. Existing users updating never see this.
     void setNativeViewsHiddenForModal(true);
     $("language-picker").classList.remove("hidden");
+    syncOverlayInert();
     (uiLanguage() === "id" ? $("pick-id") : $("pick-en")).focus();
+  } else if (
+    shouldShowWhatsNew({
+      needsOnboarding: initial.needsOnboarding,
+      seenVersion:
+        initial.whatsNewSeenVersion ??
+        (() => {
+          try {
+            return localStorage.getItem("muse-deck.whatsNewSeen");
+          } catch {
+            return null;
+          }
+        })(),
+    })
+  ) {
+    // Existing user updating to a release with new features: the
+    // What's-new tour, once. Wait out the lock screen / any modal
+    // instead of stacking overlays; Skip marks it seen forever.
+    const tryShow = () => {
+      if (tourIndex >= 0) return;
+      if (!$("lock-screen").classList.contains("hidden") || modalOpen) {
+        window.setTimeout(tryShow, 1000);
+        return;
+      }
+      startTour("whatsnew");
+    };
+    window.setTimeout(tryShow, 800);
   } else if (!initial.uiLanguage && !initial.tourDone) {
     // Existing user, first launch with these features: one polite
     // pointer, no forced picker or tour.

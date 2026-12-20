@@ -59,7 +59,47 @@ fn valid_cookie_name(name: &str) -> bool {
 
 fn allowed_domain(domain: &str) -> bool {
     let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    domain == "muse.ai" || domain.ends_with(".muse.ai")
+    // Labels must be plain hostname labels: a stored/backup cookie
+    // must not smuggle spaces or controls into the cookie jar.
+    let labels_ok = domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    labels_ok && (domain == "muse.ai" || domain.ends_with(".muse.ai"))
+}
+
+/// Validate cookies read back from storage (vault / backup import)
+/// before injection. Parse-time checks alone are not enough: a
+/// crafted backup could otherwise plant a cookie for any domain
+/// into an account profile, bypassing the muse.ai-only rule.
+pub fn validate_stored(cookies: &[StoredCookie]) -> Result<(), String> {
+    if cookies.is_empty() || cookies.len() > 64 {
+        return Err("The stored cookie list is not usable. Remove it and import again.".into());
+    }
+    for cookie in cookies {
+        let value_ok = !cookie.value.is_empty()
+            && cookie.value.len() <= 8192
+            && !cookie.value.chars().any(|c| c.is_control() || c == ';');
+        let path_ok = cookie.path.starts_with('/')
+            && cookie.path.len() <= 1024
+            && !cookie
+                .path
+                .chars()
+                .any(|c| c.is_control() || c == ';' || c == ' ');
+        if !valid_cookie_name(&cookie.name)
+            || !value_ok
+            || !path_ok
+            || !allowed_domain(&cookie.domain)
+        {
+            return Err(
+                "A stored cookie is not a valid muse.ai cookie. Remove it and import again.".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Parse a pasted cookie export. Two shapes are accepted:
@@ -162,6 +202,20 @@ pub fn parse_cookie_paste(text: &str, lang: &str) -> Result<Vec<StoredCookie>, S
             });
         }
     }
+    if validate_stored(&cookies).is_err() && !cookies.is_empty() {
+        return Err(err(
+            lang,
+            "One of those cookies does not look right. Check the paste and try again.",
+            "Salah satu cookie itu sepertinya salah. Cek tempelannya lalu coba lagi.",
+        ));
+    }
+    if !cookies.is_empty() && validate_stored(&cookies).is_err() {
+        return Err(err(
+            lang,
+            "One of those cookies does not look right. Check the paste and try again.",
+            "Salah satu cookie itu sepertinya salah. Cek tempelannya lalu coba lagi.",
+        ));
+    }
     if cookies.is_empty() || cookies.len() > 64 {
         return Err(err(
             lang,
@@ -194,6 +248,36 @@ mod tests {
         let foreign = r#"[{"name":"session","value":"abc","domain":".example.com"}]"#;
         assert!(parse_cookie_paste(foreign, "en").is_err());
         assert!(parse_cookie_paste(foreign, "id").is_err());
+    }
+
+    #[test]
+    fn stored_cookies_are_revalidated_before_injection() {
+        // A crafted backup/vault entry must not plant foreign or
+        // malformed cookies, bypassing the parse-time guard.
+        let foreign = vec![StoredCookie {
+            name: "session".into(),
+            value: "abc".into(),
+            domain: "google.com".into(),
+            path: "/".into(),
+        }];
+        assert!(validate_stored(&foreign).is_err());
+        let smuggled = vec![StoredCookie {
+            name: "session".into(),
+            value: "abc; Domain=evil.example".into(),
+            domain: "muse.ai".into(),
+            path: "/".into(),
+        }];
+        assert!(validate_stored(&smuggled).is_err());
+        let good = vec![StoredCookie {
+            name: "session".into(),
+            value: "abc123".into(),
+            domain: "muse.ai".into(),
+            path: "/".into(),
+        }];
+        assert!(validate_stored(&good).is_ok());
+        // JSON paste with a semicolon value is refused at parse too.
+        let paste = r#"[{"name":"session","value":"a;b","domain":".muse.ai","path":"/"}]"#;
+        assert!(parse_cookie_paste(paste, "en").is_err());
     }
 
     #[test]

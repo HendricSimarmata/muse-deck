@@ -1,0 +1,24 @@
+# Muse Deck Roomchat relay — one command:
+#   docker compose up -d --build
+# Then put HTTPS in front of it (Caddy/nginx/Traefik or a tunnel) and
+# paste the https:// address into Muse Deck -> Roomchat -> Advanced.
+# See ../README.md for the honest cost/deploy notes.
+services:
+  roomchat-relay:
+    build: .
+    container_name: muse-deck-roomchat-relay
+    restart: unless-stopped
+    ports:
+      # Localhost only by default: your HTTPS reverse proxy talks to
+      # this port. Change to "8787:8787" only on a trusted LAN.
+      - "127.0.0.1:8787:8787"
+    environment:
+      ROOMCHAT_TRUST_PROXY: "1"
+    volumes:
+      - roomchat-data:/data
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+volumes:
+  roomchat-data:

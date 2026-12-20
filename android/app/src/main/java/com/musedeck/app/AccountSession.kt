@@ -173,7 +173,16 @@ fun safeDownloadFileName(raw: String?): String {
         .replace(Regex("[\\u0000-\\u001f\\u007f/:*?\"<>|]"), "_")
         .trim()
         .trim('.')
-        .take(120)
         .trim()
-    return cleaned.ifEmpty { "download" }
+    if (cleaned.length <= 120) return cleaned.ifEmpty { "download" }
+    // Nama panjang dipotong di batang, ekstensi dipertahankan:
+    // memotong membabi buta membuang ".png" dan file mendarat
+    // tanpa ekstensi. Pasangan surrogate tidak dibelah.
+    val (stem, ext) = splitDownloadName(cleaned)
+    val suffix = ext?.let { ".$it" } ?: ""
+    var cut = stem.take(120 - suffix.length).trimEnd()
+    if (cut.isNotEmpty() && cut.last().isHighSurrogate()) {
+        cut = cut.dropLast(1)
+    }
+    return (cut + suffix).ifEmpty { "download" }
 }

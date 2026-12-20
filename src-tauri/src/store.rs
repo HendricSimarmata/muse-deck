@@ -155,6 +155,12 @@ pub struct State {
     /// on a fresh install; afterwards it is menu-only.
     #[serde(default)]
     pub tour_done: bool,
+    /// Version whose "What's new" tour the user already dismissed
+    /// (e.g. "0.4.0"). None in state files from before the feature:
+    /// an existing user updating sees the tour once, then this is
+    /// set and it never shows again for that version.
+    #[serde(default)]
+    pub whats_new_seen_version: Option<String>,
     /// First-run onboarding (language picker -> tour) state.
     /// `Some(false)` only on a fresh install that has not finished
     /// onboarding; `None` in state files written before v0.1.7 means
@@ -215,6 +221,7 @@ impl Default for State {
             media_permissions: Vec::new(),
             ui_language: None,
             tour_done: false,
+            whats_new_seen_version: None,
             onboarded: None,
             alt_profiles: Vec::new(),
             skipped_update_version: None,
@@ -234,6 +241,30 @@ struct VaultFile {
     encrypted: bool,
     /// profile id -> sealed conf text; plus "__manual_proxy_password".
     entries: BTreeMap<String, String>,
+}
+
+/// One safe path component for an account id. Ids are UUIDs the app
+/// generated, but state can also arrive via backup import: an id
+/// like "../../Documents" must never turn delete/clear-profile
+/// into a recursive delete outside the profiles folder. Unsafe ids
+/// map to a stable hashed folder instead.
+pub fn safe_id_component(id: &str) -> String {
+    if !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        id.to_string()
+    } else {
+        // FNV-1a, same as the config-hash helper: naming only.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in id.bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("invalid-{hash:016x}")
+    }
 }
 
 const ENC_PREFIX: &str = "enc1:";
@@ -266,12 +297,51 @@ pub struct Store {
 }
 
 fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    use std::io::Write;
+    // Unique tmp name + create_new: the old fixed "<name>.tmp" was
+    // a predictable path a pre-planted symlink could redirect
+    // (vault contents included), and write-then-chmod left a window
+    // with default permissions. fsync before rename so a crash
+    // cannot leave a renamed-but-empty state/vault file.
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "state".to_string());
+    let mut tmp = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let candidate = dir.join(format!(".{stem}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(opened) => {
+                tmp = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (Some(tmp), Some(mut file)) = (tmp, file) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a temporary file",
+        ));
+    };
+    let write_result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -281,8 +351,13 @@ fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
             // once instead of silently keeping the old state.
             if path.exists() {
                 let _ = std::fs::remove_file(path);
-                std::fs::rename(&tmp, path)
+                let result = std::fs::rename(&tmp, path);
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                result
             } else {
+                let _ = std::fs::remove_file(&tmp);
                 Err(first)
             }
         }
@@ -319,9 +394,12 @@ fn load_json<T: serde::de::DeserializeOwned + Default>(
         // save overwrite the user's real profiles/accounts.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => T::default(),
         Err(e) => {
+            // Move the unreadable file aside too: starting from
+            // defaults means the next save would otherwise overwrite
+            // the user's real data in place, warning notwithstanding.
+            backup_corrupt(path);
             warnings.push(format!(
-                "{} could not be read ({e}); starting from defaults. \
-                 Your previous data was left untouched on disk.",
+                "{} could not be read ({e}); it was backed up and the app is starting from defaults.",
                 path.file_name().unwrap_or_default().to_string_lossy()
             ));
             T::default()
@@ -483,8 +561,24 @@ impl Store {
             None => format!("{PLAIN_PREFIX}{plaintext}"),
         };
         self.vault.version = 2;
-        self.vault.entries.insert(key.to_string(), stored);
-        self.save_vault()
+        // Roll back the in-memory change when the save fails, so a
+        // later unrelated save cannot persist a change the caller
+        // was told had failed.
+        let previous = self.vault.entries.insert(key.to_string(), stored);
+        match self.save_vault() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                match previous {
+                    Some(value) => {
+                        self.vault.entries.insert(key.to_string(), value);
+                    }
+                    None => {
+                        self.vault.entries.remove(key);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     fn decode_entry(&self, stored: &str) -> Result<String, String> {
@@ -536,8 +630,16 @@ impl Store {
     }
 
     pub fn vault_remove(&mut self, key: &str) -> Result<(), String> {
-        self.vault.entries.remove(key);
-        self.save_vault()
+        let previous = self.vault.entries.remove(key);
+        match self.save_vault() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Some(value) = previous {
+                    self.vault.entries.insert(key.to_string(), value);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// All vault entries decrypted, for encrypted-backup export.
@@ -562,11 +664,27 @@ impl Store {
         &mut self,
         entries: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), String> {
-        self.vault.entries.clear();
+        // Build the sealed replacement first, then swap + save
+        // once. The old clear-then-put-each version saved after
+        // every entry, so a failure mid-import left a half-replaced
+        // vault on disk under the old state.
+        let mut sealed = std::collections::BTreeMap::new();
         for (key, value) in entries {
-            self.vault_put(key, value)?;
+            let stored = match &self.vault_key {
+                Some(k) => format!("{ENC_PREFIX}{}", seal(k, value)?),
+                None => format!("{PLAIN_PREFIX}{value}"),
+            };
+            sealed.insert(key.clone(), stored);
         }
-        self.save_vault()
+        let previous = std::mem::replace(&mut self.vault.entries, sealed);
+        self.vault.version = 2;
+        match self.save_vault() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.vault.entries = previous;
+                Err(e)
+            }
+        }
     }
 
     /// Wipe state + vault back to defaults (forgot-lock-password
@@ -581,7 +699,9 @@ impl Store {
     /// Directory holding one account's browser profile on Linux
     /// (Windows/macOS use profile identifiers instead).
     pub fn account_data_dir(&self, account_id: &str) -> PathBuf {
-        self.dir.join("profiles").join(account_id)
+        self.dir
+            .join("profiles")
+            .join(safe_id_component(account_id))
     }
 
     pub fn runtime_dir(&self) -> PathBuf {
@@ -609,6 +729,46 @@ mod tests {
         let wrong = [8u8; 32];
         assert!(unseal(&wrong, &sealed).is_err());
         assert!(unseal(&key, "not-base64!!").is_err());
+    }
+
+    #[test]
+    fn account_data_dir_cannot_escape_profiles_folder() {
+        let store = Store::load(
+            std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4())),
+        );
+        let normal = store.account_data_dir("11111111-1111-4111-8111-111111111111");
+        assert!(normal.ends_with("11111111-1111-4111-8111-111111111111"));
+        for evil in ["../../Documents", "..\\..\\Windows", "/etc", "a/b", ""] {
+            let dir = store.account_data_dir(evil);
+            assert_eq!(
+                dir.parent().unwrap().file_name().unwrap(),
+                "profiles",
+                "{evil:?} escaped: {dir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_tmp() {
+        let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        atomic_write(&path, "one").unwrap();
+        atomic_write(&path, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -679,6 +839,9 @@ mod tests {
         assert_eq!(store.state.onboarded, None);
         assert_eq!(store.state.ui_language, None);
         assert!(!store.state.tour_done);
+        // No What's-new marker in a pre-v0.4.0 state file: the shell
+        // shows the What's-new tour once after updating.
+        assert_eq!(store.state.whats_new_seen_version, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

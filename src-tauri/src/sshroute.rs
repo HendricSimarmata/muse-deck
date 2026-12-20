@@ -156,11 +156,17 @@ pub struct SshTunnel {
     pub socks_port: u16,
     alive: Arc<AtomicBool>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    session: Arc<russh::client::Handle<HostKeyHandler>>,
 }
 
 impl SshTunnel {
     pub fn process_exited(&self) -> bool {
-        !self.alive.load(Ordering::SeqCst)
+        // The listener task alone cannot tell a dead SSH session
+        // from a live one (it keeps accepting and failing channel
+        // opens), so ask the session itself. Without this a dropped
+        // session left the route "Connected" but dead forever: the
+        // monitor saw no process exit and no pong to cross-check.
+        !self.alive.load(Ordering::SeqCst) || self.session.is_closed()
     }
 
     pub fn stop(&mut self) {
@@ -208,6 +214,20 @@ impl russh::client::Handler for HostKeyHandler {
     }
 }
 
+fn ssh_client_config() -> russh::client::Config {
+    russh::client::Config {
+        // Keepalives keep an idle-but-healthy session (user reading
+        // a page for minutes) from being reaped by the inactivity
+        // timeout, and surface a silently dead peer within ~90 s.
+        // The old config had the 120 s inactivity timeout with no
+        // keepalive: every idle SSH route died after two minutes.
+        inactivity_timeout: Some(std::time::Duration::from_secs(120)),
+        keepalive_interval: Some(std::time::Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..Default::default()
+    }
+}
+
 /// Connect, authenticate, and start the SOCKS5 listener. Runs on the
 /// Tauri async runtime; the caller blocks on the returned future via
 /// `tauri::async_runtime::block_on`. On success returns the tunnel
@@ -228,10 +248,7 @@ pub async fn connect_ssh(
         observed: observed.clone(),
         rejected_changed: rejected_changed.clone(),
     };
-    let config = Arc::new(russh::client::Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(120)),
-        ..Default::default()
-    });
+    let config = Arc::new(ssh_client_config());
     let connect = russh::client::connect(config, (host, port), handler);
     let mut session = match tokio::time::timeout(std::time::Duration::from_secs(20), connect).await
     {
@@ -274,70 +291,93 @@ pub async fn connect_ssh(
         .clone()
         .unwrap_or_else(|| "unknown".to_string());
 
-    let auth_ok = if secret.uses_key() {
+    // Decode the key first (sync, with its own error message), then
+    // authenticate under a deadline: a server that stalls mid-auth
+    // used to hold the route lock (and every queued route change)
+    // forever.
+    let key_pair = if secret.uses_key() {
         let key_text = secret.key_text.clone().unwrap_or_default();
         let passphrase = secret.key_passphrase.as_deref().filter(|p| !p.is_empty());
-        let key_pair =
-            russh::keys::decode_secret_key(&key_text, passphrase).map_err(|_| {
-                err(
-                    lang,
-                    "That private key file could not be read. Pick the OpenSSH private key (not the .pub file), and check its passphrase if it has one.",
-                    "File private key itu tidak bisa dibaca. Pilih private key OpenSSH (bukan file .pub), dan cek passphrase-nya kalau ada.",
-                )
-            })?;
-        let hash = session
-            .best_supported_rsa_hash()
-            .await
-            .ok()
-            .flatten()
-            .flatten();
-        session
-            .authenticate_publickey(
-                username,
-                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash),
+        Some(russh::keys::decode_secret_key(&key_text, passphrase).map_err(|_| {
+            err(
+                lang,
+                "That private key file could not be read. Pick the OpenSSH private key (not the .pub file), and check its passphrase if it has one.",
+                "File private key itu tidak bisa dibaca. Pilih private key OpenSSH (bukan file .pub), dan cek passphrase-nya kalau ada.",
             )
-            .await
-            .map(|result| result.success())
-            .unwrap_or(false)
+        })?)
     } else {
-        let password = secret.password.clone().unwrap_or_default();
-        let mut ok = session
-            .authenticate_password(username, password.clone())
-            .await
-            .map(|result| result.success())
-            .unwrap_or(false);
-        if !ok {
-            // Many VPS images only offer keyboard-interactive; answer
-            // its single prompt with the same password.
-            if let Ok(mut prompt) = session
-                .authenticate_keyboard_interactive_start(username, None::<String>)
+        None
+    };
+    let auth_future = async {
+        if let Some(key_pair) = key_pair {
+            let hash = session
+                .best_supported_rsa_hash()
                 .await
-            {
-                loop {
-                    match prompt {
-                        russh::client::KeyboardInteractiveAuthResponse::Success => {
-                            ok = true;
-                            break;
-                        }
-                        russh::client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
-                        russh::client::KeyboardInteractiveAuthResponse::InfoRequest {
-                            prompts,
-                            ..
-                        } => {
-                            let answers = vec![password.clone(); prompts.len()];
-                            match session
-                                .authenticate_keyboard_interactive_respond(answers)
-                                .await
-                            {
-                                Ok(next) => prompt = next,
-                                Err(_) => break,
+                .ok()
+                .flatten()
+                .flatten();
+            session
+                .authenticate_publickey(
+                    username,
+                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash),
+                )
+                .await
+                .map(|result| result.success())
+                .unwrap_or(false)
+        } else {
+            let password = secret.password.clone().unwrap_or_default();
+            let mut ok = session
+                .authenticate_password(username, password.clone())
+                .await
+                .map(|result| result.success())
+                .unwrap_or(false);
+            if !ok {
+                // Many VPS images only offer keyboard-interactive; answer
+                // its single prompt with the same password.
+                if let Ok(mut prompt) = session
+                    .authenticate_keyboard_interactive_start(username, None::<String>)
+                    .await
+                {
+                    // Cap prompt rounds: a hostile/broken server must
+                    // not loop InfoRequest forever, harvesting the
+                    // password answer each round.
+                    for _round in 0..8 {
+                        match prompt {
+                            russh::client::KeyboardInteractiveAuthResponse::Success => {
+                                ok = true;
+                                break;
+                            }
+                            russh::client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                            russh::client::KeyboardInteractiveAuthResponse::InfoRequest {
+                                prompts,
+                                ..
+                            } => {
+                                let answers = vec![password.clone(); prompts.len()];
+                                match session
+                                    .authenticate_keyboard_interactive_respond(answers)
+                                    .await
+                                {
+                                    Ok(next) => prompt = next,
+                                    Err(_) => break,
+                                }
                             }
                         }
                     }
                 }
             }
+            ok
         }
-        ok
+    };
+    let auth_ok = match tokio::time::timeout(std::time::Duration::from_secs(30), auth_future).await
+    {
+        Ok(ok) => ok,
+        Err(_) => {
+            return Err(err(
+                lang,
+                "SSH login timed out. Check the username and password/key for this VPS.",
+                "Login SSH kehabisan waktu. Cek username dan password/key untuk VPS ini.",
+            ));
+        }
     };
     if !auth_ok {
         return Err(err(
@@ -352,7 +392,8 @@ pub async fn connect_ssh(
         .map_err(|e| format!("Could not open the local SSH proxy port: {e}"))?;
     let alive = Arc::new(AtomicBool::new(true));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let session = Arc::new(tokio::sync::Mutex::new(session));
+    let session = Arc::new(session);
+    let session_for_tunnel = session.clone();
     let alive_task = alive.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -372,7 +413,6 @@ pub async fn connect_ssh(
             }
         }
         alive_task.store(false, Ordering::SeqCst);
-        let session = session.lock().await;
         let _ = session
             .disconnect(russh::Disconnect::ByApplication, "", "English")
             .await;
@@ -382,6 +422,7 @@ pub async fn connect_ssh(
             socks_port,
             alive,
             shutdown: shutdown_tx,
+            session: session_for_tunnel,
         },
         fingerprint,
     ))
@@ -390,13 +431,18 @@ pub async fn connect_ssh(
 async fn serve_socks(
     mut stream: tokio::net::TcpStream,
     peer: std::net::SocketAddr,
-    session: Arc<tokio::sync::Mutex<russh::client::Handle<HostKeyHandler>>>,
+    session: Arc<russh::client::Handle<HostKeyHandler>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Greeting: VER NMETHODS METHODS... — we only offer no-auth; the
     // listener is loopback-only and the forwarder is its only client.
     let mut greeting = [0u8; 2];
-    stream.read_exact(&mut greeting).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        stream.read_exact(&mut greeting),
+    )
+    .await
+    .map_err(|_| "socks greeting timeout")??;
     if greeting[0] != 5 {
         return Ok(());
     }
@@ -428,20 +474,23 @@ async fn serve_socks(
         stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Ok(());
     };
-    let channel = {
-        let session = session.lock().await;
-        session
-            .channel_open_direct_tcpip(
-                host,
-                u32::from(port),
-                peer.ip().to_string(),
-                u32::from(peer.port()),
-            )
-            .await
-    };
+    // No lock around channel open: Handle takes &self, and the old
+    // Mutex serialized every SOCKS connection behind the slowest
+    // channel open (head-of-line blocking for the whole route).
+    // A bounded wait keeps a dead session from hanging the client.
+    let channel = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session.channel_open_direct_tcpip(
+            host,
+            u32::from(port),
+            peer.ip().to_string(),
+            u32::from(peer.port()),
+        ),
+    )
+    .await;
     let channel = match channel {
-        Ok(channel) => channel,
-        Err(_) => {
+        Ok(Ok(channel)) => channel,
+        _ => {
             // Connection refused by the far side.
             stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             return Ok(());
@@ -456,6 +505,18 @@ async fn serve_socks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_config_keeps_idle_session_alive() {
+        // Regression: inactivity timeout without keepalive killed
+        // every idle SSH route after 120 s.
+        let config = ssh_client_config();
+        assert!(config.keepalive_interval.is_some());
+        assert!(
+            config.keepalive_interval.unwrap() < config.inactivity_timeout.unwrap(),
+            "keepalive must fire before the inactivity reaper"
+        );
+    }
 
     #[test]
     fn field_validation() {

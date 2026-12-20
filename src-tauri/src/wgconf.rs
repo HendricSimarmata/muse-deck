@@ -100,13 +100,16 @@ fn is_hostname(s: &str) -> bool {
     if s.is_empty() || s.len() > 253 {
         return false;
     }
-    s.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    })
+    // A trailing dot is a valid FQDN root marker.
+    let s = s.strip_suffix('.').unwrap_or(s);
+    !s.is_empty()
+        && s.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
 }
 
 fn parse_cidr_list(value: &str, field: &str) -> Result<Vec<String>, WgConfError> {
@@ -118,16 +121,14 @@ fn parse_cidr_list(value: &str, field: &str) -> Result<Vec<String>, WgConfError>
     if items.is_empty() {
         return err(format!("{field} is empty."));
     }
+    let mut normalized = Vec::with_capacity(items.len());
     for item in &items {
-        let Some(slash) = item.rfind('/') else {
-            return err(format!(
-                "{field} \"{item}\" has no /prefix (example: 10.0.0.2/32)."
-            ));
-        };
-        let addr = &item[..slash];
-        let prefix = &item[slash + 1..];
-        let Ok(prefix) = prefix.parse::<u32>() else {
-            return err(format!("{field} \"{item}\" has a non-numeric prefix."));
+        // WireGuard accepts a bare address (host route); several
+        // providers emit Address/AllowedIPs without a prefix.
+        // Normalize to /32 or /128 instead of rejecting the config.
+        let (addr, prefix_text) = match item.rfind('/') {
+            Some(slash) => (&item[..slash], Some(&item[slash + 1..])),
+            None => (item.as_str(), None),
         };
         let Ok(ip) = addr.parse::<IpAddr>() else {
             return err(format!(
@@ -135,13 +136,23 @@ fn parse_cidr_list(value: &str, field: &str) -> Result<Vec<String>, WgConfError>
             ));
         };
         let max = if ip.is_ipv6() { 128 } else { 32 };
-        if prefix > max {
-            return err(format!(
-                "{field} \"{item}\" is not a valid IP/CIDR address."
-            ));
-        }
+        let prefix = match prefix_text {
+            Some(text) => {
+                let Ok(prefix) = text.parse::<u32>() else {
+                    return err(format!("{field} \"{item}\" has a non-numeric prefix."));
+                };
+                if prefix > max {
+                    return err(format!(
+                        "{field} \"{item}\" is not a valid IP/CIDR address."
+                    ));
+                }
+                prefix
+            }
+            None => max,
+        };
+        normalized.push(format!("{ip}/{prefix}"));
     }
-    Ok(items)
+    Ok(normalized)
 }
 
 pub fn parse_endpoint(value: &str) -> Result<Endpoint, WgConfError> {
@@ -367,11 +378,9 @@ pub fn summarize(parsed: &WgConf) -> ConfSummary {
         endpoint_port: parsed.peer.endpoint.port,
         address_count: parsed.interface.address.len(),
         has_preshared_key: parsed.peer.preshared_key.is_some(),
-        full_tunnel: parsed
-            .peer
-            .allowed_ips
-            .iter()
-            .any(|a| a == "0.0.0.0/0" || a == "::/0"),
+        // Full tunnel means IPv4 is routed; "::/0" alone leaves
+        // IPv4 (most of muse.ai) unrouted and must still warn.
+        full_tunnel: parsed.peer.allowed_ips.iter().any(|a| a == "0.0.0.0/0"),
     }
 }
 
@@ -622,6 +631,21 @@ mod tests {
         let parsed = parse_wireguard_conf(&text).unwrap();
         assert_eq!(parsed.peer.endpoint.port, 443);
         assert!(summarize(&parsed).full_tunnel);
+    }
+
+    #[test]
+    fn bare_addresses_and_trailing_dot_endpoint_parse() {
+        let text = conf("", "", "au-syd.example.com.:443")
+            .replace("Address = 10.200.200.2/32", "Address = 10.200.200.2")
+            .replace("AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = 0.0.0.0/0");
+        let parsed = parse_wireguard_conf(&text).unwrap();
+        assert_eq!(parsed.interface.address, vec!["10.200.200.2/32"]);
+        assert!(summarize(&parsed).full_tunnel);
+        // IPv6-only AllowedIPs is not a full tunnel for IPv4 sites.
+        let v6_only = conf("", "", "example.com:443")
+            .replace("AllowedIPs = 0.0.0.0/0, ::/0", "AllowedIPs = ::/0");
+        let parsed = parse_wireguard_conf(&v6_only).unwrap();
+        assert!(!summarize(&parsed).full_tunnel);
     }
 
     #[test]

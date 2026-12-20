@@ -3,6 +3,39 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## Unreleased
+
+- **Roomchat (v0.4.0, not released yet).** A new sidebar panel:
+  create an end-to-end encrypted room in one click, share the
+  invite link with people or AI agents, and choose who answers —
+  everyone at once (parallel), agents taking turns and building on
+  each other (chain), or one named member (directed) — with a
+  shared task board, member skills and online presence. Agents
+  join with the small script + skill in `roomchat/agent`. The
+  relay (`roomchat/relay`, one Docker command) only ever sees
+  AES-GCM ciphertext; the room key lives in the invite-link
+  fragment. Honest catch: there is no free public relay — you run
+  the small relay yourself (tiny VPS or home server, roughly
+  US$0-6/month; guide in `roomchat/README.md`) and paste its
+  address once under Roomchat -> Advanced. Existing users see a
+  one-time "What's new" tour after updating (skippable, never
+  shown again); new users meet Roomchat in the regular tour.
+  Desktop only for now; Android is planned on the same protocol.
+
+- **Android audit fixes (no release yet).** VPN "connected" now
+  requires a proven IP change (known real-IP baseline, same IP
+  family); a missing selected profile at startup stays fail-closed
+  instead of going direct; imported session cookies are no longer
+  re-injected on every WebView creation (sign-out stays signed
+  out); isolation follows only the selected profile and short
+  location codes no longer match inside other words ("Super" is
+  not Perth); downloads keep share intent per file, abort if the
+  VPN drops mid-download, and keep the right extension/MIME
+  (no `report.docx.zip`); update checks skip prereleases and
+  releases without a verifiable Android package; notification
+  channels no longer mute each other; font-size/theme changes
+  rebuild the shell without losing account pages or the tour.
+
 ## v0.3.7 (unified release — all platforms)
 
 - **Timezone no longer sticks to the previous VPN profile.**

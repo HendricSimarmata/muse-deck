@@ -58,7 +58,10 @@ fn probe_with_timeouts(
     let mut last_error = String::new();
     for endpoint in probe_endpoints() {
         match agent.get(&endpoint).call() {
-            Ok(response) => match response.into_string() {
+            // Bounded read: an echo endpoint (or a redirect target)
+            // must not be able to stream an unbounded body into
+            // memory; a real IP answer is a few dozen bytes.
+            Ok(response) => match read_capped(response, 1024) {
                 Ok(body) => {
                     let ip = body.trim().to_string();
                     if ip.parse::<IpAddr>().is_ok() {
@@ -75,6 +78,17 @@ fn probe_with_timeouts(
     Err(format!("Could not check the public IP ({last_error})."))
 }
 
+fn read_capped(response: ureq::Response, cap: u64) -> Result<String, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    response
+        .into_reader()
+        .take(cap)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
 /// Approximate location of an exit IP, looked up through the same
 /// proxy so the lookup itself cannot reveal a different route.
 /// Best-effort: `None` renders as "unknown" on the leak page.
@@ -86,12 +100,11 @@ pub fn probe_location(proxy_url: &str, ip: &str) -> Option<String> {
         .proxy(proxy)
         .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)")
         .build();
-    let body = agent
-        .get(&format!("https://ipwho.is/{ip}"))
-        .call()
-        .ok()?
-        .into_string()
-        .ok()?;
+    let body = read_capped(
+        agent.get(&format!("https://ipwho.is/{ip}")).call().ok()?,
+        64 * 1024,
+    )
+    .ok()?;
     let value: serde_json::Value = serde_json::from_str(&body).ok()?;
     let parts: Vec<&str> = ["city", "region", "country"]
         .iter()

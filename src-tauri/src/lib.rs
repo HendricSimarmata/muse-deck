@@ -205,6 +205,7 @@ struct Snapshot {
     media_permissions: Vec<media::MediaPermission>,
     ui_language: Option<String>,
     tour_done: bool,
+    whats_new_seen_version: Option<String>,
     needs_onboarding: bool,
     alt_profiles: Vec<AltProfileMeta>,
     skipped_update_version: Option<String>,
@@ -231,10 +232,20 @@ fn current_effective(store: &Store) -> isolation::EffectiveIsolation {
 /// account's microphone/camera decision state for muse.ai.
 fn current_effective_for(store: &Store, account_id: &str) -> isolation::EffectiveIsolation {
     let mut eff = current_effective(store);
-    eff.microphone =
-        media::script_state(&store.state.media_permissions, account_id, "microphone").to_string();
-    eff.camera =
-        media::script_state(&store.state.media_permissions, account_id, "camera").to_string();
+    eff.microphone = media::script_state(
+        &store.state.media_permissions,
+        account_id,
+        "microphone",
+        test_home_active(),
+    )
+    .to_string();
+    eff.camera = media::script_state(
+        &store.state.media_permissions,
+        account_id,
+        "camera",
+        test_home_active(),
+    )
+    .to_string();
     eff
 }
 
@@ -303,6 +314,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         media_permissions: store.state.media_permissions.clone(),
         ui_language: store.state.ui_language.clone(),
         tour_done: store.state.tour_done,
+        whats_new_seen_version: store.state.whats_new_seen_version.clone(),
         needs_onboarding: store.fresh_install || store.state.onboarded == Some(false),
         alt_profiles: store.state.alt_profiles.clone(),
         skipped_update_version: store.state.skipped_update_version.clone(),
@@ -433,6 +445,29 @@ fn navigation_allowed(url: &Url) -> bool {
     ALLOWED
         .iter()
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// A page worth remembering as the account's last_url and reopening
+/// on wake/restart: muse.ai itself (or the loopback smoke home).
+/// Identity-provider URLs must never be persisted here — they carry
+/// OAuth query parameters into state.json and reopening one on
+/// restart lands on a stale sign-in page instead of Muse. The leak
+/// page is excluded for the same reopen reason.
+fn is_account_page_url(url: &Url) -> bool {
+    if test_home_active()
+        && url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
+    {
+        return true;
+    }
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .map(|host| {
+                let host = host.to_ascii_lowercase();
+                host == "muse.ai" || host.ends_with(".muse.ai")
+            })
+            .unwrap_or(false)
 }
 
 fn account_label(account_id: &str) -> String {
@@ -625,6 +660,13 @@ fn handle_download_event(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
 /// forwarder's upstream instead of recreating webviews (recreating with
 /// a different proxy is what made WebView2 fail with 0x8007139F).
 fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), String> {
+    // Sleeping accounts have no webview by design. Callers that mean
+    // to wake one clear the flag first (switch_account); incidental
+    // callers (clear data, cookie import, nav) must not silently
+    // resurrect a slept account and its renderer memory.
+    if account.sleeping {
+        return Ok(());
+    }
     let state = app.state::<AppState>();
     let window = app
         .get_window("main")
@@ -637,7 +679,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .last_url
         .as_deref()
         .and_then(|u| Url::parse(u).ok())
-        .filter(navigation_allowed)
+        .filter(is_account_page_url)
         .unwrap_or_else(|| Url::parse(&home_url()).unwrap());
 
     let account_id = account.id.clone();
@@ -678,6 +720,14 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             // (Ctrl+1..9 / Ctrl+Tab inside the page): intercept,
             // deny the navigation, switch in the shell instead.
             if let Some(target) = url.path().strip_prefix("/__muse-deck-switch/") {
+                // Only the exact signals the init script sends; any
+                // other path under the prefix is not a switch.
+                if !matches!(
+                    target,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "prev" | "next"
+                ) {
+                    return false;
+                }
                 let target = target.to_string();
                 let app_switch = app_nav.clone();
                 tauri::async_runtime::spawn(async move {
@@ -870,17 +920,22 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     drop(store);
                     let _ = webview.eval(isolation::reassert_script(&eff));
                 }
-                let url = payload.url().to_string();
-                let state = app_load.state::<AppState>();
-                let mut store = state.store.lock().unwrap();
-                if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id)
-                {
-                    if account.last_url.as_deref() != Some(url.as_str()) {
-                        account.last_url = Some(url);
-                        let _ = store.save_state();
+                // Only muse.ai pages become last_url (see
+                // is_account_page_url): auth-provider URLs carry
+                // OAuth parameters and must not persist or reopen.
+                if is_account_page_url(payload.url()) {
+                    let url = payload.url().to_string();
+                    let state = app_load.state::<AppState>();
+                    let mut store = state.store.lock().unwrap();
+                    if let Some(account) =
+                        store.state.accounts.iter_mut().find(|a| a.id == account_id)
+                    {
+                        if account.last_url.as_deref() != Some(url.as_str()) {
+                            account.last_url = Some(url);
+                            let _ = store.save_state();
+                        }
                     }
                 }
-                drop(store);
                 // Re-assert the live autofill value after every
                 // load: the init script's baked seed can be stale
                 // (webviews outlive e-mail changes), and this eval
@@ -904,13 +959,22 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     }
 
     let bounds = *state.bounds.lock().unwrap();
-    let webview = window
-        .add_child(
-            builder,
-            LogicalPosition::new(bounds.x, bounds.y),
-            LogicalSize::new(bounds.width, bounds.height),
-        )
-        .map_err(|e| format!("Could not create the account view: {e}"))?;
+    let webview = match window.add_child(
+        builder,
+        LogicalPosition::new(bounds.x, bounds.y),
+        LogicalSize::new(bounds.width, bounds.height),
+    ) {
+        Ok(webview) => webview,
+        Err(e) => {
+            // Concurrent creators (switch + route-apply ensure) can
+            // both pass the existence check; the loser must not
+            // report failure for a webview that now exists.
+            if app.get_webview(&label).is_some() {
+                return Ok(());
+            }
+            return Err(format!("Could not create the account view: {e}"));
+        }
+    };
 
     let _ = webview.set_zoom(zoom.clamp(0.5, 1.5));
     let active_id = {
@@ -962,7 +1026,7 @@ fn hide_account_webviews(app: &AppHandle) {
     for account in &accounts {
         if let Some(webview) = app.get_webview(&account_label(&account.id)) {
             if let Ok(url) = webview.url() {
-                if navigation_allowed(&url) {
+                if is_account_page_url(&url) {
                     let state = app.state::<AppState>();
                     let mut store = state.store.lock().unwrap();
                     if let Some(stored) =
@@ -1135,10 +1199,13 @@ fn verify_local_socks_route(
 }
 
 fn ensure_direct_baseline(state: &AppState) {
-    if state.direct_ip.lock().unwrap().is_none() {
-        if let Ok(direct) = ip::probe_public_ip(None) {
-            *state.direct_ip.lock().unwrap() = Some(direct);
-        }
+    // Refresh on every connect, not just the first: the baseline is
+    // the leak reference, and a stale one (network changed, ISP
+    // rotated the address) makes a leaking route look "changed"
+    // forever. A failed refresh keeps the previous baseline rather
+    // than dropping to the weaker unknown-baseline path.
+    if let Ok(direct) = ip::probe_public_ip_quick(None) {
+        *state.direct_ip.lock().unwrap() = Some(direct);
     }
 }
 
@@ -1148,6 +1215,12 @@ fn ensure_direct_baseline(state: &AppState) {
 fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
     let state = app.state::<AppState>();
     let superseded = |state: &AppState| state.generation.load(Ordering::SeqCst) != generation;
+    if superseded(&state) {
+        // A newer request is already queued: do not persist this
+        // stale preference, flip the phase, or touch the forwarder.
+        // (A crash here used to restore the superseded route.)
+        return;
+    }
 
     // Persist the desired route first: a restart must restore (and block
     // on) the same route instead of silently going direct.
@@ -1230,11 +1303,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 let parsed = wgconf::parse_wireguard_conf(&conf_text).map_err(|e| e.0)?;
 
                 // Baseline direct IP before the tunnel exists.
-                if state.direct_ip.lock().unwrap().is_none() {
-                    if let Ok(direct) = ip::probe_public_ip(None) {
-                        *state.direct_ip.lock().unwrap() = Some(direct);
-                    }
-                }
+                ensure_direct_baseline(&state);
                 if superseded(&state) {
                     return Err("__superseded__".to_string());
                 }
@@ -1291,11 +1360,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 if let Some(mut tunnel) = state.engine.lock().unwrap().take() {
                     tunnel.stop();
                 }
-                if state.direct_ip.lock().unwrap().is_none() {
-                    if let Ok(direct) = ip::probe_public_ip(None) {
-                        *state.direct_ip.lock().unwrap() = Some(direct);
-                    }
-                }
+                ensure_direct_baseline(&state);
                 let password = {
                     let store = state.store.lock().unwrap();
                     match store.vault_get(MANUAL_PASSWORD_KEY) {
@@ -1322,7 +1387,15 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                         percent_encode(&password)
                     )
                 };
-                let proxy_url = format!("{scheme}://{auth}{host}:{port}");
+                // IPv6 literals need brackets in a URL but not when
+                // dialing; validation allows the bare form.
+                let bare_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+                let url_host = if bare_host.contains(':') {
+                    format!("[{bare_host}]")
+                } else {
+                    bare_host.to_string()
+                };
+                let proxy_url = format!("{scheme}://{auth}{url_host}:{port}");
                 let route_ip = ip::probe_public_ip(Some(&proxy_url))
                     .map_err(|e| format!("The manual proxy did not answer. {e}"))?;
                 let direct_ip = state.direct_ip.lock().unwrap().clone();
@@ -1333,14 +1406,14 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 }
                 let upstream = if proxy_type == "http" {
                     Upstream::Http {
-                        host: host.clone(),
+                        host: bare_host.to_string(),
                         port: *port,
                         username: username.clone(),
                         password: password.clone(),
                     }
                 } else {
                     Upstream::Socks5 {
-                        host: host.clone(),
+                        host: bare_host.to_string(),
                         port: *port,
                         username: username.clone(),
                         password: password.clone(),
@@ -1558,6 +1631,16 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
         Err(message) => {
             state.forwarder.set_mode(Upstream::Blocked);
             hide_account_webviews(app);
+            // A failed auto-reconnect attempt is not the end of the
+            // budget: schedule the next attempt (capped) instead of
+            // landing in Failed after "attempt 1 of 3".
+            if was_reconnecting
+                && !pref.is_direct()
+                && !*state.locked.lock().unwrap()
+                && schedule_auto_reconnect(app, &pref, &message)
+            {
+                return;
+            }
             set_phase(app, Event::Failed);
             set_message(app, Some(message));
             emit_state(app);
@@ -1581,6 +1664,19 @@ fn percent_encode(s: &str) -> String {
 fn request_route(app: AppHandle, pref: RoutePref) {
     let state = app.state::<AppState>();
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // Fail closed immediately, not when the queued apply eventually
+    // runs: apply_route is serialized behind any in-flight attempt
+    // (tunnel start + probes can take tens of seconds), and until
+    // now pages kept loading on the old route after the user had
+    // already switched profile/route or deleted the active one.
+    if pref.is_direct() {
+        set_phase(&app, Event::BeginDirect);
+    } else {
+        set_phase(&app, Event::BeginConnect);
+    }
+    state.forwarder.set_mode(Upstream::Blocked);
+    hide_account_webviews(&app);
+    emit_state(&app);
     let lock = state.route_lock.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock.lock().unwrap();
@@ -1603,9 +1699,9 @@ async fn set_route(app: AppHandle, pref: RoutePref) -> Result<Snapshot, String> 
             return Err("Enter the proxy host and port first.".to_string());
         }
         if host.len() > 253
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+            || !host.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')
+            })
         {
             return Err(
                 "That proxy host does not look valid. Enter a hostname or IP address without spaces or a scheme."
@@ -1633,15 +1729,20 @@ async fn retry_route(app: AppHandle) -> Result<Snapshot, String> {
 
 #[tauri::command]
 async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
-    let (phase, proxy) = {
+    let (phase, proxy, generation) = {
         let state = app.state::<AppState>();
         let phase = state.machine.lock().unwrap().phase;
         let proxy = state.forwarder.proxy_url();
-        (phase, proxy)
+        (phase, proxy, state.generation.load(Ordering::SeqCst))
     };
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_clone.state::<AppState>();
+        // A route change during the probe makes the result stale:
+        // writing it would show the old route's IP as current.
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
         match phase {
             Phase::Connected => {
                 if let Ok(ip) = ip::probe_public_ip(Some(proxy.as_str())) {
@@ -1656,7 +1757,9 @@ async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
             }
             _ => {}
         }
-        emit_state(&app_clone);
+        if state.generation.load(Ordering::SeqCst) == generation {
+            emit_state(&app_clone);
+        }
     });
     Ok(snapshot(&app))
 }
@@ -1843,9 +1946,14 @@ async fn clean_up(app: AppHandle) -> Result<CleanupReport, String> {
     show_active_account_webview(&app);
     emit_state(&app);
     // Give the OS a moment to reclaim renderer processes before
-    // measuring, or the after number is meaningless.
-    std::thread::sleep(std::time::Duration::from_millis(900));
-    let after = memory::process_tree_rss_bytes();
+    // measuring, or the after number is meaningless. (Off the
+    // async executor: a blocking sleep here stalls other commands.)
+    let after = tauri::async_runtime::spawn_blocking(|| {
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        memory::process_tree_rss_bytes()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(CleanupReport {
         before_mb: before.map(|b| b / (1024 * 1024)),
         after_mb: after.map(|b| b / (1024 * 1024)),
@@ -2528,6 +2636,9 @@ fn apply_cookies_to_webview(
     account_id: &str,
     cookies: &[cookie::StoredCookie],
 ) -> Result<(), String> {
+    // Re-validate at injection time: stored cookies can arrive via
+    // backup import, bypassing the paste parser's muse.ai guard.
+    cookie::validate_stored(cookies)?;
     let webview = app.get_webview(&account_label(account_id)).ok_or_else(|| {
         "That account view is not ready yet. Open the account once, then try again.".to_string()
     })?;
@@ -2745,6 +2856,23 @@ async fn set_theme(app: AppHandle, theme: String) -> Result<Snapshot, String> {
 /// window edge, clipping the Muse composer. Clamping in Rust makes
 /// both impossible regardless of what the frontend measured.
 fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: f64) -> Bounds {
+    // Non-finite input (a frontend measuring bug) must not poison
+    // the stored bounds with NaN for every later show/create.
+    let finite = |value: f64, fallback: f64| {
+        if value.is_finite() {
+            value
+        } else {
+            fallback
+        }
+    };
+    let (x, y, width, height) = (
+        finite(x, SIDEBAR_WIDTH),
+        finite(y, TOPBAR_HEIGHT),
+        finite(width, 960.0),
+        finite(height, 747.0),
+    );
+    let inner_w = finite(inner_w, 1280.0);
+    let inner_h = finite(inner_h, 800.0);
     let x = x.clamp(SIDEBAR_WIDTH, (inner_w - 50.0).max(SIDEBAR_WIDTH));
     let y = y.clamp(TOPBAR_HEIGHT, (inner_h - 50.0).max(TOPBAR_HEIGHT));
     Bounds {
@@ -2778,6 +2906,28 @@ async fn complete_onboarding(app: AppHandle, tour_done: bool) -> Result<Snapshot
     store.save_state()?;
     drop(store);
     emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Record that the "What's new" tour for `version` was dismissed
+/// (Skip or Done), so it never shows again for that version. Only
+/// plain dotted versions are accepted; anything else is ignored
+/// rather than stored.
+#[tauri::command]
+async fn mark_whats_new_seen(app: AppHandle, version: String) -> Result<Snapshot, String> {
+    let valid = !version.is_empty()
+        && version.len() <= 16
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.whats_new_seen_version = Some(version);
+        store.save_state()?;
+        drop(store);
+        emit_state(&app);
+    }
     Ok(snapshot(&app))
 }
 
@@ -2820,7 +2970,8 @@ async fn set_view_bounds(
 async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
     let (active_account, traffic_allowed) = {
         let state = app.state::<AppState>();
-        let traffic_allowed = state.machine.lock().unwrap().traffic_allowed();
+        let traffic_allowed =
+            state.machine.lock().unwrap().traffic_allowed() && !*state.locked.lock().unwrap();
         let store = state.store.lock().unwrap();
         let active = store
             .state
@@ -3058,7 +3209,9 @@ fn lock_app(app: &AppHandle) {
     let state = app.state::<AppState>();
     let enabled = {
         let store = state.store.lock().unwrap();
-        store.state.lock_enabled
+        // Enabled without a hash (damaged/imported state) can never
+        // be unlocked; do not strand the app in that state.
+        store.state.lock_enabled && store.state.lock_hash.is_some()
     };
     if !enabled {
         return;
@@ -3131,6 +3284,7 @@ async fn set_lock_password(
             return Err("Current lock password is wrong.".to_string());
         }
     }
+    let disabling = new_password.is_none();
     match new_password {
         Some(password) => {
             store.state.lock_hash = Some(lock::hash_password(&password)?);
@@ -3143,14 +3297,48 @@ async fn set_lock_password(
         }
     }
     store.save_state()?;
+    let pref = store.state.route.clone();
     drop(store);
+    if disabling && *state.locked.lock().unwrap() {
+        // Disabling required the current password above, so it is
+        // an authenticated unlock too. Without this the app stayed
+        // locked with no hash left to verify against — permanently.
+        *state.locked.lock().unwrap() = false;
+        *state.last_activity.lock().unwrap() = std::time::Instant::now();
+        emit_state(&app);
+        request_route(app.clone(), pref);
+        return Ok(snapshot(&app));
+    }
     emit_state(&app);
     Ok(snapshot(&app))
 }
 
 #[tauri::command]
 async fn unlock_app(app: AppHandle, password: String) -> Result<Snapshot, String> {
+    // One unlock attempt at a time: concurrent calls used to all
+    // pass the lockout check before any of them recorded a failure,
+    // defeating the escalating delay (and stacking Argon2 work).
+    static UNLOCK_IN_PROGRESS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if UNLOCK_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("An unlock attempt is already in progress. Wait a moment.".to_string());
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            UNLOCK_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = Guard;
+
     let state = app.state::<AppState>();
+    if !*state.locked.lock().unwrap() {
+        // Already unlocked (double submit): do not churn the route.
+        return Ok(snapshot(&app));
+    }
     if let Some(until) = *state.lockout_until.lock().unwrap() {
         if std::time::Instant::now() < until {
             let secs = until.duration_since(std::time::Instant::now()).as_secs() + 1;
@@ -3163,7 +3351,13 @@ async fn unlock_app(app: AppHandle, password: String) -> Result<Snapshot, String
         let store = state.store.lock().unwrap();
         store.state.lock_hash.clone().unwrap_or_default()
     };
-    if !lock::verify_password(&password, &hash) {
+    // Argon2 is deliberately expensive; keep it off the async
+    // executor threads.
+    let verified =
+        tauri::async_runtime::spawn_blocking(move || lock::verify_password(&password, &hash))
+            .await
+            .map_err(|e| e.to_string())?;
+    if !verified {
         let attempts = {
             let mut guard = state.lock_attempts.lock().unwrap();
             *guard += 1;
@@ -3251,8 +3445,9 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
         store.save_state()?;
     }
     *app.state::<AppState>().locked.lock().unwrap() = false;
-    let _ = ensure_account_webviews(&app);
     emit_state(&app);
+    // apply_route creates the fresh account webview once Direct is
+    // in place; creating it here would load through the old route.
     request_route(app.clone(), RoutePref::Direct);
     Ok(snapshot(&app))
 }
@@ -3263,9 +3458,28 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
 /// replaced (the helper relaunches Muse Deck afterwards).
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Result<(), String> {
-    let package = tauri::async_runtime::spawn_blocking(update::download_verified_update)
-        .await
-        .map_err(|e| e.to_string())??;
+    // One install at a time: concurrent clicks used to race two
+    // downloads into the same temp file and launch two installers.
+    static INSTALL_IN_PROGRESS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if INSTALL_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("An update install is already in progress.".to_string());
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            INSTALL_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = Guard;
+    let package = tauri::async_runtime::spawn_blocking(|| {
+        update::download_verified_update(env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     update::launch_installer(&package)?;
     app.exit(0);
     Ok(())
@@ -3352,7 +3566,13 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
             .cloned()
     };
     if let Some(account) = account {
-        create_account_webview(&app, &account)?;
+        if account.sleeping {
+            // The leak test runs in the active account page; wake
+            // it explicitly instead of failing on a missing webview.
+            switch_account(app.clone(), account.id.clone()).await?;
+        } else {
+            create_account_webview(&app, &account)?;
+        }
     }
     show_active_account_webview(&app);
     let url = format!(
@@ -3480,9 +3700,15 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
     let Some(path) = path else {
         return Err("Import cancelled.".to_string());
     };
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 16 * 1024 * 1024 {
+            return Err("That file is too large to be a Muse Deck backup.".to_string());
+        }
+    }
     let text =
         std::fs::read_to_string(&path).map_err(|e| format!("Could not read that file: {e}"))?;
-    let payload = backup::decrypt_backup(&text, &password)?;
+    let mut payload = backup::decrypt_backup(&text, &password)?;
+    backup::validate_payload(&mut payload)?;
     // Validate every profile config before touching current data.
     for profile in &payload.state.profiles {
         let Some(conf) = payload.vault_entries.get(&profile.id) else {
@@ -3550,12 +3776,15 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
             }
         }
     }
-    let _ = ensure_account_webviews(&app);
     emit_state(&app);
     toast(
         &app,
         "Backup imported. Muse sign-in sessions are not part of a backup, so sign in again on each account.",
     );
+    // Route first (request_route blocks immediately and apply_route
+    // creates webviews only after verification): creating account
+    // webviews before this used to load them on the *previous*
+    // route, e.g. direct, while the imported route was a VPN.
     request_route(app.clone(), imported_route);
     Ok(snapshot(&app))
 }
@@ -3618,12 +3847,14 @@ fn handle_route_drop(app: &AppHandle, reason: &str) {
         let store = state.store.lock().unwrap();
         store.state.route.clone()
     };
-    let attempt = {
-        let mut attempts = state.reconnect_attempts.lock().unwrap();
-        *attempts += 1;
-        *attempts
-    };
-    if pref.is_direct() || attempt > MAX_AUTO_RECONNECTS {
+    if pref.is_direct() {
+        // The user already switched to Direct while the monitor was
+        // probing; a stale drop must not strand the app in Failed
+        // with a direct preference. Re-apply Direct instead.
+        request_route(app.clone(), pref);
+        return;
+    }
+    if !schedule_auto_reconnect(app, &pref, reason) {
         set_phase(app, Event::Failed);
         set_message(
             app,
@@ -3632,7 +3863,22 @@ fn handle_route_drop(app: &AppHandle, reason: &str) {
             )),
         );
         emit_state(app);
-        return;
+    }
+}
+
+/// Schedule the next automatic reconnect attempt with backoff.
+/// Returns false when the attempt budget is spent (caller lands in
+/// Failed). Used both when a live route drops and when a reconnect
+/// attempt itself fails, so the budget means total attempts.
+fn schedule_auto_reconnect(app: &AppHandle, pref: &RoutePref, reason: &str) -> bool {
+    let state = app.state::<AppState>();
+    let attempt = {
+        let mut attempts = state.reconnect_attempts.lock().unwrap();
+        *attempts += 1;
+        *attempts
+    };
+    if pref.is_direct() || attempt > MAX_AUTO_RECONNECTS {
+        return false;
     }
     set_phase(app, Event::BeginConnect);
     set_message(
@@ -3643,6 +3889,7 @@ fn handle_route_drop(app: &AppHandle, reason: &str) {
     );
     emit_state(app);
     let app_clone = app.clone();
+    let pref = pref.clone();
     std::thread::spawn(move || {
         // Backoff: 2s, 4s, 8s. If the user picked another route in
         // the meantime, their choice wins and this attempt dies.
@@ -3657,6 +3904,7 @@ fn handle_route_drop(app: &AppHandle, reason: &str) {
             request_route(app_clone, pref);
         }
     });
+    true
 }
 
 fn monitor_loop(app: AppHandle) {
@@ -3736,7 +3984,11 @@ fn monitor_loop(app: AppHandle) {
                     let proxy = state.forwarder.proxy_url();
                     let direct_ip = state.direct_ip.lock().unwrap().clone();
                     match ip::probe_public_ip_quick(Some(proxy.as_str())) {
-                        Ok(ip) if direct_ip.as_deref() != Some(ip.as_str()) => {
+                        Ok(ip)
+                            if !direct_ip
+                                .as_deref()
+                                .is_some_and(|direct| route::same_ip(direct, &ip)) =>
+                        {
                             // TCP through the tunnel works; only
                             // ICMP is being dropped. Stay connected.
                             *state.public_ip.lock().unwrap() = Some(ip);
@@ -3769,7 +4021,10 @@ fn monitor_loop(app: AppHandle) {
                     let direct_ip = state.direct_ip.lock().unwrap().clone();
                     let outcome = match ip::probe_public_ip_quick(Some(proxy.as_str())) {
                         Ok(ip) => {
-                            if direct_ip.as_deref() == Some(ip.as_str()) {
+                            if direct_ip
+                                .as_deref()
+                                .is_some_and(|direct| route::same_ip(direct, &ip))
+                            {
                                 ProbeOutcome::Direct
                             } else {
                                 *state.public_ip.lock().unwrap() = Some(ip);
@@ -3792,7 +4047,11 @@ fn monitor_loop(app: AppHandle) {
                                 // Confirm immediately with a second
                                 // probe before believing a leak.
                                 match ip::probe_public_ip_quick(Some(proxy.as_str())) {
-                                    Ok(ip) if direct_ip.as_deref() == Some(ip.as_str()) => {
+                                    Ok(ip)
+                                        if direct_ip
+                                            .as_deref()
+                                            .is_some_and(|direct| route::same_ip(direct, &ip)) =>
+                                    {
                                         if reverify.observe(ProbeOutcome::Direct)
                                             == HealthAction::Drop
                                         {
@@ -3826,7 +4085,15 @@ fn monitor_loop(app: AppHandle) {
                                         Some(engine) => {
                                             engine.process_exited() || !engine.pong_ready()
                                         }
-                                        None => true,
+                                        // Manual proxy: no engine to
+                                        // interrogate, and failed echo
+                                        // probes alone are not proof
+                                        // the proxy died (traffic fails
+                                        // closed at the proxy itself).
+                                        // Treating it as dead dropped
+                                        // healthy manual routes whenever
+                                        // echo services hiccuped 3x.
+                                        None => false,
                                     }
                                 };
                                 if tunnel_dead {
@@ -3851,7 +4118,7 @@ fn monitor_loop(app: AppHandle) {
                 if let Some(active_id) = active_id {
                     if let Some(webview) = app.get_webview(&account_label(&active_id)) {
                         if let Ok(url) = webview.url() {
-                            if navigation_allowed(&url) {
+                            if is_account_page_url(&url) {
                                 let url = url.to_string();
                                 let mut changed = false;
                                 {
@@ -3967,7 +4234,7 @@ pub fn run() {
                 let _ = store.save_state();
             }
             let initial_route = store.state.route.clone();
-            let start_locked = store.state.lock_enabled;
+            let start_locked = store.state.lock_enabled && store.state.lock_hash.is_some();
             let initial_hotkey = store.state.hotkey.clone();
             // The forwarder starts Blocked; the restored route must be
             // verified before any account traffic flows.
@@ -4208,6 +4475,7 @@ pub fn run() {
             set_theme,
             set_ui_language,
             complete_onboarding,
+            mark_whats_new_seen,
             set_view_bounds,
             nav_action,
             set_isolation,
@@ -4271,6 +4539,27 @@ mod tests {
         let b = clamp_bounds(320.0, 53.0, 580.0, 547.0, 900.0, 600.0);
         assert_eq!(b.x + b.width, 900.0);
         assert_eq!(b.y + b.height, 600.0);
+    }
+
+    #[test]
+    fn bounds_survive_non_finite_input() {
+        let b = clamp_bounds(f64::NAN, f64::INFINITY, f64::NAN, -1.0, 1280.0, 800.0);
+        assert!(b.x.is_finite() && b.y.is_finite());
+        assert!(b.width.is_finite() && b.height.is_finite());
+        assert!(b.x >= SIDEBAR_WIDTH && b.y >= TOPBAR_HEIGHT);
+    }
+
+    #[test]
+    fn account_page_url_excludes_auth_and_leak_pages() {
+        assert!(is_account_page_url(
+            &Url::parse("https://muse.ai/chat/1").unwrap()
+        ));
+        assert!(!is_account_page_url(
+            &Url::parse("https://accounts.google.com/o/oauth2?code=secret").unwrap()
+        ));
+        assert!(!is_account_page_url(
+            &Url::parse("http://127.0.0.1:1234/leak?directIp=1.2.3.4").unwrap()
+        ));
     }
 
     #[test]

@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="updates" path="updates/" />
+    <!-- Download legacy (Android 8/9) di folder eksternal aplikasi:
+         dibagikan/dibuka lewat FileProvider, bukan file://. -->
+    <external-files-path name="legacy-downloads" path="Download/" />
 </paths>

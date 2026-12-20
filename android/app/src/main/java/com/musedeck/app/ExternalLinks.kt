@@ -30,7 +30,9 @@ object ExternalLinks {
 
     fun isInAppHost(host: String?): Boolean {
         if (host == null) return false
-        val h = host.lowercase()
+        // "muse.ai." (titik akar FQDN) adalah host yang sama; tanpa
+        // ini tautan internal terlempar ke browser sistem.
+        val h = host.lowercase().trimEnd('.')
         return IN_APP_HOSTS.any { h == it || h.endsWith(".$it") }
     }
 
@@ -41,7 +43,8 @@ object ExternalLinks {
         } catch (e: Exception) {
             return null
         }
-        if (uri.scheme != "http" && uri.scheme != "https") return null
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return null
         if (isInAppHost(uri.host)) return null
         if (uri.host == null) return null
         return raw
@@ -74,7 +77,7 @@ object ExternalLinks {
     try {
       var u = new URL(raw, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      var host = u.hostname.toLowerCase();
+      var host = u.hostname.toLowerCase().replace(/\.+$/, '');
       for (var i = 0; i < IN_APP.length; i++) {
         if (host === IN_APP[i] || host.endsWith('.' + IN_APP[i])) return null;
       }
@@ -85,11 +88,24 @@ object ExternalLinks {
     location.assign('/__muse-deck-external/' + encodeURIComponent(href));
   }
   document.addEventListener('click', function (event) {
+    // Klik biasa, Ctrl/Cmd-klik, dan Shift-klik sama-sama tautan
+    // keluar: jangan biarkan WebView membukanya di dalam akun.
     if (event.defaultPrevented || event.button !== 0) return;
     var node = event.target;
     while (node && node.tagName !== 'A') node = node.parentElement;
     if (!node || !node.href) return;
     if (node.hasAttribute('download')) return;
+    var href = isExternal(node.href);
+    if (!href) return;
+    event.preventDefault();
+    event.stopPropagation();
+    signal(href);
+  }, true);
+  document.addEventListener('auxclick', function (event) {
+    if (event.defaultPrevented || event.button !== 1) return;
+    var node = event.target;
+    while (node && node.tagName !== 'A') node = node.parentElement;
+    if (!node || !node.href || node.hasAttribute('download')) return;
     var href = isExternal(node.href);
     if (!href) return;
     event.preventDefault();

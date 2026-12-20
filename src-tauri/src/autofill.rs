@@ -44,6 +44,13 @@ pub fn init_script(email: Option<&str>, enabled: bool) -> String {
     format!(
         r#"(function(){{
   var email = {encoded};
+  // Host check FIRST: account webviews also load identity-provider
+  // pages (Google/Facebook/Apple/Microsoft) in the same profile,
+  // and the stored e-mail must never be seeded into those origins'
+  // localStorage, where their scripts could read it.
+  var host = location.hostname;
+  if (!(host === 'muse.ai' || host.endsWith('.muse.ai') ||
+        host === '127.0.0.1' || host === 'localhost')) return;
   // The baked-in value can be stale (the webview outlives e-mail
   // changes): localStorage, updated live by update_script, wins.
   // Only seed it when absent so a deleted e-mail stays deleted.
@@ -52,9 +59,6 @@ pub fn init_script(email: Option<&str>, enabled: bool) -> String {
       localStorage.setItem('__museDeckEmail', email);
     }}
   }} catch (e) {{}}
-  var host = location.hostname;
-  if (!(host === 'muse.ai' || host.endsWith('.muse.ai') ||
-        host === '127.0.0.1' || host === 'localhost')) return;
   var tries = 0;
   function fill() {{
     tries += 1;
@@ -92,8 +96,15 @@ pub fn update_script(email: Option<&str>, enabled: bool) -> String {
     // path), then run the same fill logic as the init script.
     let value = if enabled { email.unwrap_or("") } else { "" };
     let encoded = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    // Same host guard as the init script: refresh_autofill evals
+    // into whatever page the account currently shows, which may be
+    // an identity-provider origin that must not receive the e-mail.
     format!(
-        "try {{ localStorage.setItem('__museDeckEmail', {encoded}); }} catch (e) {{}}\n{}",
+        "try {{ var h = location.hostname; \
+         if (h === 'muse.ai' || h.endsWith('.muse.ai') || \
+             h === '127.0.0.1' || h === 'localhost') {{ \
+           localStorage.setItem('__museDeckEmail', {encoded}); \
+         }} }} catch (e) {{}}\n{}",
         init_script(email, enabled)
     )
 }
@@ -114,6 +125,21 @@ mod tests {
             update.contains("setItem('__museDeckEmail', \"\")"),
             "{update}"
         );
+    }
+
+    #[test]
+    fn host_check_runs_before_any_localstorage_write() {
+        // Regression: the seed used to run before the host check, so
+        // the account e-mail landed in Google/Facebook origins'
+        // localStorage during sign-in.
+        let script = init_script(Some("dre@example.com"), true);
+        let host_check = script.find("location.hostname").unwrap();
+        let first_write = script.find("localStorage.setItem").unwrap();
+        assert!(host_check < first_write, "{script}");
+        let update = update_script(Some("dre@example.com"), true);
+        let guard = update.find("h.endsWith('.muse.ai')").unwrap();
+        let write = update.find("localStorage.setItem").unwrap();
+        assert!(guard < write, "{update}");
     }
 
     #[test]

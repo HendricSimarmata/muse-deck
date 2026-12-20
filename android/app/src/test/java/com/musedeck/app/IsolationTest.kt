@@ -15,6 +15,10 @@ class IsolationTest {
         )
         assertEquals(
             "Asia/Singapore" to "en-SG",
+            detectLocation(null, "node-sg.example.com:443")
+        )
+        assertEquals(
+            "Asia/Singapore" to "en-SG",
             detectLocation("Singapore", null)
         )
     }
@@ -65,6 +69,29 @@ class IsolationTest {
         assertNull(effectiveIsolation(system, true, "SG", null).timeZone)
         assertEquals("UTC", sanitizeZone("'; alert(1); //"))
         assertEquals("en-US", sanitizeLanguage("x';evil"))
+    }
+
+    @Test
+    fun `token pendek di dalam kata lain bukan lokasi`() {
+        // "per" di Super/Personal, "sea" di Ocean, "den" di garden:
+        // bukan Perth/Los Angeles/Denver.
+        assertNull(detectLocation("Super VPN", null))
+        assertNull(detectLocation("Personal", null))
+        assertNull(detectLocation("Ocean", null))
+        assertNull(detectLocation("garden", null))
+        // Kode yang berdiri sendiri tetap terbaca.
+        assertEquals(
+            "Australia/Perth" to "en-AU",
+            detectLocation("PER - Perth node", null)
+        )
+        assertEquals(
+            "Australia/Sydney" to "en-AU",
+            detectLocation(null, "au-syd.example.com:443")
+        )
+        assertEquals(
+            "Asia/Singapore" to "en-SG",
+            detectLocation("SG - Laksa", "sin-170.example.com:443")
+        )
     }
 
     @Test

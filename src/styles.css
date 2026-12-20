@@ -497,3 +497,98 @@ details { margin-top: 10px; padding-top: 10px; }
 .account-list li.sleeping .avatar { filter: grayscale(1); }
 
 .note { overflow-wrap: anywhere; }
+
+/* ---------- audit: narrow window, long names, large text ---------- */
+/* Long unbroken text (account/profile names, IPv6, backend paths)
+   must wrap or ellipsize inside its card, never push buttons out. */
+.route-status, .route-ip, .route-message, #banner,
+#placeholder-title, #placeholder-text, #modal h3, #modal-body,
+#tour-title, #tour-body, .lock-card h2, .picker-card h2,
+.tidy-item strong, .alt-meta { overflow-wrap: anywhere; }
+.profile-list .p-name {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.profile-list li { min-width: 0; }
+.profile-list .mini-btn { flex: none; }
+.btn { max-width: 100%; overflow-wrap: anywhere; }
+.row-gap .btn { white-space: normal; }
+.modal-actions { flex-wrap: wrap; }
+.modal-actions .btn { flex: 1 1 auto; }
+.tour-actions { flex-wrap: wrap; }
+
+/* Topbar at the 900px minimum window: the URL pill and IP chip give
+   way (ellipsis) instead of pushing zoom/nav off the right edge. */
+#url-pill { min-width: 0; }
+.ip-chip {
+  flex: 0 1 auto; min-width: 0; max-width: 240px;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.nav-btns, .zoom-ctl { flex: none; }
+
+/* Dialogs on short windows / large text: same scrollable-flex +
+   margin:auto pattern as the modal (grid place-items:center clipped
+   the card top/bottom with body overflow hidden). */
+#lock-screen, #language-picker {
+  display: flex; overflow-y: auto; overscroll-behavior: contain;
+}
+.lock-card, .picker-card { margin: auto; max-width: calc(100vw - 32px); }
+#tour-card {
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto; overscroll-behavior: contain;
+}
+
+/* Toast: long errors wrap inside the sidebar instead of spilling
+   over the account pane; it still never blocks clicks. */
+#toast { overflow-wrap: anywhere; max-width: min(288px, calc(100vw - 32px)); }
+
+button:disabled, .btn:disabled, .mini-btn:disabled, .switch:disabled {
+  opacity: 0.45; cursor: default;
+}
+textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
+  outline: 3px solid rgba(0, 113, 227, 0.35);
+  outline-offset: 1px;
+}
+.account-list li:focus-visible {
+  outline: 3px solid rgba(0, 113, 227, 0.35);
+  outline-offset: -1px;
+}
+.switch-row label { cursor: pointer; min-width: 0; }
+.version-note {
+  background: none; border: none; padding: 4px 0; text-align: left;
+  font: inherit; cursor: pointer; align-self: flex-start;
+}
+
+/* ---------- Roomchat (v0.4.0) ---------- */
+.roomchat .note { margin-top: 6px; }
+.roomchat-members, .roomchat-tasks { list-style: none; margin-top: 4px; }
+.roomchat-members li {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 0; border-top: 1px solid var(--hairline); font-size: 13px;
+  min-width: 0;
+}
+.roomchat-members li.left { opacity: 0.5; }
+.roomchat-member-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.roomchat-member-meta { color: var(--ink-2); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.roomchat-tasks li { padding: 4px 0; font-size: 14px; }
+.roomchat-task { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; overflow-wrap: anywhere; }
+.roomchat-task input { margin-top: 3px; flex: none; width: 18px; height: 18px; }
+.roomchat-task.done span { text-decoration: line-through; color: var(--ink-2); }
+.roomchat-messages {
+  margin-top: 14px; max-height: 320px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 8px;
+  scrollbar-width: thin;
+}
+.roomchat-msg {
+  background: var(--fill); border-radius: 14px; padding: 8px 12px;
+  max-width: 92%; align-self: flex-start; overflow-wrap: anywhere;
+}
+.roomchat-msg.mine { background: rgba(0, 113, 227, 0.14); align-self: flex-end; }
+.roomchat-msg-head { font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.roomchat-msg-head span { font-weight: 400; }
+.roomchat-msg-body { font-size: 14px; white-space: pre-wrap; }
+.roomchat-inline { display: flex; gap: 8px; margin-top: 10px; }
+.roomchat-inline input { flex: 1; min-width: 0; }
+.roomchat-inline .btn { flex: none; }
+.btn.danger, .btn-ghost.danger { color: var(--danger); }

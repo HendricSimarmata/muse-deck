@@ -230,12 +230,21 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
     let (host, port) = split_host_port(host_port, lang)?;
     let params = query_params(query);
 
-    let encryption = param(&params, "encryption").unwrap_or("none");
+    let encryption = param(&params, "encryption")
+        .unwrap_or("none")
+        .to_ascii_lowercase();
     if encryption != "none" {
         return Err(unsupported(lang, "VLESS encryption other than \"none\""));
     }
-    let network = parse_network(param(&params, "type").unwrap_or("tcp"), lang)?;
-    let security = match param(&params, "security").unwrap_or("none") {
+    let network = parse_network(
+        &param(&params, "type").unwrap_or("tcp").to_ascii_lowercase(),
+        lang,
+    )?;
+    let security = match param(&params, "security")
+        .unwrap_or("none")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "tls" => "tls",
         "reality" => "reality",
         "none" | "" => "none",
@@ -248,7 +257,7 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
             &format!("REALITY over {}", network.to_uppercase()),
         ));
     }
-    let flow = param(&params, "flow").unwrap_or("").to_string();
+    let flow = param(&params, "flow").unwrap_or("").to_ascii_lowercase();
     if !flow.is_empty() && flow != "xtls-rprx-vision" {
         return Err(unsupported(lang, &format!("flow \"{flow}\"")));
     }
@@ -289,12 +298,21 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
             "Link REALITY ini kehilangan public key-nya (pbk). Salin ulang link utuhnya dari provider kamu.",
         ));
     }
-    let header_type = match param(&params, "headertype").unwrap_or("none") {
+    let header_type = match param(&params, "headertype")
+        .unwrap_or("none")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "none" | "" => String::new(),
         "http" if network == "tcp" => "http".to_string(),
         other => return Err(unsupported(lang, &format!("header camouflage \"{other}\""))),
     };
 
+    validate_mode_and_fingerprint(
+        param(&params, "mode").unwrap_or("auto"),
+        param(&params, "fp").unwrap_or(""),
+        lang,
+    )?;
     Ok(XrayLink {
         protocol: "vless".to_string(),
         name: fragment,
@@ -328,6 +346,37 @@ fn parse_vless(rest: &str, lang: &str) -> Result<XrayLink, String> {
         reality_short_id: param(&params, "sid").unwrap_or("").to_string(),
         reality_spider_x: param(&params, "spx").unwrap_or("").to_string(),
     })
+}
+
+/// XHTTP mode and uTLS fingerprint values Xray accepts. Anything
+/// else used to sail through parsing and kill the core at connect
+/// time with a generic engine error.
+fn validate_mode_and_fingerprint(mode: &str, fingerprint: &str, lang: &str) -> Result<(), String> {
+    if !matches!(
+        mode,
+        "" | "auto" | "packet-up" | "stream-up" | "stream-one" | "multi"
+    ) {
+        return Err(unsupported(lang, &format!("mode \"{mode}\"")));
+    }
+    if !matches!(
+        fingerprint,
+        "" | "chrome"
+            | "firefox"
+            | "safari"
+            | "ios"
+            | "android"
+            | "edge"
+            | "360"
+            | "qq"
+            | "random"
+            | "randomized"
+    ) {
+        return Err(unsupported(
+            lang,
+            &format!("TLS fingerprint \"{fingerprint}\""),
+        ));
+    }
+    Ok(())
 }
 
 fn split_host_port(host_port: &str, lang: &str) -> Result<(String, u16), String> {
@@ -384,7 +433,7 @@ fn parse_vmess(rest: &str, lang: &str) -> Result<XrayLink, String> {
     if rest.split('?').next().is_some_and(|a| a.contains('@')) {
         return parse_vmess_url(rest, lang);
     }
-    let decoded = decode_base64_loose(rest.trim()).ok_or_else(|| {
+    let decoded = decode_base64_loose(rest.split('#').next().unwrap_or(rest).trim()).ok_or_else(|| {
         err(
             lang,
             "This VMess link could not be decoded. It is probably truncated — copy the whole link again from your provider.",
@@ -415,20 +464,20 @@ fn parse_vmess(rest: &str, lang: &str) -> Result<XrayLink, String> {
             "Link VMess ini kehilangan alamat server, port, atau ID yang valid. Salin ulang link utuhnya dari provider kamu.",
         ));
     }
-    let network = parse_network(&get("net"), lang)?;
-    let header_type = match get("type").as_str() {
+    let network = parse_network(&get("net").to_ascii_lowercase(), lang)?;
+    let header_type = match get("type").to_ascii_lowercase().as_str() {
         "" | "none" => String::new(),
         "http" if network == "tcp" => "http".to_string(),
         other => return Err(unsupported(lang, &format!("header camouflage \"{other}\""))),
     };
-    let security = match get("tls").as_str() {
+    let security = match get("tls").to_ascii_lowercase().as_str() {
         "tls" => "tls",
         "" | "none" => "none",
         other => return Err(unsupported(lang, &format!("security \"{other}\""))),
     }
     .to_string();
     let cipher = {
-        let scy = get("scy");
+        let scy = get("scy").to_ascii_lowercase();
         if scy.is_empty() {
             "auto".to_string()
         } else {
@@ -441,7 +490,20 @@ fn parse_vmess(rest: &str, lang: &str) -> Result<XrayLink, String> {
     ) {
         return Err(unsupported(lang, &format!("cipher \"{cipher}\"")));
     }
-    let alter_id: u32 = get("aid").parse().unwrap_or(0);
+    let alter_id: u32 = {
+        let raw = get("aid");
+        if raw.is_empty() {
+            0
+        } else {
+            raw.parse().map_err(|_| {
+                err(
+                    lang,
+                    "This VMess link has an invalid alterId. Copy the whole link again from your provider.",
+                    "Link VMess ini alterId-nya tidak valid. Salin ulang link utuhnya dari provider kamu.",
+                )
+            })?
+        }
+    };
     let ws_path = {
         let path = get("path");
         if path.is_empty() {
@@ -519,14 +581,25 @@ fn parse_vmess_url(rest: &str, lang: &str) -> Result<XrayLink, String> {
     }
     let (host, port) = split_host_port(host_port, lang)?;
     let params = query_params(query);
-    let network = parse_network(param(&params, "type").unwrap_or("tcp"), lang)?;
-    let security = match param(&params, "security").unwrap_or("none") {
+    let network = parse_network(
+        &param(&params, "type").unwrap_or("tcp").to_ascii_lowercase(),
+        lang,
+    )?;
+    let security = match param(&params, "security")
+        .unwrap_or("none")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "tls" => "tls",
         "none" | "" => "none",
         other => return Err(unsupported(lang, &format!("security \"{other}\""))),
     }
     .to_string();
-    let header_type = match param(&params, "headertype").unwrap_or("none") {
+    let header_type = match param(&params, "headertype")
+        .unwrap_or("none")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "none" | "" => String::new(),
         "http" if network == "tcp" => "http".to_string(),
         other => return Err(unsupported(lang, &format!("header camouflage \"{other}\""))),
@@ -534,7 +607,7 @@ fn parse_vmess_url(rest: &str, lang: &str) -> Result<XrayLink, String> {
     let cipher = param(&params, "encryption")
         .or_else(|| param(&params, "scy"))
         .unwrap_or("auto")
-        .to_string();
+        .to_ascii_lowercase();
     if !matches!(
         cipher.as_str(),
         "auto" | "aes-128-gcm" | "chacha20-poly1305" | "none" | "zero"

@@ -383,27 +383,70 @@ pub fn timezone_info(timezone: &str) -> Option<&'static Place> {
     PLACES.iter().find(|p| p.timezone == timezone)
 }
 
-/// Detect the place a VPN profile points at, from its name and endpoint
-/// host. Tokens match on word boundaries so "SG - Laksa" and
-/// "sin-17.example" hit Singapore but "single" does not.
+/// Tokens that are also ordinary English words. In a profile *name*
+/// they only count in their uppercase code form ("NO-FREE", "IN -
+/// Mumbai"); lowercase/titlecase occurrences are prose ("My VPN -
+/// Amsterdam" is Amsterdam, not Kuala Lumpur). In an endpoint host
+/// they are structured codes and count as-is.
+const AMBIGUOUS_TOKENS: &[&str] = &["in", "it", "my", "no", "per", "sea", "mad", "ber", "del"];
+
+/// Detect the place a VPN profile points at, from its endpoint host
+/// first (structured provider hostname, e.g. "sin-17.example") and
+/// then its name ("SG - Laksa"). Tokens match on word boundaries so
+/// "single" does not hit Singapore. When several places match, the
+/// earliest mention wins — profile names put the exit first
+/// ("Amsterdam via Singapore"), and the old PLACES-order scan let
+/// Singapore beat every later-listed country regardless of the name.
 pub fn detect_place(profile: &VpnProfileMeta) -> Option<&'static Place> {
-    let haystack = format!("{} {}", profile.name, profile.endpoint_host).to_lowercase();
-    let words: Vec<&str> = haystack
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
+    detect_in(&profile.endpoint_host, true).or_else(|| detect_in(&profile.name, false))
+}
+
+fn detect_in(text: &str, structured: bool) -> Option<&'static Place> {
+    // (word, byte position, was-uppercase) in original case.
+    let mut words: Vec<(String, usize, bool)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        if c.is_alphanumeric() {
+            start.get_or_insert(i);
+        } else if let Some(begin) = start.take() {
+            let word = &text[begin..i];
+            let uppercase =
+                word.chars().any(|c| c.is_alphabetic()) && word.chars().all(|c| !c.is_lowercase());
+            words.push((word.to_lowercase(), begin, uppercase));
+        }
+    }
+    let lowered = text.to_lowercase();
+    // Best match: earliest position, then longest token.
+    let mut best: Option<(usize, usize, &'static Place)> = None;
+    let mut consider = |pos: usize, token_len: usize, place: &'static Place| {
+        let better = match best {
+            None => true,
+            Some((best_pos, best_len, _)) => {
+                pos < best_pos || (pos == best_pos && token_len > best_len)
+            }
+        };
+        if better {
+            best = Some((pos, token_len, place));
+        }
+    };
     for place in PLACES {
         for token in place.tokens {
             if token.contains(' ') {
-                if haystack.contains(token) {
-                    return Some(place);
+                if let Some(pos) = lowered.find(token) {
+                    consider(pos, token.len(), place);
                 }
-            } else if words.iter().any(|w| w == token) {
-                return Some(place);
+            } else {
+                for (word, pos, uppercase) in &words {
+                    if word == token
+                        && (structured || *uppercase || !AMBIGUOUS_TOKENS.contains(token))
+                    {
+                        consider(*pos, token.len(), place);
+                    }
+                }
             }
         }
     }
-    None
+    best.map(|(_, _, place)| place)
 }
 
 /// What account pages will actually present right now.
@@ -744,6 +787,37 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
         return orig.call(this, loc, opts);
       }};
     }});
+    // toDateString/toTimeString/getYear read the system timezone
+    // internally; leaving them native leaks the real offset next to
+    // the spoofed getters above.
+    var origToDateString = D.toDateString;
+    D.toDateString = function () {{
+      var c = conf();
+      if (!c.timezone || isNaN(this.getTime())) return origToDateString.call(this);
+      var p = zonedParts(this, c.timezone);
+      var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      return p.weekday + ' ' + months[+p.month - 1] + ' ' + p.day + ' ' + p.year;
+    }};
+    var origToTimeString = D.toTimeString;
+    D.toTimeString = function () {{
+      var c = conf();
+      if (!c.timezone || isNaN(this.getTime())) return origToTimeString.call(this);
+      var p = zonedParts(this, c.timezone);
+      var off = offsetMinutes(this, c.timezone);
+      var sign = off >= 0 ? '+' : '-';
+      var abs = Math.abs(off);
+      var gmt = 'GMT' + sign + String(Math.floor(abs / 60)).padStart(2, '0') + String(abs % 60).padStart(2, '0');
+      return String(+p.hour % 24).padStart(2, '0') + ':' + p.minute + ':' + p.second +
+        ' ' + gmt + ' (' + c.timezone.replace(/_/g, ' ') + ')';
+    }};
+    var origGetYear = D.getYear;
+    if (origGetYear) {{
+      D.getYear = function () {{
+        var c = conf();
+        if (!c.timezone || isNaN(this.getTime())) return origGetYear.call(this);
+        return +zonedParts(this, c.timezone).year - 1900;
+      }};
+    }}
     var origToString = D.toString;
     D.toString = function () {{
       var c = conf();
@@ -930,6 +1004,45 @@ mod tests {
     }
 
     #[test]
+    fn detect_place_prefers_earliest_mention_and_ignores_prose_codes() {
+        // Earliest mention is the exit; PLACES order must not let
+        // Singapore win over a name that leads with Amsterdam.
+        assert_eq!(
+            detect_place(&profile("Amsterdam via Singapore", "185.159.157.131"))
+                .unwrap()
+                .timezone,
+            "Europe/Amsterdam"
+        );
+        // Ambiguous English words in prose are not country codes.
+        assert_eq!(
+            detect_place(&profile("My VPN - Amsterdam", "185.159.157.131"))
+                .unwrap()
+                .timezone,
+            "Europe/Amsterdam"
+        );
+        assert_eq!(
+            detect_place(&profile("Log in - NL", "185.159.157.131"))
+                .unwrap()
+                .timezone,
+            "Europe/Amsterdam"
+        );
+        // Uppercase codes still count.
+        assert_eq!(
+            detect_place(&profile("NO-FREE#3", "185.159.157.131"))
+                .unwrap()
+                .timezone,
+            "Europe/Oslo"
+        );
+        // Structured endpoint host beats a misleading name.
+        assert_eq!(
+            detect_place(&profile("Singapore", "nl-ams.example.invalid"))
+                .unwrap()
+                .timezone,
+            "Europe/Amsterdam"
+        );
+    }
+
+    #[test]
     fn detects_proton_free_countries() {
         // Proton Free server names look like "NL-FREE#123" /
         // "JP-FREE#45"; endpoints may be bare IPs, so the profile
@@ -1048,6 +1161,8 @@ mod tests {
         assert!(script.contains("Asia/Singapore"));
         assert!(script.contains("en-SG"));
         assert!(script.contains("getTimezoneOffset"));
+        assert!(script.contains("toDateString"));
+        assert!(script.contains("toTimeString"));
         assert!(script.contains("RTCPeerConnection"));
         assert!(script.contains("geolocation"));
         assert!(script.contains("location.reload()"));

@@ -17,7 +17,7 @@
       </div>
     </header>
 
-    <section class="accounts" aria-label="Muse accounts">
+    <section class="accounts" data-i18n-aria="accounts" aria-label="Accounts">
       <div class="card-head">
         <h2 data-i18n="accounts">Accounts</h2>
         <span class="head-actions">
@@ -29,7 +29,7 @@
       <p class="note" data-i18n="accountsNote">Each account has a fully separate login. Switching accounts never changes the IP — the Internet route below decides that.</p>
     </section>
 
-    <section class="card" aria-label="Internet route">
+    <section class="card" data-i18n-aria="internetRoute" aria-label="Internet route">
       <div class="card-head">
         <h2 data-i18n="internetRoute">Internet route</h2>
         <span id="route-dot" class="dot dot-off" aria-hidden="true"></span>
@@ -46,7 +46,7 @@
 
       <div class="switch-row">
         <label for="vpn-switch"><strong>VPN</strong><small data-i18n="vpnSub">One click. Every account's IP changes.</small></label>
-        <button id="vpn-switch" class="switch" role="switch" aria-checked="false" aria-label="Turn VPN on or off"><span class="thumb"></span></button>
+        <button id="vpn-switch" class="switch" role="switch" aria-checked="false" data-i18n-aria="vpnSwitchLabel" aria-label="Turn VPN on or off"><span class="thumb"></span></button>
       </div>
 
       <label class="field-label" for="profile-select" data-i18n="vpnProfile">VPN location / profile</label>
@@ -60,7 +60,7 @@
       <details id="manual-box">
         <summary data-i18n="manualProxy">Or use a manual proxy</summary>
         <div class="manual-form">
-          <div class="segmented" role="tablist" aria-label="Proxy type">
+          <div class="segmented" role="group" data-i18n-aria="proxyType" aria-label="Proxy type">
             <button id="manual-type-socks5" class="seg active" type="button">SOCKS5</button>
             <button id="manual-type-http" class="seg" type="button">HTTP</button>
           </div>
@@ -100,7 +100,7 @@
         <input id="ssh-port" type="number" min="1" max="65535" placeholder="22">
         <label class="field-label" for="ssh-user" data-i18n="sshUsername">SSH username</label>
         <input id="ssh-user" type="text" autocomplete="off" spellcheck="false">
-        <div class="segmented" role="tablist" aria-label="SSH sign-in method">
+        <div class="segmented" role="group" data-i18n-aria="sshAuthMethod" aria-label="SSH sign-in method">
           <button id="ssh-auth-password" class="seg active" type="button" data-i18n="sshAuthPassword">Password</button>
           <button id="ssh-auth-key" class="seg" type="button" data-i18n="sshAuthKey">Key file</button>
         </div>
@@ -123,7 +123,73 @@
     </section>
 
 
-    <section class="card privacy" aria-label="Privacy isolation">
+    <section class="card roomchat" id="roomchat-card" data-i18n-aria="roomchat" aria-label="Roomchat">
+      <div class="card-head">
+        <h2 data-i18n="roomchat">Roomchat</h2>
+        <span id="roomchat-dot" class="dot dot-off" aria-hidden="true"></span>
+      </div>
+      <p class="note" data-i18n="roomchatNote">One room for you and your AI agents. Messages are end-to-end encrypted — the relay server cannot read them.</p>
+
+      <div id="roomchat-setup">
+        <label class="field-label" for="roomchat-name" data-i18n="roomchatYourName">Your name in the room</label>
+        <input id="roomchat-name" type="text" autocomplete="off" maxlength="80" data-i18n-placeholder="roomchatNamePlaceholder" placeholder="e.g. Me">
+        <label class="field-label" for="roomchat-skills" data-i18n="roomchatSkills">Skills (optional, comma separated)</label>
+        <input id="roomchat-skills" type="text" autocomplete="off" data-i18n-placeholder="roomchatSkillsPlaceholder" placeholder="e.g. writing, research">
+        <button id="roomchat-create" class="btn btn-primary btn-block" data-i18n="roomchatCreate">Create room</button>
+        <label class="field-label" for="roomchat-join-link" data-i18n="roomchatJoinLabel">Or join with an invite link</label>
+        <input id="roomchat-join-link" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="roomchatJoinPlaceholder" placeholder="Paste the invite link">
+        <button id="roomchat-join" class="btn btn-secondary btn-block" data-i18n="roomchatJoin">Join room</button>
+      </div>
+
+      <div id="roomchat-room" class="hidden">
+        <label class="field-label" for="roomchat-invite" data-i18n="roomchatInviteLabel">Invite link — give this to people or agents</label>
+        <input id="roomchat-invite" type="text" readonly spellcheck="false">
+        <div class="row-gap">
+          <button id="roomchat-copy" class="btn btn-primary" data-i18n="roomchatCopy">Copy link</button>
+          <button id="roomchat-new-link" class="btn btn-ghost hidden" data-i18n="roomchatNewLink">New invite link</button>
+        </div>
+        <label class="field-label" data-i18n="roomchatMembers">Members</label>
+        <ul id="roomchat-members" class="roomchat-members"></ul>
+        <label class="field-label" data-i18n="roomchatTasks">Task board</label>
+        <ul id="roomchat-tasks" class="roomchat-tasks"></ul>
+        <div class="roomchat-inline">
+          <input id="roomchat-task-input" type="text" autocomplete="off" data-i18n-placeholder="roomchatTaskPlaceholder" placeholder="New task…">
+          <button id="roomchat-task-add" class="btn btn-secondary" data-i18n="roomchatTaskAdd">Add task</button>
+        </div>
+        <div id="roomchat-messages" class="roomchat-messages" aria-live="polite"></div>
+        <label class="field-label" for="roomchat-mode" data-i18n="roomchatMode">Who answers?</label>
+        <select id="roomchat-mode">
+          <option value="parallel" data-i18n="roomchatModeParallel">Everyone (parallel)</option>
+          <option value="chain" data-i18n="roomchatModeChain">Take turns (chain)</option>
+          <option value="directed" data-i18n="roomchatModeDirected">One member only</option>
+        </select>
+        <p class="note" data-i18n="roomchatModeNote">Parallel: all agents answer. Chain: agents answer one by one, each building on the last. One member: only they answer.</p>
+        <div id="roomchat-target-box" class="hidden">
+          <label class="field-label" for="roomchat-target" data-i18n="roomchatTarget">Answer from</label>
+          <select id="roomchat-target"></select>
+        </div>
+        <div class="roomchat-inline">
+          <input id="roomchat-input" type="text" autocomplete="off" data-i18n-placeholder="roomchatMessagePlaceholder" placeholder="Write a message or question…">
+          <button id="roomchat-send" class="btn btn-primary" data-i18n="roomchatSend">Send</button>
+        </div>
+        <div class="row-gap">
+          <button id="roomchat-leave" class="btn btn-ghost" data-i18n="roomchatLeave">Leave room</button>
+          <button id="roomchat-close" class="btn btn-ghost danger hidden" data-i18n="roomchatClose">Close room</button>
+        </div>
+      </div>
+
+      <p id="roomchat-status" class="note hidden" role="status"></p>
+
+      <details id="roomchat-advanced">
+        <summary data-i18n="roomchatAdvanced">Advanced: relay server</summary>
+        <label class="field-label" for="roomchat-relay" data-i18n="roomchatRelayLabel">Relay address</label>
+        <input id="roomchat-relay" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="roomchatRelayPlaceholder" placeholder="https://relay.example.com">
+        <button id="roomchat-relay-save" class="btn btn-secondary btn-block" data-i18n="roomchatRelaySave">Save relay address</button>
+        <p class="note" data-i18n="roomchatAdvancedNote">Roomchat needs one small relay server that you (or someone you trust) run — it only passes encrypted messages along and cannot read them. Self-host in one command: docker compose up -d (roomchat/relay in the repo). A tiny VPS or a home server with a domain + HTTPS is enough; expect roughly US$0–6/month. Full guide: roomchat/README.md in the repo.</p>
+      </details>
+    </section>
+
+    <section class="card privacy" data-i18n-aria="privacyIsolation" aria-label="Privacy isolation">
       <details id="privacy-box">
         <summary><span data-i18n="privacyIsolation">Privacy isolation</span> <span id="privacy-summary" class="privacy-summary"></span></summary>
         <p class="note" data-i18n="privacyNote">What account pages see as your timezone, language and location. Auto follows the VPN location, so the browser never contradicts the exit IP.</p>
@@ -133,14 +199,14 @@
           <option value="custom" data-i18n="custom">Custom…</option>
           <option value="system" data-i18n="systemNoSpoof">System (no spoof)</option>
         </select>
-        <select id="iso-tz-custom" class="hidden" aria-label="Custom timezone"></select>
+        <select id="iso-tz-custom" class="hidden" data-i18n-aria="customTimezone" aria-label="Custom timezone"></select>
         <label class="field-label" for="iso-lang-mode" data-i18n="pageLanguage">Language pages see</label>
         <select id="iso-lang-mode">
           <option value="auto" data-i18n="autoFollowVpn">Auto — follow VPN location</option>
           <option value="custom" data-i18n="custom">Custom…</option>
           <option value="system" data-i18n="systemNoSpoof">System (no spoof)</option>
         </select>
-        <select id="iso-lang-custom" class="hidden" aria-label="Custom language"></select>
+        <select id="iso-lang-custom" class="hidden" data-i18n-aria="customLanguage" aria-label="Custom language"></select>
         <label class="field-label" for="iso-geo" data-i18n="geolocation">Location (geolocation)</label>
         <select id="iso-geo">
           <option value="block" data-i18n="geoBlock">Block — never share</option>
@@ -159,7 +225,7 @@
       </details>
     </section>
 
-    <section class="card" aria-label="App settings">
+    <section class="card" data-i18n-aria="appBackupLock" aria-label="App, backup &amp; lock">
       <details id="app-box">
         <summary data-i18n="appBackupLock">App, backup &amp; lock</summary>
         <label class="field-label" for="set-ui-language" data-i18n="appLanguage">App language</label>
@@ -244,13 +310,13 @@
 
 
     <footer class="sidebar-foot">
-      <div class="segmented" aria-label="Theme">
+      <div class="segmented" role="group" data-i18n-aria="themeLabel" aria-label="Theme">
         <button class="seg theme-seg" data-theme="auto" type="button" data-i18n="themeAuto">Auto</button>
         <button class="seg theme-seg" data-theme="light" type="button" data-i18n="themeLight">Light</button>
         <button class="seg theme-seg" data-theme="dark" type="button" data-i18n="themeDark">Dark</button>
       </div>
       <div id="warnings"></div>
-      <p class="note" id="version-note"></p>
+      <button type="button" class="note version-note" id="version-note"></button>
     </footer>
   </aside>
 
@@ -263,10 +329,10 @@
         <button id="nav-home" class="icon-btn" data-i18n-aria="goHome" data-i18n-title="goHome" aria-label="Go to muse.ai" title="Go to muse.ai"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg></button>
       </div>
       <div id="url-pill" title="">muse.ai</div>
-      <div class="zoom-ctl" aria-label="Page zoom">
-        <button id="zoom-out" class="icon-btn" data-i18n-aria="zoomOut" aria-label="Zoom out" title="Zoom out (Ctrl+-)">−</button>
-        <button id="zoom-reset" class="zoom-label" data-i18n-title="zoomReset" title="Reset zoom (Ctrl+0)">100%</button>
-        <button id="zoom-in" class="icon-btn" data-i18n-aria="zoomIn" aria-label="Zoom in" title="Zoom in (Ctrl++)">+</button>
+      <div class="zoom-ctl" role="group" data-i18n-aria="pageZoom" aria-label="Page zoom">
+        <button id="zoom-out" class="icon-btn" data-i18n-aria="zoomOut" data-i18n-title="zoomOutTitle" aria-label="Zoom out" title="Zoom out (Ctrl+-)">−</button>
+        <button id="zoom-reset" class="zoom-label" data-i18n-title="zoomResetTitle" title="Reset zoom (Ctrl+0)">100%</button>
+        <button id="zoom-in" class="icon-btn" data-i18n-aria="zoomIn" data-i18n-title="zoomInTitle" aria-label="Zoom in" title="Zoom in (Ctrl++)">+</button>
       </div>
       <button id="ip-chip" class="ip-chip" data-i18n-title="ipChipTitle" title="Click to re-check the public IP">IP: …</button>
     </div>
@@ -281,7 +347,7 @@
 </div>
 
 <div id="modal-backdrop" class="hidden">
-  <div id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
     <h3 id="modal-title"></h3>
     <div id="modal-body" tabindex="0"></div>
     <input id="modal-input" class="hidden" type="text" autocomplete="off">

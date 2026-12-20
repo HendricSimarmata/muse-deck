@@ -236,13 +236,39 @@ impl ReverifyTracker {
     }
 }
 
+/// Whether two probed IP strings are the same address. String
+/// comparison is not enough: echo services may return different
+/// textual forms of one address (expanded vs compressed IPv6, or an
+/// IPv4-mapped IPv6 form), and treating those as "changed" would
+/// declare a leaking route verified. Unparseable values fall back
+/// to string equality.
+pub fn same_ip(a: &str, b: &str) -> bool {
+    use std::net::IpAddr;
+    match (a.trim().parse::<IpAddr>(), b.trim().parse::<IpAddr>()) {
+        (Ok(left), Ok(right)) => normalize_ip(left) == normalize_ip(right),
+        _ => a.trim() == b.trim(),
+    }
+}
+
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    use std::net::IpAddr;
+    match ip {
+        // ::ffff:1.2.3.4 is the IPv4 address 1.2.3.4.
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => ip,
+        },
+        IpAddr::V4(_) => ip,
+    }
+}
+
 /// Decide whether a probed IP proves the route changed.
 /// `direct_ip` may be unknown (probe failed); then a successful route
 /// probe alone is accepted, because the tunnel health check already
 /// proved traffic flows through the tunnel.
 pub fn ip_proves_route_change(direct_ip: Option<&str>, route_ip: &str) -> bool {
     match direct_ip {
-        Some(direct) => direct != route_ip,
+        Some(direct) => !same_ip(direct, route_ip),
         None => true,
     }
 }
@@ -344,5 +370,15 @@ mod tests {
         assert!(ip_proves_route_change(Some("1.2.3.4"), "5.6.7.8"));
         assert!(!ip_proves_route_change(Some("1.2.3.4"), "1.2.3.4"));
         assert!(ip_proves_route_change(None, "5.6.7.8"));
+        // Same address, different textual form: NOT a change. A
+        // string comparison here would verify a leaking route.
+        assert!(!ip_proves_route_change(
+            Some("2001:db8::1"),
+            "2001:0db8:0000:0000:0000:0000:0000:0001"
+        ));
+        assert!(!ip_proves_route_change(Some("1.2.3.4"), "::ffff:1.2.3.4"));
+        assert!(!ip_proves_route_change(Some("::ffff:0102:0304"), "1.2.3.4"));
+        assert!(same_ip("2001:DB8::1", "2001:db8:0:0:0:0:0:1"));
+        assert!(!same_ip("1.2.3.4", "1.2.3.5"));
     }
 }

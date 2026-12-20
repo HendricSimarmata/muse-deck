@@ -98,7 +98,7 @@ class WgConfTest {
             validConf().replace("au-syd.windscribe.com:443", "tanpa-port"),
             validConf().replace("au-syd.windscribe.com:443", "host:99999"),
             validConf().replace("0.0.0.0/0, ::/0", "bukan-cidr"),
-            validConf().replace("10.64.0.2/32, fd00::2/128", "10.64.0.2"),
+            validConf().replace("10.64.0.2/32, fd00::2/128", "999.64.0.2"),
             validConf() + "\n[Peer]\nPublicKey = ${key(9)}\n"
         )
         for (text in cases) {
@@ -125,6 +125,37 @@ class WgConfTest {
         assertFalse(WgConfParser.isValidKey(""))
         assertFalse(WgConfParser.isValidKey(key(7).dropLast(2)))
         assertFalse(WgConfParser.isValidKey("!!!!"))
+    }
+
+    @Test
+    fun `bom komentar inline alamat polos dan titik akar diterima`() {
+        val text = "\uFEFF# Windscribe\r\n[Interface]\r\n" +
+            "PrivateKey = ${key(1)}\r\n" +
+            "Address = 10.64.0.2 # tunnel\r\n" +
+            "[Peer]\r\nPublicKey = ${key(2)} ; shared\r\n" +
+            "AllowedIPs = 0.0.0.0/0\r\n" +
+            "Endpoint = au-syd.example.com.:443\r\n"
+        val conf = WgConfParser.parse(text)
+        assertEquals(listOf("10.64.0.2/32"), conf.iface.address)
+        assertEquals("au-syd.example.com.", conf.peer.endpoint.host)
+    }
+
+    @Test
+    fun `ipv6 rusak ditolak ipv6 sah diterima`() {
+        assertThrows(WgConfException::class.java) {
+            WgConfParser.parseEndpoint("[:::]:443")
+        }
+        assertThrows(WgConfException::class.java) {
+            WgConfParser.parseEndpoint("[1:2:3:4:5:6:7:8:9]:443")
+        }
+        assertEquals("::1", WgConfParser.parseEndpoint("[::1]:443").host)
+        assertEquals(
+            "fe80::1", WgConfParser.parseEndpoint("[fe80::1]:443").host
+        )
+        assertEquals(
+            "::ffff:1.2.3.4",
+            WgConfParser.parseEndpoint("[::ffff:1.2.3.4]:443").host
+        )
     }
 
     @Test

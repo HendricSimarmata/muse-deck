@@ -63,12 +63,24 @@ fun detectLocation(profileName: String?, endpoint: String?): Pair<String, String
     val hay = "${profileName ?: ""} ${endpoint ?: ""}".lowercase()
     if (hay.isBlank()) return null
     // Nama kota/negara utuh dulu, token pendek terakhir supaya "sin-"
-    // tidak menang atas nama eksplisit.
+    // tidak menang atas nama eksplisit. Token pendek (kode bandara /
+    // negara) wajib berdiri sendiri: "Super"/"Personal" bukan Perth
+    // ("per"), "Ocean" bukan Los Angeles ("sea"), "garden" bukan
+    // Denver ("den"). Batas = bukan huruf di kedua sisi, jadi
+    // "au-syd.windscribe.com" dan "SG - Laksa" tetap terbaca.
+    fun bounded(token: String): Boolean {
+        // Tanda hubung di tepi token ("sg-", "-sg") adalah batas itu
+        // sendiri; yang dijaga hanya sisi hurufnya.
+        val left = if (token.first().isLetter()) "(?<![a-z])" else ""
+        val right = if (token.last().isLetter()) "(?![a-z])" else ""
+        return Regex(left + Regex.escape(token) + right)
+            .containsMatchIn(hay)
+    }
     for ((tokens, zone, lang) in LOCATION_HINTS) {
         if (tokens.any { it.length > 4 && hay.contains(it) }) return zone to lang
     }
     for ((tokens, zone, lang) in LOCATION_HINTS) {
-        if (tokens.any { hay.contains(it) }) return zone to lang
+        if (tokens.any { bounded(it) }) return zone to lang
     }
     return null
 }

@@ -119,12 +119,23 @@ pub fn remove(
 
 /// State the isolation script should present for one kind on the
 /// Muse host: "granted" | "denied" | "prompt".
-pub fn script_state(permissions: &[MediaPermission], account_id: &str, kind: &str) -> &'static str {
+pub fn script_state(
+    permissions: &[MediaPermission],
+    account_id: &str,
+    kind: &str,
+    allow_loopback: bool,
+) -> &'static str {
     // Loopback decisions can only exist under the local smoke-test
-    // home page; in production the command rejects them.
-    let decision = lookup(permissions, account_id, "muse.ai", kind)
-        .or_else(|| lookup(permissions, account_id, "127.0.0.1", kind))
-        .or_else(|| lookup(permissions, account_id, "localhost", kind));
+    // home page. In production they must not make the script claim
+    // "granted" on muse.ai (a crafted backup could plant one).
+    let decision = lookup(permissions, account_id, "muse.ai", kind).or_else(|| {
+        if allow_loopback {
+            lookup(permissions, account_id, "127.0.0.1", kind)
+                .or_else(|| lookup(permissions, account_id, "localhost", kind))
+        } else {
+            None
+        }
+    });
     match decision {
         Some("allow") => "granted",
         Some("block") => "denied",
@@ -196,8 +207,13 @@ mod tests {
     #[test]
     fn script_state_maps_decisions() {
         let perms = vec![perm("a1", "muse.ai", "microphone", "allow")];
-        assert_eq!(script_state(&perms, "a1", "microphone"), "granted");
-        assert_eq!(script_state(&perms, "a1", "camera"), "prompt");
-        assert_eq!(script_state(&perms, "a2", "microphone"), "prompt");
+        assert_eq!(script_state(&perms, "a1", "microphone", false), "granted");
+        assert_eq!(script_state(&perms, "a1", "camera", false), "prompt");
+        assert_eq!(script_state(&perms, "a2", "microphone", false), "prompt");
+        // A planted loopback grant does not read as granted in
+        // production, only under the smoke-test home page.
+        let loopback = vec![perm("a1", "127.0.0.1", "microphone", "allow")];
+        assert_eq!(script_state(&loopback, "a1", "microphone", false), "prompt");
+        assert_eq!(script_state(&loopback, "a1", "microphone", true), "granted");
     }
 }

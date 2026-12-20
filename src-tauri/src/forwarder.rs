@@ -226,7 +226,7 @@ fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
             let mut name = vec![0u8; len[0] as usize];
             client.read_exact(&mut name)?;
             let domain = String::from_utf8_lossy(&name).to_string();
-            if domain.is_empty() || domain.len() > 253 {
+            if !valid_target_domain(&domain) {
                 reply(client, 0x08)?;
                 return Ok(());
             }
@@ -304,6 +304,22 @@ fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// A SOCKS domain target must be a plain hostname. Anything else
+/// (spaces, CRLF, '@', controls) is refused here: the domain is
+/// interpolated into the upstream HTTP proxy's CONNECT line, where
+/// a crafted value could smuggle extra headers/requests, and it is
+/// handed to the resolver in Direct mode. Browsers send IDNA
+/// (punycode) names, so ASCII labels plus a trailing dot suffice.
+fn valid_target_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && !domain.starts_with(['.', '-'])
+        && !domain.contains("..")
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
 fn reply(client: &mut TcpStream, code: u8) -> io::Result<()> {
     // VER, REP, RSV, ATYP=IPv4, BND.ADDR 0.0.0.0, BND.PORT 0
     client.write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -328,9 +344,18 @@ fn relay(client: &mut TcpStream, upstream: &mut TcpStream) {
 }
 
 fn dial_host(host: &str, port: u16) -> io::Result<TcpStream> {
+    // One total budget across every resolved address: a hostname
+    // with several unreachable addresses (dead IPv6 first) used to
+    // cost CONNECT_TIMEOUT *per address*, stalling the webview's
+    // connection for minutes before falling through to a live one.
+    let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
     let mut last_error: Option<io::Error> = None;
     for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(stream) => return Ok(stream),
             Err(e) => last_error = Some(e),
         }
@@ -727,6 +752,37 @@ mod tests {
         // And new connections follow the new mode.
         let (_stream, code) = socks_connect(forwarder.port(), &target, echo);
         assert_eq!(code, 0x02);
+    }
+
+    #[test]
+    fn crafted_domain_targets_are_refused() {
+        // CRLF in a domain would smuggle headers into the upstream
+        // HTTP proxy CONNECT request; spaces/@/controls are refused
+        // the same way, in every mode.
+        for bad in [
+            "evil.example\r\nProxy-Authorization: Basic x",
+            "a b.example",
+            "user@evil.example",
+            "evil.example/path",
+            "",
+            ".evil.example",
+            "evil..example",
+        ] {
+            assert!(!valid_target_domain(bad), "{bad:?}");
+        }
+        for good in [
+            "muse.ai",
+            "cdn-1.example.com",
+            "host_name.local",
+            "example.com.",
+        ] {
+            assert!(valid_target_domain(good), "{good:?}");
+        }
+        let forwarder = Forwarder::start().unwrap();
+        forwarder.set_mode(Upstream::Direct);
+        let target = Target::Domain("evil.example\r\nInjected: 1".to_string());
+        let (_stream, code) = socks_connect(forwarder.port(), &target, 443);
+        assert_eq!(code, 0x08, "crafted domain must be refused");
     }
 
     #[test]

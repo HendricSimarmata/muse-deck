@@ -72,6 +72,10 @@ fun shouldNotifyUpdate(
     ) {
         return false
     }
+    // Rilis tanpa paket Android terverifikasi (mis. aset belum
+    // terunggah) tidak diberitahukan: tombol Unduh & pasang-nya
+    // pasti jalan buntu.
+    if (latest.apkUrl.isEmpty() || latest.sumsUrl.isEmpty()) return false
     return true
 }
 
@@ -86,6 +90,8 @@ fun parseReleasesJson(json: String): List<ReleaseInfo> {
     for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         if (obj.optBoolean("draft", false)) continue
+        // Prerelease bukan rilis untuk semua pengguna.
+        if (obj.optBoolean("prerelease", false)) continue
         val tag = obj.optString("tag_name", "")
         val version = androidVersionFromTag(tag) ?: continue
         val url = obj.optString("html_url", "")
@@ -167,8 +173,11 @@ fun fetchLatestAndroidRelease(currentVersion: String): ReleaseInfo? {
 /** Expected SHA-256 for [name] from a SHA256SUMS.txt body. */
 fun expectedChecksum(sums: String, name: String): String? {
     for (line in sums.lines()) {
-        val parts = line.trim().split(Regex("\\s+"))
-        if (parts.size >= 2 && parts[1].trimStart('*') == name &&
+        // Bentuk sah: "<hash>  nama", "<hash> *nama", "<hash>  ./nama",
+        // dan nama boleh mengandung spasi.
+        val parts = line.trim().split(Regex("\\s+"), limit = 2)
+        if (parts.size >= 2 &&
+            parts[1].trim().trimStart('*').removePrefix("./") == name &&
             parts[0].length == 64 &&
             parts[0].all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
         ) {

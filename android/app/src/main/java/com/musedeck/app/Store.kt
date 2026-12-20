@@ -49,21 +49,30 @@ class Store(context: Context) {
         val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return mutableListOf()
         return try {
             val arr = JSONArray(raw)
-            MutableList(arr.length()) { i ->
-                val o = arr.getJSONObject(i)
-                Account(
-                    o.getString("id"),
-                    sanitizeName(o.optString("name"), "Akun"),
-                    // Email rusak/tidak dikenal dibuang, bukan ditebak.
-                    normalizeEmail(o.optString("email", "")) ?: "",
-                    o.optBoolean("emailAutofill", true),
-                    o.optLong("lastActiveMs", 0L),
-                    SessionStatus.entries.firstOrNull {
-                        it.name == o.optString("sessionStatus", "")
-                    } ?: SessionStatus.NOT_OPENED,
-                    o.optBoolean("sleeping", false)
+            // Satu entri rusak dilewati, bukan membuang semua akun:
+            // daftar kosong akan ditimpa akun bawaan dan akun lain
+            // hilang permanen.
+            val result = mutableListOf<Account>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                if (id.isBlank() || result.any { it.id == id }) continue
+                result.add(
+                    Account(
+                        id,
+                        sanitizeName(o.optString("name"), "Akun"),
+                        // Email rusak/tidak dikenal dibuang, bukan ditebak.
+                        normalizeEmail(o.optString("email", "")) ?: "",
+                        o.optBoolean("emailAutofill", true),
+                        o.optLong("lastActiveMs", 0L),
+                        SessionStatus.entries.firstOrNull {
+                            it.name == o.optString("sessionStatus", "")
+                        } ?: SessionStatus.NOT_OPENED,
+                        o.optBoolean("sleeping", false)
+                    )
                 )
             }
+            result
         } catch (e: Exception) {
             mutableListOf()
         }
@@ -83,12 +92,12 @@ class Store(context: Context) {
                     .put("sleeping", a.sleeping)
             )
         }
-        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
+        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
     }
 
     var activeAccountId: String?
         get() = prefs.getString(KEY_ACTIVE_ACCOUNT, null)
-        set(value) = prefs.edit().putString(KEY_ACTIVE_ACCOUNT, value).apply()
+        set(value) { prefs.edit().putString(KEY_ACTIVE_ACCOUNT, value).commit() }
 
     // ---------- cookie sesi impor (terenkripsi per akun) ----------
     // Nilai cookie tidak pernah ke SharedPreferences/log/UI. File
@@ -132,14 +141,20 @@ class Store(context: Context) {
         val raw = prefs.getString(KEY_PROFILES, null) ?: return mutableListOf()
         return try {
             val arr = JSONArray(raw)
-            MutableList(arr.length()) { i ->
-                val o = arr.getJSONObject(i)
-                VpnProfile(
-                    o.getString("id"),
-                    sanitizeName(o.optString("name"), "Profil VPN"),
-                    o.optString("endpoint", "")
+            val result = mutableListOf<VpnProfile>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                if (id.isBlank() || result.any { it.id == id }) continue
+                result.add(
+                    VpnProfile(
+                        id,
+                        sanitizeName(o.optString("name"), "Profil VPN"),
+                        o.optString("endpoint", "")
+                    )
                 )
             }
+            result
         } catch (e: Exception) {
             mutableListOf()
         }
@@ -155,7 +170,7 @@ class Store(context: Context) {
                     .put("endpoint", p.endpoint)
             )
         }
-        prefs.edit().putString(KEY_PROFILES, arr.toString()).apply()
+        prefs.edit().putString(KEY_PROFILES, arr.toString()).commit()
     }
 
     /**
@@ -204,7 +219,7 @@ class Store(context: Context) {
 
     var selectedProfileId: String?
         get() = prefs.getString(KEY_SELECTED_PROFILE, null)
-        set(value) = prefs.edit().putString(KEY_SELECTED_PROFILE, value).apply()
+        set(value) { prefs.edit().putString(KEY_SELECTED_PROFILE, value).commit() }
 
     // ---------- privacy isolation ----------
     var isolation: IsolationSettings
@@ -214,12 +229,14 @@ class Store(context: Context) {
             langMode = parseMode(prefs.getString(KEY_LANG_MODE, null)),
             langCustom = prefs.getString(KEY_LANG_CUSTOM, null) ?: "en-SG"
         )
-        set(value) = prefs.edit()
+        set(value) {
+            prefs.edit()
             .putString(KEY_TZ_MODE, value.tzMode.name)
             .putString(KEY_TZ_CUSTOM, value.tzCustom)
             .putString(KEY_LANG_MODE, value.langMode.name)
             .putString(KEY_LANG_CUSTOM, value.langCustom)
-            .apply()
+            .commit()
+        }
 
     private fun parseMode(raw: String?): IsolationMode =
         IsolationMode.entries.firstOrNull { it.name == raw } ?: IsolationMode.AUTO
@@ -273,12 +290,12 @@ class Store(context: Context) {
     // privacy isolation di atas. Null = belum memilih (default sistem).
     var uiLanguageRaw: String?
         get() = prefs.getString(KEY_UI_LANGUAGE, null)
-        set(value) = prefs.edit().putString(KEY_UI_LANGUAGE, value).apply()
+        set(value) { prefs.edit().putString(KEY_UI_LANGUAGE, value).commit() }
 
     /** Tour selesai atau dilewati; tidak ditampilkan paksa lagi. */
     var onboardingTourDone: Boolean
         get() = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
-        set(value) = prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).apply()
+        set(value) { prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).commit() }
 
     /**
      * True bila sudah ada data dari pemakaian sebelumnya (pengguna lama
@@ -289,6 +306,10 @@ class Store(context: Context) {
         prefs.contains(KEY_ACCOUNTS) || prefs.contains(KEY_PROFILES) ||
             prefs.contains(KEY_VPN_DESIRED) || prefs.contains(KEY_TZ_MODE) ||
             prefs.contains(KEY_LANG_MODE) ||
+            prefs.contains(KEY_UI_LANGUAGE) ||
+            prefs.contains(KEY_ONBOARDING_DONE) ||
+            prefs.contains(KEY_DOWNLOAD_TREE) ||
+            prefs.contains(KEY_RECENT_DOWNLOADS) ||
             prefs.all.keys.any { isMediaPermissionKey(it) }
 
     // ---------- pembaruan ----------
@@ -390,7 +411,7 @@ class Store(context: Context) {
     // ---------- keadaan VPN terakhir (untuk startup fail-closed) ----------
     var vpnDesiredOn: Boolean
         get() = prefs.getBoolean(KEY_VPN_DESIRED, false)
-        set(value) = prefs.edit().putBoolean(KEY_VPN_DESIRED, value).apply()
+        set(value) { prefs.edit().putBoolean(KEY_VPN_DESIRED, value).commit() }
 
     private fun profileFile(id: String): File {
         // id selalu UUID dari kita; tetap saring supaya tidak ada path traversal.

@@ -27,14 +27,23 @@ class UpdateCheckTest {
 
     @Test
     fun `lewati versi ini hanya melewati versi itu`() {
-        val latest = ReleaseInfo("0.2.5", "v0.2.5-android", "https://example.com")
+        val latest = ReleaseInfo(
+            "0.2.5", "v0.2.5-android", "https://example.com",
+            apkUrl = "https://example.com/a.apk", apkName = "a.apk",
+            sumsUrl = "https://example.com/sums"
+        )
         assertTrue(shouldNotifyUpdate("0.2.4", latest, null))
         assertFalse(shouldNotifyUpdate("0.2.4", latest, "0.2.5"))
         // Versi lebih baru dari yang dilewati tetap diberitahukan.
         assertTrue(
             shouldNotifyUpdate(
                 "0.2.4",
-                ReleaseInfo("0.2.6", "v0.2.6-android", ""),
+                ReleaseInfo(
+                    "0.2.6", "v0.2.6-android", "",
+                    apkUrl = "https://example.com/a.apk",
+                    apkName = "a.apk",
+                    sumsUrl = "https://example.com/sums"
+                ),
                 "0.2.5"
             )
         )
@@ -60,6 +69,36 @@ class UpdateCheckTest {
         // yang dipilih tetap yang tertinggi, draft tetap dilewati.
         assertEquals(3, releases.size)
         assertEquals("0.2.4", latestAndroidRelease(releases)?.version)
+    }
+
+    @Test
+    fun `prerelease dan rilis tanpa paket android tidak diberitahukan`() {
+        val json = """
+            [
+              {"tag_name": "v0.4.0", "html_url": "https://example.com/pre",
+               "prerelease": true},
+              {"tag_name": "v0.3.9", "html_url": "https://example.com/noapk"}
+            ]
+        """.trimIndent()
+        val releases = parseReleasesJson(json)
+        assertEquals(listOf("0.3.9"), releases.map { it.version })
+        // Tanpa APK + checksum: tidak ada pemberitahuan jalan buntu.
+        assertFalse(
+            shouldNotifyUpdate("0.3.7", releases.single(), null)
+        )
+        assertTrue(
+            shouldNotifyUpdate(
+                "0.3.7",
+                releases.single().copy(
+                    apkUrl = "https://example.com/a.apk",
+                    apkName = "a.apk",
+                    sumsUrl = "https://example.com/sums"
+                ),
+                null
+            )
+        )
+        val hash = sha256Hex("hello".toByteArray())
+        assertEquals(hash, expectedChecksum("$hash *./a.apk\n", "a.apk"))
     }
 
     @Test

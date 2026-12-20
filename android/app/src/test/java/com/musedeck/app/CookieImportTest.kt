@@ -70,6 +70,16 @@ class CookieImportTest {
     }
 
     @Test
+    fun `path cookie injeksi atribut ditolak`() {
+        assertThrows(CookieImportException::class.java) {
+            parseCookieImport(
+                "[{\"name\":\"a\",\"value\":\"b\"," +
+                    "\"path\":\"/;Domain=evil.example\"}]"
+            )
+        }
+    }
+
+    @Test
     fun `duplikat nama yang terakhir menang`() {
         val cookies = parseCookieImport("sesi=lama; sesi=baru")
         assertEquals(1, cookies.size)

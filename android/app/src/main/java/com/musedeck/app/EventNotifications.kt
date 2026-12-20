@@ -30,7 +30,7 @@ object EventNotifications {
         if (!store.notifyVpnEvents) return
         val id = indonesian(store)
         post(
-            context, store, ID_VPN, channelBase = "vpn",
+            context, store, ID_VPN, channelBase = "vpn_alert",
             channelName = if (id) "Status VPN" else "VPN status",
             title = if (id) {
                 "VPN gagal/terputus — trafik diblokir"
@@ -54,7 +54,7 @@ object EventNotifications {
         if (!store.notifyVpnEvents) return
         val id = indonesian(store)
         post(
-            context, store, ID_VPN, channelBase = "vpn",
+            context, store, ID_VPN, channelBase = "vpn_info",
             channelName = if (id) "Status VPN" else "VPN status",
             title = if (id) "VPN terhubung kembali" else "VPN reconnected",
             body = if (id) {
@@ -118,7 +118,7 @@ object EventNotifications {
         val id = indonesian(store)
         val manager = NotificationManagerCompat.from(context)
         val channel = NotificationChannel(
-            "downloads",
+            "downloads_progress",
             if (id) "Download" else "Downloads",
             NotificationManager.IMPORTANCE_LOW
         )
@@ -126,7 +126,7 @@ object EventNotifications {
         manager.createNotificationChannel(channel)
         val percent = (done * 100 / total).toInt().coerceIn(0, 100)
         val notification = NotificationCompat.Builder(
-            context, "downloads"
+            context, "downloads_progress"
         )
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(

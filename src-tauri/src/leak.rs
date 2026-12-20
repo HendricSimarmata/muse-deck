@@ -67,7 +67,9 @@ pub fn verdict(
         return LeakVerdict::DirectAsExpected;
     }
     match (exit_ip, direct_ip) {
-        (Some(exit), Some(direct)) if exit == direct => return LeakVerdict::IpLeak,
+        (Some(exit), Some(direct)) if crate::route::same_ip(exit, direct) => {
+            return LeakVerdict::IpLeak
+        }
         (Some(_), Some(_)) => {}
         _ => return LeakVerdict::Unknown,
     }
@@ -95,15 +97,37 @@ pub fn start_server(forwarder_proxy_url: String) -> Result<u16, String> {
         for mut stream in listener.incoming().flatten() {
             let proxy_url = forwarder_proxy_url.clone();
             std::thread::spawn(move || {
+                // A stalled client must not pin a thread forever.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let mut buf = [0u8; 4096];
                 let read = stream.read(&mut buf).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..read]);
+                // DNS-rebinding guard: this loopback server answers
+                // only requests addressed to loopback itself. A
+                // public site whose hostname resolves to 127.0.0.1
+                // must not be able to read the exit IP same-origin.
+                let host_ok = request.lines().skip(1).any(|line| {
+                    let Some((name, value)) = line.split_once(':') else {
+                        return false;
+                    };
+                    name.eq_ignore_ascii_case("host")
+                        && matches!(
+                            value
+                                .trim()
+                                .rsplit_once(':')
+                                .map(|(h, _)| h)
+                                .unwrap_or(value.trim()),
+                            "127.0.0.1" | "localhost" | "[::1]"
+                        )
+                });
                 let path = request
                     .lines()
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/");
-                let (status, content_type, body) = if path.starts_with("/exit-ip") {
+                let (status, content_type, body) = if !host_ok {
+                    ("403 Forbidden", "text/plain", "forbidden".to_string())
+                } else if path.starts_with("/exit-ip") {
                     match crate::ip::probe_public_ip(Some(&proxy_url)) {
                         Ok(ip) => {
                             let location = crate::ip::probe_location(&proxy_url, &ip)
@@ -127,8 +151,10 @@ pub fn start_server(forwarder_proxy_url: String) -> Result<u16, String> {
                             ),
                         ),
                     }
-                } else {
+                } else if path == "/leak" || path.starts_with("/leak?") {
                     ("200 OK", "text/html; charset=utf-8", PAGE_HTML.to_string())
+                } else {
+                    ("404 Not Found", "text/plain", "not found".to_string())
                 };
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
@@ -318,6 +344,29 @@ mod tests {
         // fetch an IP echo service itself (false LEAK, v0.3.2).
         assert!(body.contains("/exit-ip"));
         assert!(!body.contains("api.ipify.org?format=json"));
+    }
+
+    #[test]
+    fn server_refuses_rebinding_host_and_unknown_paths() {
+        use std::io::{Read, Write};
+        let port = start_server("socks5://127.0.0.1:1".to_string()).unwrap();
+        let raw = |request: &str| -> String {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).unwrap();
+            out
+        };
+        // A public hostname resolving to loopback (DNS rebinding)
+        // must not get the page or the exit-IP endpoint.
+        let rebound = raw(&format!(
+            "GET /exit-ip HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"
+        ));
+        assert!(rebound.contains("403"), "{rebound}");
+        let missing = raw(&format!(
+            "GET /nope HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        ));
+        assert!(missing.contains("404"), "{missing}");
     }
 
     #[test]

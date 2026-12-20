@@ -2,6 +2,7 @@ package com.musedeck.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DownloadFilesTest {
@@ -107,6 +108,27 @@ class DownloadFilesTest {
         for ((name, bytes, expected) in cases) {
             assertEquals(name, expected, finalDownloadName(name, null, bytes, ts))
         }
+    }
+
+    @Test
+    fun aliasExtensionHasOwnMimeAndLongNameKeepsExtension() {
+        // report.docx (zip) tidak boleh jadi report.docx.zip:
+        // MIME mengikuti ekstensi yang dipertahankan.
+        assertEquals(
+            "application/vnd.openxmlformats-officedocument" +
+                ".wordprocessingml.document",
+            extToMime("docx")
+        )
+        val long = "a".repeat(140) + ".png"
+        val safe = safeDownloadFileName(long)
+        assertEquals(120, safe.length)
+        assertTrue(safe.endsWith(".png"))
+        assertEquals(
+            "foto é.png",
+            contentDispositionFileName(
+                "attachment; filename*=UTF-8'en'foto%20%C3%A9.png"
+            )
+        )
     }
 
     @Test

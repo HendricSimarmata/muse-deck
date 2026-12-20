@@ -75,9 +75,29 @@ object WgConfParser {
 
     private fun isIpv6(s: String): Boolean {
         if (!s.contains(":")) return false
-        if (s.split("::").size > 2) return false
-        return s.split(":").all { g ->
-            g.isEmpty() || g.matches(Regex("^[0-9a-fA-F]{1,4}$")) || isIpv4(g)
+        // Ketat: ":::" dan 9 grup bukan IPv6. Ekor IPv4
+        // (::ffff:1.2.3.4) dihitung dua grup.
+        val halves = s.split("::")
+        if (halves.size > 2) return false
+        fun groupCount(part: String): Int? {
+            if (part.isEmpty()) return 0
+            var count = 0
+            val groups = part.split(":")
+            for ((i, g) in groups.withIndex()) {
+                when {
+                    g.matches(Regex("^[0-9a-fA-F]{1,4}$")) -> count += 1
+                    i == groups.lastIndex && isIpv4(g) -> count += 2
+                    else -> return null
+                }
+            }
+            return count
+        }
+        return if (halves.size == 2) {
+            val left = groupCount(halves[0]) ?: return false
+            val right = groupCount(halves[1]) ?: return false
+            left + right < 8
+        } else {
+            groupCount(s) == 8
         }
     }
 
@@ -86,24 +106,28 @@ object WgConfParser {
     private fun parseCidrList(value: String, fieldLabel: String): List<String> {
         val items = value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
         if (items.isEmpty()) throw WgConfException("$fieldLabel kosong.")
+        val normalized = mutableListOf<String>()
         for (item in items) {
             val slash = item.lastIndexOf('/')
-            if (slash == -1) {
-                throw WgConfException(
-                    "$fieldLabel \"$item\" tidak punya /prefix (contoh: 10.0.0.2/32)."
-                )
+            // WireGuard menerima alamat polos (host route) dan
+            // beberapa penyedia menerbitkannya tanpa prefix;
+            // normalkan ke /32 atau /128, jangan tolak config-nya.
+            val addr = if (slash == -1) item else item.substring(0, slash)
+            val max = if (isIpv6(addr)) 128 else 32
+            val prefix = if (slash == -1) {
+                max.toString()
+            } else {
+                item.substring(slash + 1)
             }
-            val addr = item.substring(0, slash)
-            val prefix = item.substring(slash + 1)
             if (!prefix.matches(Regex("^\\d{1,3}$"))) {
                 throw WgConfException("$fieldLabel \"$item\" prefix-nya bukan angka.")
             }
-            val max = if (isIpv6(addr)) 128 else 32
             if (!isIp(addr) || prefix.toInt() > max) {
                 throw WgConfException("$fieldLabel \"$item\" bukan alamat IP/CIDR yang valid.")
             }
+            normalized.add("$addr/$prefix")
         }
-        return items
+        return normalized
     }
 
     fun parseEndpoint(value: String): WgEndpoint {
@@ -127,7 +151,8 @@ object WgConfParser {
             }
             host = v.substring(0, idx)
             portStr = v.substring(idx + 1)
-            if (!isIpv4(host) && !HOSTNAME_RE.matches(host)) {
+            // Titik akar FQDN ("au-syd.example.com.") sah.
+            if (!isIpv4(host) && !HOSTNAME_RE.matches(host.trimEnd('.'))) {
                 throw WgConfException("Host Endpoint \"$host\" tidak valid.")
             }
         }
@@ -150,9 +175,15 @@ object WgConfParser {
         val peers = mutableListOf<MutableMap<String, String>>()
         var current: MutableMap<String, String>? = null
 
-        val lines = text.split(Regex("\\r?\\n"))
+        // BOM UTF-8 dari editor Windows ditoleransi; komentar inline
+        // ("Address = 10.0.0.2/32 # tunnel") dibuang — tidak ada
+        // nilai sah yang mengandung " #" atau " ;".
+        val lines = text.removePrefix("\uFEFF").split(Regex("\\r?\\n"))
         for ((i, rawLine) in lines.withIndex()) {
-            val raw = rawLine.trim()
+            val raw = rawLine
+                .substringBefore(" #")
+                .substringBefore(" ;")
+                .trim()
             if (raw.isEmpty() || raw.startsWith("#") || raw.startsWith(";")) continue
             val sec = Regex("^\\[([A-Za-z]+)\\]$").matchEntire(raw)
             if (sec != null) {

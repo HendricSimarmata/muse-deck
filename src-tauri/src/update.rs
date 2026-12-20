@@ -150,18 +150,26 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn fetch_text(url: &str) -> Result<String, String> {
+    use std::io::Read;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(30))
         .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)")
         .build();
-    agent
+    let response = agent
         .get(url)
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?
-        .into_string()
-        .map_err(|e| format!("Download failed: {e}"))
+        .map_err(|e| format!("Download failed: {e}"))?;
+    // Release JSON / SHA256SUMS are small; cap the read so a broken
+    // or hostile endpoint cannot stream unbounded data into memory.
+    let mut text = String::new();
+    response
+        .into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("Download failed: {e}"))?;
+    Ok(text)
 }
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -178,9 +186,14 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     response
         .into_reader()
-        .take(400 * 1024 * 1024)
+        .take(400 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Download failed: {e}"))?;
+    if bytes.len() > 400 * 1024 * 1024 {
+        // Never silently truncate: a truncated package would only
+        // fail the checksum with a misleading message.
+        return Err("The update package is unexpectedly large; download discarded.".to_string());
+    }
     Ok(bytes)
 }
 
@@ -188,10 +201,42 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 /// SHA-256 against the release SHA256SUMS.txt, and write it to a
 /// temp file. Nothing is installed here; a checksum mismatch is a
 /// hard error and the file is deleted.
-pub fn download_verified_update() -> Result<std::path::PathBuf, String> {
+/// Refuse to install anything that is not strictly newer than the
+/// running version. The check-then-install flow re-fetches "latest"
+/// at install time, so without this a release pulled/replaced
+/// between check and install (or a stray install click while up to
+/// date) would silently downgrade the app.
+fn ensure_newer(current_version: &str, tag: &str) -> Result<(), String> {
+    if is_newer(current_version, tag) {
+        Ok(())
+    } else {
+        Err(format!(
+            "The latest release ({}) is not newer than this version ({current_version}); nothing was installed.",
+            tag.trim_start_matches('v')
+        ))
+    }
+}
+
+/// An asset name from the release JSON must be a plain file name.
+/// Joining it onto the temp dir unsanitized would let a crafted
+/// name ("../../x64-setup.exe") write the verified package outside
+/// the temp folder.
+fn safe_asset_name(name: &str) -> Option<String> {
+    let base = std::path::Path::new(name).file_name()?.to_str()?;
+    if base == name && !base.is_empty() && !base.contains(['/', '\\']) {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn download_verified_update(current_version: &str) -> Result<std::path::PathBuf, String> {
     let body = fetch_text(LATEST_API)?;
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|_| "Release list unreadable.".to_string())?;
+    let (tag, _url) =
+        parse_release_json(&body).ok_or_else(|| "Release list unreadable.".to_string())?;
+    ensure_newer(current_version, &tag)?;
     let assets: Vec<ReleaseAsset> = value
         .get("assets")
         .and_then(|a| a.as_array())
@@ -224,9 +269,37 @@ pub fn download_verified_update() -> Result<std::path::PathBuf, String> {
             asset.name
         ));
     }
-    let path = std::env::temp_dir().join(&asset.name);
+    let file_name = safe_asset_name(&asset.name)
+        .ok_or_else(|| "The update package name is not valid.".to_string())?;
+    // Unique private staging dir: the old predictable
+    // temp_dir/<asset name> path could be pre-planted as a symlink
+    // on shared-temp systems, redirecting the write (and the later
+    // installer launch) to an attacker-chosen target.
+    let staging = std::env::temp_dir().join(format!("muse-deck-update-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&staging).map_err(|e| format!("Could not save the update: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = staging.join(&file_name);
     std::fs::write(&path, &bytes).map_err(|e| format!("Could not save the update: {e}"))?;
     Ok(path)
+}
+
+/// Single-quote a path for a PowerShell script. A username with an
+/// apostrophe (C:\\Users\\O'Brien\\...) used to break the generated
+/// script, so the installer silently never started while the app
+/// still exited.
+#[cfg(any(target_os = "windows", test))]
+fn powershell_quote(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "''"))
+}
+
+/// Single-quote a path for a POSIX sh script (same apostrophe bug).
+#[cfg(any(target_os = "macos", test))]
+fn sh_quote(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 /// Launch the platform installer for a verified package and return;
@@ -239,9 +312,9 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
         // NSIS silent install, then relaunch. The installer hooks
         // close the running app first (same as a manual upgrade).
         let script = format!(
-            "Start-Process -FilePath '{}' -ArgumentList '/S' -Wait; Start-Process -FilePath '{}'",
-            package.display(),
-            exe.display()
+            "Start-Process -FilePath {} -ArgumentList '/S' -Wait; Start-Process -FilePath {}",
+            powershell_quote(package),
+            powershell_quote(&exe)
         );
         std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
@@ -251,13 +324,13 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let script = format!(
-            "M=$(mktemp -d); hdiutil attach -nobrowse -mountpoint \"$M\" '{}' >/dev/null && \
-             APP=$(ls -d \"$M\"/*.app | head -1) && \
+            "M=$(mktemp -d); hdiutil attach -nobrowse -mountpoint \"$M\" {} >/dev/null && \
+             APP=$(ls -d \"$M\"/*.app | head -1) && [ -n \"$APP\" ] && \
              DEST=/Applications; [ -w \"$DEST\" ] || DEST=\"$HOME/Applications\"; \
              mkdir -p \"$DEST\"; rm -rf \"$DEST/$(basename \"$APP\")\"; \
              cp -R \"$APP\" \"$DEST/\"; hdiutil detach \"$M\" >/dev/null; \
              open \"$DEST/$(basename \"$APP\")\"",
-            package.display()
+            sh_quote(package)
         );
         std::process::Command::new("sh")
             .args(["-c", &script])
@@ -347,6 +420,36 @@ mod tests {
         assert!(parse_release_json(pre).is_none());
         assert!(parse_release_json("not json").is_none());
     }
+    #[test]
+    fn install_refuses_same_or_older_release() {
+        assert!(ensure_newer("0.3.7", "v0.3.8").is_ok());
+        assert!(ensure_newer("0.3.7", "v0.3.7").is_err());
+        assert!(ensure_newer("0.3.7", "v0.3.6").is_err());
+        assert!(ensure_newer("0.3.7", "nightly").is_err());
+    }
+
+    #[test]
+    fn asset_name_cannot_escape_temp_dir() {
+        assert_eq!(
+            safe_asset_name("Muse.Deck_0.3.8_x64-setup.exe").as_deref(),
+            Some("Muse.Deck_0.3.8_x64-setup.exe")
+        );
+        assert!(safe_asset_name("../../x64-setup.exe").is_none());
+        assert!(safe_asset_name("sub/dir/x64-setup.exe").is_none());
+        assert!(safe_asset_name("..\\..\\x64-setup.exe").is_none());
+    }
+
+    #[test]
+    fn installer_script_paths_are_quoted() {
+        let path = std::path::Path::new("C:\\Users\\O'Brien\\Muse Deck setup.exe");
+        assert_eq!(
+            powershell_quote(path),
+            "'C:\\Users\\O''Brien\\Muse Deck setup.exe'"
+        );
+        let mac = std::path::Path::new("/tmp/O'Brien/Muse Deck.dmg");
+        assert_eq!(sh_quote(mac), "'/tmp/O'\\''Brien/Muse Deck.dmg'");
+    }
+
     #[test]
     fn skip_this_version_silences_only_that_release() {
         assert!(should_offer("0.1.9", None, false));

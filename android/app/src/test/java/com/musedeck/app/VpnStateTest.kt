@@ -65,6 +65,24 @@ class VpnStateTest {
     }
 
     @Test
+    fun `bukti ip butuh baseline dan keluarga sama`() {
+        assertTrue(ipChangeProven("203.0.113.1", "198.51.100.2"))
+        assertFalse(ipChangeProven(null, "198.51.100.2"))
+        assertFalse(ipChangeProven("203.0.113.1", "203.0.113.1"))
+        // IPv4 vs IPv6 bukan bukti berganti lewat tunnel.
+        assertFalse(ipChangeProven("203.0.113.1", "2001:db8::1"))
+        assertTrue(ipChangeProven("2001:db8::1", "2001:db8::2"))
+        // Refresh basi saat connecting tidak menimpa ipNow.
+        val connecting = transition(
+            VpnState(), VpnEvent.ConnectStart("p", "P", "203.0.113.1")
+        )
+        assertEquals(
+            null,
+            transition(connecting, VpnEvent.IpRefresh("198.51.100.2")).ipNow
+        )
+    }
+
+    @Test
     fun `coba lagi dari failed masuk connecting terblokir`() {
         var s = transition(VpnState(), VpnEvent.ConnectStart("p1", "A", "1.1.1.1"))
         s = transition(s, VpnEvent.ConnectFail("gagal"))

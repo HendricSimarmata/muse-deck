@@ -53,10 +53,20 @@ pub fn finalize(path: &Path) -> PathBuf {
     if new_name == current {
         return path.to_path_buf();
     }
-    let target = unique_path(dir, &new_name);
+    // Reserve the target name atomically before renaming: two
+    // downloads finishing in the same second compute the same dated
+    // name, and a plain check-then-rename lets the second rename
+    // overwrite the first file on Unix. The empty placeholder is
+    // ours alone, so renaming over it cannot clobber anyone else.
+    let Some(target) = reserve_unique_path(dir, &new_name) else {
+        return path.to_path_buf();
+    };
     match std::fs::rename(path, &target) {
         Ok(()) => target,
-        Err(_) => path.to_path_buf(),
+        Err(_) => {
+            let _ = std::fs::remove_file(&target);
+            path.to_path_buf()
+        }
     }
 }
 
@@ -215,6 +225,10 @@ fn sanitize(raw: &str) -> String {
         .collect();
     let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
     let (mut stem, ext) = split_name(&cleaned);
+    // Windows strips trailing dots/spaces from the stem too
+    // ("CON .png" reaches the CON device, "name .png" collides with
+    // "name.png"), so trim them before the reserved-name check.
+    stem = stem.trim_end_matches(['.', ' ']).to_string();
     const RESERVED: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -222,8 +236,18 @@ fn sanitize(raw: &str) -> String {
     if RESERVED.contains(&stem.to_ascii_uppercase().as_str()) {
         stem = format!("{stem}_");
     }
-    if stem.chars().count() > 180 {
-        stem = stem.chars().take(180).collect();
+    // Cap by bytes, not chars: filesystems limit a name component
+    // to 255 bytes, and 180 multibyte chars can exceed that three
+    // times over, failing the download outright. Keep room for the
+    // extension and a " (n)" de-duplication suffix.
+    let ext_bytes = ext.as_deref().map(|e| e.len() + 1).unwrap_or(0);
+    let stem_budget = 200usize.saturating_sub(ext_bytes);
+    if stem.len() > stem_budget {
+        let mut cut = stem_budget;
+        while cut > 0 && !stem.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        stem.truncate(cut);
         stem = stem.trim_end_matches(['.', ' ']).to_string();
     }
     match ext {
@@ -241,6 +265,32 @@ fn split_name(name: &str) -> (String, Option<String>) {
         }
         _ => (name.to_string(), None),
     }
+}
+
+/// Like `unique_path`, but claims the name by creating an empty
+/// placeholder file (`create_new`), so concurrent finalizers can
+/// never pick the same target. Returns None when no name could be
+/// claimed (folder unwritable, absurd collision count).
+fn reserve_unique_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    let (stem, ext) = split_name(name);
+    let suffix = ext.map(|e| format!(".{e}")).unwrap_or_default();
+    for counter in 0..10_000u32 {
+        let candidate = if counter == 0 {
+            dir.join(name)
+        } else {
+            dir.join(format!("{stem} ({counter}){suffix}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Some(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// `dir/name`, or `dir/stem (n).ext` when taken. Never overwrites.
@@ -418,6 +468,18 @@ fn sniff(head: &[u8]) -> Option<Kind> {
         .collect();
     if lower.starts_with(b"<!doctype html") || lower.starts_with(b"<html") {
         return Some(kind("html", "document", &["htm"]));
+    }
+    // SVG is XML text: "<svg ...>" directly, or an XML declaration
+    // followed by an <svg> root within the head. Muse artifacts are
+    // often SVG; without this they landed as muse-download-*.bin.
+    if lower.starts_with(b"<svg")
+        || (lower.starts_with(b"<?xml")
+            && text
+                .windows(4)
+                .take(4096)
+                .any(|w| w.eq_ignore_ascii_case(b"<svg")))
+    {
+        return Some(kind("svg", "image", &[]));
     }
     if text.starts_with(b"{") || text.starts_with(b"[") {
         // Only call it JSON when the head also closes like JSON or
@@ -673,6 +735,31 @@ mod tests {
             std::fs::remove_file(&renamed).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_caps_bytes_and_reserved_stems() {
+        // 180 four-byte chars used to pass the char cap and exceed
+        // the 255-byte filename limit.
+        let name = meaningful(&format!("{}.png", "\u{1f600}".repeat(180))).unwrap();
+        assert!(name.len() <= 200, "{} bytes: {name}", name.len());
+        assert!(name.ends_with(".png"));
+        // Trailing space/dot in the stem must not reach Windows.
+        assert_eq!(meaningful("CON .png").unwrap(), "CON_.png");
+        assert_eq!(meaningful("report .pdf").unwrap(), "report.pdf");
+    }
+
+    #[test]
+    fn svg_is_sniffed() {
+        assert_eq!(
+            sniff(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").map(|k| k.ext),
+            Some("svg")
+        );
+        assert_eq!(
+            sniff(b"<?xml version=\"1.0\"?>\n<svg></svg>").map(|k| k.ext),
+            Some("svg")
+        );
+        assert_eq!(sniff(b"<?xml version=\"1.0\"?>\n<feed></feed>"), None);
     }
 
     #[test]

@@ -98,7 +98,21 @@ private val MIME_EXT = mapOf(
     "audio/mp4" to "m4a", "application/pdf" to "pdf",
     "application/zip" to "zip", "text/plain" to "txt",
     "text/html" to "html", "text/csv" to "csv",
-    "application/json" to "json", "text/markdown" to "md"
+    "application/json" to "json", "text/markdown" to "md",
+    // Ekstensi alias yang dipertahankan dari nama bermakna harus
+    // punya MIME-nya sendiri, kalau tidak penyimpanan (MediaStore/
+    // SAF) bisa menempelkan ekstensi kedua: report.docx.zip.
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document" to "docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" to "xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation" to "pptx",
+    "application/vnd.oasis.opendocument.text" to "odt",
+    "application/vnd.oasis.opendocument.spreadsheet" to "ods",
+    "application/vnd.oasis.opendocument.presentation" to "odp",
+    "application/epub+zip" to "epub",
+    "application/vnd.android.package-archive" to "apk",
+    "application/java-archive" to "jar",
+    "video/x-m4v" to "m4v", "image/heif" to "heif",
+    "audio/opus" to "opus", "audio/x-m4a" to "m4a"
 )
 
 fun mimeToExt(mime: String?): String? =
@@ -155,7 +169,7 @@ fun meaningfulDownloadName(raw: String?): String? {
 fun contentDispositionFileName(header: String?): String? {
     if (header.isNullOrBlank()) return null
     val star = Regex(
-        """filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)"""
+        """filename\*\s*=\s*(?:UTF-8|utf-8)'[^']*'([^;]+)"""
     ).find(header)?.groupValues?.get(1)?.trim()?.trim('"')
     if (!star.isNullOrEmpty()) {
         return try {

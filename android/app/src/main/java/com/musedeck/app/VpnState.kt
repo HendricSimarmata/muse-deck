@@ -83,7 +83,29 @@ fun transition(state: VpnState, event: VpnEvent): VpnState = when (event) {
         message = "VPN mati — memakai IP asli.",
         generation = state.generation + 1
     )
-    is VpnEvent.IpRefresh -> state.copy(ipNow = event.ipNow ?: state.ipNow)
+    // Refresh IP hanya untuk keadaan stabil. Hasil probe basi yang
+    // tiba saat CONNECTING/FAILED tidak boleh menimpa ipNow.
+    is VpnEvent.IpRefresh ->
+        if (state.status == VpnStatus.DIRECT ||
+            state.status == VpnStatus.CONNECTED
+        ) {
+            state.copy(ipNow = event.ipNow ?: state.ipNow)
+        } else {
+            state
+        }
+}
+
+/**
+ * Bukti IP benar-benar berganti lewat tunnel: baseline IP asli harus
+ * diketahui, IP sekarang berbeda, dan keluarganya sama. Baseline
+ * IPv4 vs IP tunnel IPv6 (atau sebaliknya) bukan bukti — itu bisa
+ * sekadar endpoint probe yang menjawab keluarga lain padahal trafik
+ * tetap keluar direct.
+ */
+fun ipChangeProven(ipBefore: String?, ipNow: String?): Boolean {
+    if (ipBefore.isNullOrBlank() || ipNow.isNullOrBlank()) return false
+    if (ipBefore == ipNow) return false
+    return ipBefore.contains(':') == ipNow.contains(':')
 }
 
 fun isCurrent(state: VpnState, generation: Long): Boolean = state.generation == generation
