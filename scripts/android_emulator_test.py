@@ -358,6 +358,7 @@ PRIVACY_TARGETS = (
     "Kelola profil VPN", "Manage VPN profiles",
     "terpilih:", "selected:",
     "Belum ada unduhan", "No downloads yet",
+    "Fail-closed (selalu nyala)", "Fail-closed (always on)",
 )
 
 
