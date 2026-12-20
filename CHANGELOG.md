@@ -3,6 +3,19 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.3.7 (unified release — all platforms)
+
+- **Timezone no longer sticks to the previous VPN profile.**
+  Switching profiles (e.g. Singapore → Tokyo) now updates the
+  timezone/language every open account page reports, without
+  restarting the app: isolation configs carry a generation so a
+  stale stored config can never override the current profile,
+  the config push and page reload happen atomically, and a page
+  that booted with a stale config self-heals with one controlled
+  reload. Login sessions are untouched. Android reloads every
+  awake account on profile switch/connect, not just the active
+  one, and isolation always follows the selected profile.
+
 ## v0.3.6 (unified release — all platforms)
 
 - **Download & install updates in-app.** The update card/dialog

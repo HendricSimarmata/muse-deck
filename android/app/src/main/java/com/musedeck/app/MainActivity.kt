@@ -1721,7 +1721,10 @@ class MainActivity : AppCompatActivity() {
         return effectiveIsolation(
             store.isolation,
             vpnDesired = vpnState.vpnDesired,
-            profileName = vpnState.profileName ?: selected?.name,
+            // Selalu profil TERPILIH, bukan nama profil koneksi
+            // terakhir: sesudah ganti profil (VPN mati sekalipun)
+            // timezone lama tidak boleh nyangkut.
+            profileName = selected?.name,
             endpoint = selected?.endpoint
         )
     }
@@ -1743,7 +1746,12 @@ class MainActivity : AppCompatActivity() {
         if (script == lastIsolationScript && !reload) return
         for (web in webViews.values) applyIsolation(web)
         popupWebView?.let { applyIsolation(it) }
-        if (reload && !vpnState.blocked) activeWebView()?.reload()
+        // Reload SEMUA akun On, bukan cuma yang aktif: akun lain yang
+        // sudah terbuka tidak boleh tetap melaporkan timezone profil
+        // sebelumnya (bug desktop v0.3.6, pola sama di Android).
+        if (reload && !vpnState.blocked) {
+            for (web in webViews.values) if (web.url != null) web.reload()
+        }
     }
 
     /**
@@ -3941,11 +3949,13 @@ class MainActivity : AppCompatActivity() {
                             store.selectedProfileId = profile.id
                             updateManageProfilesLabel()
                             if (vpnState.vpnDesired) requestConnect(profile)
+                            else refreshIsolation(reload = true)
                         }
                         1 -> nameInputDialog(s("Ganti nama profil", "Rename profile"), profile.name, s("Simpan", "Save")) { name ->
                             store.renameProfile(profile.id, name)
                             profiles = store.loadProfiles()
                             updateManageProfilesLabel()
+                            refreshIsolation(reload = true)
                                             }
                         2 -> confirmDeleteProfile(profile)
                     }
@@ -3979,6 +3989,7 @@ class MainActivity : AppCompatActivity() {
                 store.deleteProfile(profile.id)
                 profiles = store.loadProfiles()
                 updateManageProfilesLabel()
+                refreshIsolation(reload = true)
                         toast(s("Profil dihapus.", "Profile deleted."))
             }
             .setNegativeButton(s("Batal", "Cancel"), null)
@@ -4011,7 +4022,8 @@ class MainActivity : AppCompatActivity() {
                                         store.selectedProfileId = profile.id
                                     }
                                     updateManageProfilesLabel()
-                                                                toast(
+                                    refreshIsolation(reload = true)
+                                    toast(
                                         s(
                                             "Profil \"${profile.name}\" tersimpan " +
                                                 "terenkripsi. Nyalakan tombol VPN " +
@@ -4106,7 +4118,7 @@ class MainActivity : AppCompatActivity() {
                 if (!isCurrent(vpnState, generation)) return@runOnUiThread
                 dispatch(VpnEvent.IpRefresh(ip))
                 renderState()
-                activeWebView()?.reload()
+                for (w in webViews.values) if (w.url != null) w.reload()
             }
         }
     }
@@ -4179,7 +4191,10 @@ class MainActivity : AppCompatActivity() {
                         renderState()
                         startMonitor(generation)
                         val web = activeWebView()
-                        if (web?.url == null) web?.loadUrl(HOME_URL) else web.reload()
+                        if (web?.url == null) web?.loadUrl(HOME_URL)
+                        // Semua akun On reload dengan isolation profil
+                        // baru, bukan cuma akun aktif.
+                        for (w in webViews.values) if (w.url != null) w.reload()
                     } else {
                         val reason = when {
                             lastSeenIp != null && lastSeenIp == lastDirectIp -> s(

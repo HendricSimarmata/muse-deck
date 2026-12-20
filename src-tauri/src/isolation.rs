@@ -509,8 +509,41 @@ pub fn effective(
     }
 }
 
+/// Monotonic config generation. The init script embedded in a
+/// webview is frozen at creation time, while updates arrive later
+/// via localStorage — and a stored config from a previous profile
+/// (account slept through the switch, app restarted) must never win
+/// over the fresher embedded one. Field bug v0.3.6: Tokyo profile
+/// active, sidebar Asia/Tokyo, page still reported Asia/Singapore
+/// because the stored SG config unconditionally overrode the
+/// embedded Tokyo one. Generation decides: newer wins, either way.
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    // Seed from wall clock so generations stay comparable across
+    // app restarts (stored config vs new embedded config), then
+    // stay strictly increasing within the process.
+    let mut current = GEN.load(Ordering::SeqCst);
+    loop {
+        let next = if current < now_ms {
+            now_ms
+        } else {
+            current + 1
+        };
+        match GEN.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 fn config_json(eff: &EffectiveIsolation) -> String {
     serde_json::json!({
+        "gen": next_generation(),
         "timezone": eff.timezone,
         "language": eff.language,
         "geolocation": eff.geolocation,
@@ -529,10 +562,49 @@ fn config_json(eff: &EffectiveIsolation) -> String {
 /// the reload that applies it — account webviews are never recreated
 /// for this (see AGENTS.md, the 0x8007139F lesson).
 pub fn update_script(eff: &EffectiveIsolation) -> String {
+    let config = config_json(eff);
     format!(
-        "try{{localStorage.setItem('__museDeckIsolation',{});window.__museDeckIsolation={};}}catch(e){{}}",
-        serde_json::to_string(&config_json(eff)).unwrap_or_else(|_| "\"{}\"".to_string()),
-        config_json(eff),
+        "try{{localStorage.setItem('__museDeckIsolation',{});window.__museDeckIsolation={config};}}catch(e){{}}",
+        serde_json::to_string(&config).unwrap_or_else(|_| "\"{}\"".to_string()),
+    )
+}
+
+/// Update + reload in ONE eval. Splitting them (eval, then a native
+/// reload) races: the reload can win, the page re-reads the previous
+/// profile's stored config, and the old timezone sticks — the other
+/// half of the v0.3.6 field bug. Session cookies are untouched.
+pub fn update_and_reload_script(eff: &EffectiveIsolation) -> String {
+    format!(
+        "{}try{{location.reload();}}catch(e){{}}",
+        update_script(eff)
+    )
+}
+
+/// Self-heal after a page load: if the page booted with a stale
+/// config (stored config from a previous profile, missed update),
+/// store the current one and reload exactly once per generation.
+/// The page may already have reported the stale timezone at boot,
+/// so a live-config patch alone is not enough.
+pub fn reassert_script(eff: &EffectiveIsolation) -> String {
+    let config = config_json(eff);
+    format!(
+        r#"try{{
+  var want = {config};
+  var have = window.__museDeckIsolation || {{}};
+  if (have.timezone !== want.timezone || have.language !== want.language ||
+      have.geolocation !== want.geolocation || have.blockWebrtc !== want.blockWebrtc) {{
+    localStorage.setItem('__museDeckIsolation', JSON.stringify(want));
+    window.__museDeckIsolation = want;
+    var guard = '__museDeckIsolationReloaded';
+    if (sessionStorage.getItem(guard) !== String(want.gen)) {{
+      sessionStorage.setItem(guard, String(want.gen));
+      location.reload();
+    }}
+  }} else {{
+    localStorage.setItem('__museDeckIsolation', JSON.stringify(want));
+    window.__museDeckIsolation = want;
+  }}
+}}catch(e){{}}"#
     )
 }
 
@@ -545,8 +617,17 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
   var embedded = {config};
   var cfg = embedded;
   try {{
-    var stored = localStorage.getItem('__museDeckIsolation');
-    if (stored) cfg = JSON.parse(stored);
+    var storedRaw = localStorage.getItem('__museDeckIsolation');
+    if (storedRaw) {{
+      var stored = JSON.parse(storedRaw);
+      // Newer generation wins. A stored config only overrides the
+      // embedded one when it was pushed after this webview was
+      // created; a leftover from a previous profile (account slept
+      // through the switch, app restarted) loses to the embedded
+      // current config instead of sticking forever.
+      if (stored && typeof stored.gen === 'number' &&
+          stored.gen > (embedded.gen || 0)) cfg = stored;
+    }}
   }} catch (e) {{}}
   window.__museDeckIsolation = cfg;
   function conf() {{ return window.__museDeckIsolation || embedded; }}
@@ -975,5 +1056,42 @@ mod tests {
         let update = update_script(&eff);
         assert!(update.contains("__museDeckIsolation"));
         assert!(update.contains("Asia/Singapore"));
+    }
+
+    #[test]
+    fn newer_generation_wins_over_stale_stored_config() {
+        // v0.3.6 field bug: Tokyo profile active but the page kept
+        // reporting Asia/Singapore from a stored config that
+        // unconditionally overrode the embedded one.
+        let settings = IsolationSettings::default();
+        let sg = profile("SG - Laksa", "sin-17.example.invalid");
+        let tokyo = profile("tokyo", "hnd-287.example.invalid");
+        let sg_eff = effective(&settings, &RoutePref::Vpn, Some(&sg));
+        let tokyo_eff = effective(&settings, &RoutePref::Vpn, Some(&tokyo));
+        let gen_of = |script: &str| -> u64 {
+            let start = script.find("\"gen\":").unwrap() + 6;
+            script[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap()
+        };
+        let stored_sg = update_script(&sg_eff);
+        let embedded_tokyo = init_script(&tokyo_eff);
+        // Stored SG config pushed before this webview existed has a
+        // lower generation than the embedded Tokyo config, so the
+        // init script's newer-wins rule keeps Tokyo.
+        assert!(gen_of(&embedded_tokyo) > gen_of(&stored_sg));
+        assert!(embedded_tokyo.contains("stored.gen > (embedded.gen || 0)"));
+        // An update pushed after creation wins over the embedded one.
+        assert!(gen_of(&update_script(&tokyo_eff)) > gen_of(&embedded_tokyo));
+        // Reload rides in the same eval as the config write (no race).
+        let atomic = update_and_reload_script(&tokyo_eff);
+        assert!(atomic.find("Asia/Tokyo").unwrap() < atomic.find("location.reload()").unwrap());
+        // Reassert reloads once when the booted config is stale.
+        let reassert = reassert_script(&tokyo_eff);
+        assert!(reassert.contains("have.timezone !== want.timezone"));
+        assert!(reassert.contains("location.reload()"));
     }
 }

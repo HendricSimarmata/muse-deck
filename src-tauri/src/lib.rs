@@ -857,8 +857,19 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 )
             }
         })
-        .on_page_load(move |_webview, payload| {
+        .on_page_load(move |webview, payload| {
             if matches!(payload.event(), PageLoadEvent::Finished) {
+                // Self-heal isolation: a page that booted on a stale
+                // stored config (previous VPN profile) gets the
+                // current config + one controlled reload, instead of
+                // reporting the old timezone for the whole session.
+                {
+                    let state = app_load.state::<AppState>();
+                    let store = state.store.lock().unwrap();
+                    let eff = current_effective_for(&store, &account_id);
+                    drop(store);
+                    let _ = webview.eval(isolation::reassert_script(&eff));
+                }
                 let url = payload.url().to_string();
                 let state = app_load.state::<AppState>();
                 let mut store = state.store.lock().unwrap();
@@ -1002,6 +1013,13 @@ fn show_active_account_webview(app: &AppHandle) {
 /// for this; the init script reads the updated config from
 /// localStorage on reload.
 fn refresh_isolation(app: &AppHandle, reload: bool) {
+    refresh_isolation_for(app, reload, None);
+}
+
+/// `only_labels` restricts the push to webviews that already existed
+/// before a route change; freshly created ones already embed the
+/// current config and must not be reloaded mid-first-load.
+fn refresh_isolation_for(app: &AppHandle, reload: bool, only_labels: Option<&[String]>) {
     // Per account: microphone/camera state in the config differs by
     // account, so each page gets its own script.
     let (scripts, traffic_allowed) = {
@@ -1012,21 +1030,33 @@ fn refresh_isolation(app: &AppHandle, reload: bool) {
             .state
             .accounts
             .iter()
+            .filter(|account| {
+                only_labels
+                    .map(|labels| labels.contains(&account_label(&account.id)))
+                    .unwrap_or(true)
+            })
             .map(|account| {
+                let eff = current_effective_for(&store, &account.id);
                 (
                     account.id.clone(),
-                    isolation::update_script(&current_effective_for(&store, &account.id)),
+                    // Reload rides inside the same eval as the config
+                    // write; a separate native reload races it and
+                    // the page can reboot on the previous profile's
+                    // timezone (v0.3.6 field bug).
+                    if reload && traffic_allowed {
+                        isolation::update_and_reload_script(&eff)
+                    } else {
+                        isolation::update_script(&eff)
+                    },
                 )
             })
             .collect();
         (scripts, traffic_allowed)
     };
+    let _ = traffic_allowed;
     for (account_id, script) in &scripts {
         if let Some(webview) = app.get_webview(&account_label(account_id)) {
             let _ = webview.eval(script);
-            if reload && traffic_allowed {
-                let _ = webview.reload();
-            }
         }
     }
 }
@@ -1502,18 +1532,16 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
             // permanent account webviews exist, show the active one, and
             // reload pages that were open on the old route.
             state.forwarder.set_mode(upstream);
-            // The route decides what Auto isolation presents (e.g.
-            // Asia/Singapore on a Singapore VPN), so push the new
-            // config before the reload below applies it.
-            refresh_isolation(app, false);
             match ensure_account_webviews(app) {
                 Ok(existing_labels) => {
                     show_active_account_webview(app);
-                    for label in existing_labels {
-                        if let Some(webview) = app.get_webview(&label) {
-                            let _ = webview.reload();
-                        }
-                    }
+                    // The selected profile decides what Auto isolation
+                    // presents (e.g. Asia/Tokyo on a Tokyo VPN). Push
+                    // the new config + reload atomically to pages that
+                    // were open on the old profile, so no account keeps
+                    // reporting the previous timezone; fresh webviews
+                    // already embed the current config.
+                    refresh_isolation_for(app, true, Some(&existing_labels));
                 }
                 Err(e) => {
                     // Never leave a half-open state: block again and
@@ -2010,6 +2038,10 @@ fn import_profile_inner(
         // The imported profile is now selected; reconnect through it
         // instead of silently staying on the previous tunnel.
         request_route(app.clone(), RoutePref::Vpn);
+    } else {
+        // Selected profile changed: isolation follows it immediately,
+        // VPN off included.
+        refresh_isolation(app, true);
     }
     Ok(snapshot(app))
 }
@@ -2064,6 +2096,9 @@ async fn select_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
         matches!(store.state.route, RoutePref::Vpn)
     };
     emit_state(&app);
+    // Live config follows the new profile right away; the route
+    // reconnect below reloads pages atomically once verified.
+    refresh_isolation(&app, false);
     if route_is_vpn {
         // Switching profile while connected must reconnect through
         // the new profile (fail-closed), never silently stay on the
@@ -2115,6 +2150,10 @@ async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
     if reapply_vpn {
         // Never keep a tunnel running on a deleted profile.
         request_route(app.clone(), RoutePref::Vpn);
+    } else {
+        // Selection may have fallen back to another profile (or none
+        // -> neutral UTC): pages must follow at once.
+        refresh_isolation(&app, true);
     }
     Ok(snapshot(&app))
 }
