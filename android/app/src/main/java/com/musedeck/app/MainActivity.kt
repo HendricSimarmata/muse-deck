@@ -1874,7 +1874,7 @@ class MainActivity : AppCompatActivity() {
                 active?.let { avatarColor(it.id) } ?: accent, 980
             )
         }
-        accountsBadge?.text = accounts.size.toString()
+        accountsBadge?.text = String.format(Locale.US, "%d", accounts.size)
         accountsBadge?.contentDescription = s(
             "${accounts.size} akun", "${accounts.size} accounts"
         )
