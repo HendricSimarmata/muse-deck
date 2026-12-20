@@ -198,11 +198,6 @@ pub struct State {
     /// preference is what a wide window returns to.
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
-    /// Shell layout density: "comfortable" | "compact". Absent in
-    /// older state files: compact (the ultra-compact hub default).
-    /// An explicitly saved choice is never overwritten.
-    #[serde(default = "default_density")]
-    pub density: String,
     /// Recent app events, oldest first, capped at ACTIVITY_CAP.
     /// Details are machine labels only (route kind, profile kind,
     /// update version, file extension) — never account names,
@@ -241,19 +236,7 @@ pub const ACTIVITY_KINDS: &[&str] = &[
     "download-done",
 ];
 
-pub fn valid_density(value: &str) -> bool {
-    matches!(value, "comfortable" | "compact")
-}
-
 impl State {
-    pub fn set_density(&mut self, density: &str) -> Result<(), String> {
-        if !valid_density(density) {
-            return Err("Density must be \"comfortable\" or \"compact\".".to_string());
-        }
-        self.density = density.to_string();
-        Ok(())
-    }
-
     pub fn set_account_pinned(&mut self, account_id: &str, pinned: bool) -> Result<(), String> {
         let Some(account) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
             return Err("That account no longer exists.".to_string());
@@ -325,14 +308,6 @@ fn default_zoom() -> f64 {
     1.0
 }
 
-/// The one density default (compact hub). Repair paths in lib.rs
-/// and backup.rs call this instead of hard-coding a value, so the
-/// default cannot drift between fresh state, damaged state, and
-/// imported backups.
-pub fn default_density() -> String {
-    "compact".to_string()
-}
-
 impl Default for State {
     fn default() -> Self {
         State {
@@ -361,7 +336,6 @@ impl Default for State {
             notifications_enabled: true,
             notification_sound: true,
             sidebar_open: true,
-            density: default_density(),
             activity: Vec::new(),
         }
     }
@@ -1246,23 +1220,19 @@ mod tests {
     }
 
     #[test]
-    fn pin_and_density_defaults_and_validation() {
-        // State written before pinned/density/activity existed.
+    fn pin_defaults_and_validation() {
+        // State written before pinned/activity existed.
         let mut state: State = serde_json::from_str(
             r#"{"accounts":[{"id":"a1","name":"Work","profileId":"11111111-1111-4111-8111-111111111111","lastUrl":null}]}"#,
         )
         .unwrap();
         assert!(!state.accounts[0].pinned);
-        // No saved choice yet: the ultra-compact hub is the default.
-        assert_eq!(state.density, "compact");
-        assert_eq!(State::default().density, "compact");
         assert!(state.activity.is_empty());
 
-        // An explicitly saved Comfortable choice is never
-        // overwritten by the compact default.
-        let saved: State =
+        // A legacy density field from the removed two-mode layout
+        // is ignored, not an error.
+        let _saved: State =
             serde_json::from_str(r#"{"accounts":[],"density":"comfortable"}"#).unwrap();
-        assert_eq!(saved.density, "comfortable");
 
         state.set_account_pinned("a1", true).unwrap();
         assert!(state.accounts[0].pinned);
@@ -1270,18 +1240,10 @@ mod tests {
         assert!(!state.accounts[0].pinned);
         assert!(state.set_account_pinned("missing", true).is_err());
 
-        state.set_density("compact").unwrap();
-        assert_eq!(state.density, "compact");
-        state.set_density("comfortable").unwrap();
-        assert!(state.set_density("roomy").is_err());
-        assert_eq!(state.density, "comfortable", "rejected value not stored");
-
         // Both survive a serialize roundtrip (restart persistence).
         state.set_account_pinned("a1", true).unwrap();
-        state.set_density("compact").unwrap();
         let back: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert!(back.accounts[0].pinned);
-        assert_eq!(back.density, "compact");
     }
 
     #[test]

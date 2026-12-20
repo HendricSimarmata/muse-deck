@@ -239,9 +239,6 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     if !matches!(state.theme.as_str(), "auto" | "light" | "dark") {
         state.theme = "auto".to_string();
     }
-    if !crate::store::valid_density(&state.density) {
-        state.density = crate::store::default_density();
-    }
     // Activity entries: known kinds and clean machine-label
     // details only, capped — a backup must not smuggle arbitrary
     // strings into the shell. Account ids may legitimately point

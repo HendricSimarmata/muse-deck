@@ -90,4 +90,27 @@ class VpnStateTest {
         assertEquals(VpnStatus.CONNECTING, s.status)
         assertTrue(s.blocked)
     }
+
+    @Test
+    fun `ip terverifikasi hanya connected plus bukti berganti`() {
+        var s = transition(
+            VpnState(),
+            VpnEvent.ConnectStart("p", "SG", "203.0.113.1")
+        )
+        // Menyambung: belum terverifikasi walau IP terlihat.
+        assertFalse(ipVerifiedOk(s, "203.0.113.1"))
+        s = transition(s, VpnEvent.ConnectOk("198.51.100.2"))
+        assertTrue(ipVerifiedOk(s, "203.0.113.1"))
+        // Baseline hilang: connected saja bukan bukti.
+        assertFalse(ipVerifiedOk(s.copy(ipBefore = null), null))
+        // IP sama dengan asli: bukan terverifikasi.
+        assertFalse(ipVerifiedOk(s, "198.51.100.2"))
+        // Direct tidak pernah terverifikasi.
+        assertFalse(
+            ipVerifiedOk(
+                transition(s, VpnEvent.GoDirect("203.0.113.1")),
+                "203.0.113.1"
+            )
+        )
+    }
 }

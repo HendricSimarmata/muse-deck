@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PROVIDERS, providerById } from "./providers";
-import { setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
+import { applyStaticI18n, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 
 interface Account {
@@ -137,9 +137,6 @@ interface Snapshot {
   notificationsEnabled: boolean;
   notificationSound: boolean;
   sidebarOpen: boolean;
-  /** Row density ("comfortable" | "compact") when the backend
-   *  persists it via set_density; absent = localStorage fallback. */
-  density?: string;
   /** Agent radar snapshot: map accountId -> status, or a list of
    *  { accountId/account_id/id, status }. Either naming accepted. */
   agentStatus?: unknown;
@@ -154,19 +151,20 @@ interface Snapshot {
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 let snapshot: Snapshot | null = null;
+let staticI18nApplied = false;
 let connectingSince: number | null = null;
 let connectingTimer: number | undefined;
 let manualType = "socks5";
 let toastTimer: number | undefined;
 
 // ------------------------------------------------- profile hub state
-// Compact account hub: density, search/filter/sort, pins, agent
-// radar, decision inbox, activity log. Density/pins persist via
-// backend commands (set_density / set_account_pinned) when they
-// exist; until then localStorage is the fallback store. No
+// Ultra-compact account column (single density — there is no
+// Comfortable mode): search/filter/sort, pins, agent radar,
+// decision inbox, activity log. Pins persist via the backend
+// command when it exists; localStorage is the fallback store. No
 // token/quota numbers are ever shown — session + agent status only.
 
-type Density = "comfortable" | "compact";
+type PanelId = "accounts" | "route" | "privacy" | "settings";
 type AccountFilter = "all" | "on" | "sleeping" | "pinned";
 type AccountSort = "name" | "recent" | "pinned";
 type AgentStatusKind = "working" | "done" | "stuck" | "waiting-approval";
@@ -192,10 +190,59 @@ function storageSet(key: string, value: string) {
   }
 }
 
-// Ultra-compact hub by default; only an explicitly saved
-// Comfortable choice (here or in the backend snapshot) wins.
-let density: Density =
-  storageGet("muse-deck.density") === "comfortable" ? "comfortable" : "compact";
+const TZ_COUNTRY: Record<string, string> = {
+  "Asia/Singapore": "SG", "Australia/Sydney": "AU",
+  "Australia/Melbourne": "AU", "Australia/Perth": "AU",
+  "Australia/Brisbane": "AU", "Pacific/Auckland": "NZ",
+  "Asia/Tokyo": "JP", "Asia/Seoul": "KR", "Asia/Hong_Kong": "HK",
+  "Asia/Taipei": "TW", "Asia/Kuala_Lumpur": "MY",
+  "Asia/Jakarta": "ID", "Asia/Bangkok": "TH", "Asia/Manila": "PH",
+  "Asia/Ho_Chi_Minh": "VN", "Asia/Kolkata": "IN", "Asia/Dubai": "AE",
+  "Europe/London": "GB", "Europe/Dublin": "IE", "Europe/Paris": "FR",
+  "Europe/Berlin": "DE", "Europe/Amsterdam": "NL",
+  "Europe/Zurich": "CH", "Europe/Bucharest": "RO",
+  "Europe/Warsaw": "PL", "Europe/Oslo": "NO",
+  "America/Mexico_City": "MX", "Europe/Stockholm": "SE",
+  "Europe/Madrid": "ES", "Europe/Rome": "IT",
+  "America/New_York": "US", "America/Chicago": "US",
+  "America/Denver": "US", "America/Los_Angeles": "US",
+  "America/Toronto": "CA", "America/Sao_Paulo": "BR",
+  "Africa/Johannesburg": "ZA",
+};
+
+/** Country code pages effectively present as: timezone first
+ *  (the route location), then the language region. "" when the
+ *  user picked System isolation (no spoofed location to name). */
+function routeCountryCode(snap: Snapshot): string {
+  const eff = snap.effectiveIsolation;
+  if (eff.timezone && TZ_COUNTRY[eff.timezone]) return TZ_COUNTRY[eff.timezone];
+  const region = eff.language?.split("-")[1];
+  return region && /^[A-Za-z]{2}$/.test(region) ? region.toUpperCase() : "";
+}
+
+const AVATAR_COLORS = [
+  "#0a84ff", "#248a3d", "#bf5af2", "#ff375f", "#c93400",
+  "#0071a4", "#8e6e00", "#5e5ce6", "#ac8e68", "#30b0c7",
+];
+function avatarColor(account: Account): string {
+  let hash = 0;
+  for (const ch of account.id + account.name) {
+    hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  }
+  return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+}
+
+let activePanel: PanelId = "accounts";
+/** Route country code shown on every account row (e.g. "SG"),
+ *  derived from the effective isolation timezone/language. */
+let currentCountryCode = "";
+/** Last memory figure actually measured by Clean up, in MB.
+ *  The backend snapshot carries no live RAM number, so the status
+ *  strip shows this (labelled ±) or "—" — never an invented one. */
+let lastRamMb: number | null = (() => {
+  const raw = Number(storageGet("muse-deck.lastRamMb"));
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
+})();
 let accountQuery = "";
 let accountFilter: AccountFilter = "all";
 let accountSort: AccountSort = "name";
@@ -536,12 +583,14 @@ function fitModal() {
  * webviews are hidden; closing the modal restores the active one.
  */
 // ------------------------------------------------------------ drawer
-// Wide windows: the sidebar is a column the ☰ button collapses
-// (preference persisted in the Rust store). Narrow windows
-// (<=760px, phone-like): the sidebar becomes an overlay drawer,
-// closed by default, opened with ☰, closed by scrim/Escape/picking
-// an account. The persisted wide preference is untouched by narrow
-// toggling, so widening the window returns to the remembered layout.
+// Wide windows: the 200px panel column is what the ☰ button
+// collapses (preference persisted in the Rust store); the 44px
+// icon rail always stays. Narrow windows (<=760px, phone-like,
+// down to 380px): the column becomes an overlay drawer beside
+// the rail, closed by default, opened with ☰ or a rail icon,
+// closed by scrim/Escape/picking an account. The persisted wide
+// preference is untouched by narrow toggling, so widening the
+// window returns to the remembered layout.
 const NARROW_QUERY = "(max-width: 760px)";
 let sidebarOpenPref = true;
 let drawerOpen = false;
@@ -607,6 +656,19 @@ function closeDrawer(returnFocus = false) {
   if (returnFocus) $("drawer-toggle").focus();
 }
 
+function persistSidebarPref() {
+  // Persist the wide preference; revert honestly if the store write
+  // fails so the UI never claims a remembered state it did not save.
+  const wanted = sidebarOpenPref;
+  void invoke<Snapshot>("set_sidebar_open", { open: wanted })
+    .then((snap) => render(snap))
+    .catch((error) => {
+      sidebarOpenPref = !wanted;
+      syncDrawer();
+      fail(error);
+    });
+}
+
 function toggleSidebar() {
   closeAccountSheet();
   if (isNarrowWindow()) {
@@ -618,16 +680,71 @@ function toggleSidebar() {
   }
   sidebarOpenPref = !sidebarOpenPref;
   syncDrawer();
-  // Persist the wide preference; revert honestly if the store write
-  // fails so the UI never claims a remembered state it did not save.
-  const wanted = sidebarOpenPref;
-  void invoke<Snapshot>("set_sidebar_open", { open: wanted })
-    .then((snap) => render(snap))
-    .catch((error) => {
-      sidebarOpenPref = !wanted;
+  persistSidebarPref();
+}
+
+/** Switch which panel the 200px column shows (rail icons). */
+function setPanel(panel: PanelId) {
+  activePanel = panel;
+  for (const id of ["accounts", "route", "privacy", "settings"] as PanelId[]) {
+    $(`panel-${id}`).classList.toggle("hidden", id !== panel);
+  }
+  document.querySelectorAll<HTMLButtonElement>(".rail-btn[data-panel]").forEach((button) => {
+    const active = button.dataset.panel === panel;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  // The virtual list measures its viewport; re-window after the
+  // panel (and its height) becomes visible again.
+  if (panel === "accounts") renderAccountWindow();
+}
+
+/** Make the column visible without toggling it shut: rail icons,
+ *  top-bar search/settings and status-strip items land here. */
+function ensureColumnVisible() {
+  if (isNarrowWindow()) {
+    if (!drawerOpen) {
+      drawerOpen = true;
       syncDrawer();
-      fail(error);
+    }
+    return;
+  }
+  if (!sidebarOpenPref) {
+    sidebarOpenPref = true;
+    syncDrawer();
+    persistSidebarPref();
+  }
+}
+
+function showPanel(panel: PanelId) {
+  setPanel(panel);
+  ensureColumnVisible();
+}
+
+function wireRail() {
+  document.querySelectorAll<HTMLButtonElement>(".rail-btn[data-panel]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const panel = button.dataset.panel as PanelId;
+      // Clicking the active panel's icon collapses the column
+      // (wide) / closes the drawer (narrow), like the ☰ button.
+      if (panel === activePanel && sidebarVisible()) {
+        toggleSidebar();
+        return;
+      }
+      showPanel(panel);
     });
+  });
+  $("topbar-search").addEventListener("click", () => {
+    showPanel("accounts");
+    const search = $<HTMLInputElement>("account-search");
+    search.focus();
+    search.select();
+  });
+  $("topbar-settings").addEventListener("click", () => showPanel("settings"));
+  $("status-route").addEventListener("click", () => showPanel("route"));
+  $("status-ram").addEventListener("click", () => showPanel("settings"));
+  $("status-download").addEventListener("click", () => showPanel("settings"));
+  $("status-warnings").addEventListener("click", () => showPanel("settings"));
 }
 
 function wireDrawer() {
@@ -905,6 +1022,94 @@ function snapshotLanguage(snap: Snapshot): UiLanguage {
       : "en";
 }
 
+/** Last finished download from the backend activity log
+ *  (kind "download-done", detail = file extension). The snapshot
+ *  has no dedicated field, so this is the honest source; null
+ *  when nothing has finished yet. */
+function lastDownload(snap: Snapshot): { ext: string; at: number } | null {
+  const raw = snap.activity ?? snap.activityLog ?? snap.activity_log;
+  if (!Array.isArray(raw)) return null;
+  let best: { ext: string; at: number } | null = null;
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    if (obj.kind !== "download-done") continue;
+    const rawAt = obj.ts ?? obj.at ?? obj.time ?? obj.timestamp ?? obj.createdAt;
+    const at =
+      typeof rawAt === "number" && rawAt > 0
+        ? rawAt < 1e12 ? rawAt * 1000 : rawAt
+        : 0;
+    const ext = typeof obj.detail === "string" && obj.detail ? obj.detail : "";
+    if (!best || at >= best.at) best = { ext, at };
+  }
+  return best;
+}
+
+/** 22px status strip: route state, IP proof, timezone/language
+ *  following the route, last measured RAM, last download. Every
+ *  value comes from the snapshot/activity log — nothing invented. */
+function renderStatusStrip(snap: Snapshot) {
+  const route = $("status-route");
+  const routeText =
+    snap.phase === "connected"
+      ? snap.route.kind === "manual"
+        ? t("statusProxyOn")
+        : snap.route.kind === "xray"
+          ? t("statusXrayOn")
+          : snap.route.kind === "ssh"
+            ? t("statusSshOn")
+            : t("statusVpnOn")
+      : snap.phase === "connecting"
+        ? t("statusConnecting")
+        : snap.phase === "failed"
+          ? t("statusBlocked")
+          : t("statusDirect");
+  route.textContent = `${snap.phase === "connected" ? "● " : ""}${routeText}`;
+  route.className = `status-item${
+    snap.phase === "connected"
+      ? " route-on"
+      : snap.phase === "connecting"
+        ? " route-busy"
+        : snap.phase === "failed"
+          ? " route-fail"
+          : ""
+  }`;
+  $("status-ip").textContent =
+    snap.phase === "connected" && snap.publicIp
+      ? t("statusIpVerified", { ip: snap.publicIp })
+      : snap.phase === "off" && snap.publicIp
+        ? t("statusIpPublic", { ip: snap.publicIp })
+        : snap.phase === "connecting" || snap.phase === "failed"
+          ? t("statusIpUnverified")
+          : t("statusIpUnknown");
+  const eff = snap.effectiveIsolation;
+  $("status-iso").textContent = t("statusFollowsRoute", {
+    tz: eff.timezone ?? t("systemTimezone"),
+    lang: eff.language ?? t("systemLanguage"),
+  });
+  const ram = $("status-ram");
+  ram.textContent =
+    lastRamMb !== null
+      ? t("statusRamMeasured", { mb: lastRamMb })
+      : t("statusRamUnknown");
+  ram.title = t("statusRamTitle");
+  const download = lastDownload(snap);
+  $("status-download").textContent = download
+    ? t("statusLastDownload", {
+        ext: download.ext || "?",
+        time: download.at
+          ? new Date(download.at).toLocaleTimeString(undefined, {
+              hour: "2-digit",
+              minute: "2-digit",
+            })
+          : "—",
+      })
+    : t("statusNoDownload");
+  const warnings = snap.warnings.filter((w) => !w.includes("keychain"));
+  $("status-warnings-wrap").classList.toggle("hidden", warnings.length === 0);
+  $("status-warnings").textContent = t("statusWarnings", { n: warnings.length });
+}
+
 function render(snap: Snapshot, force = false) {
   snapshot = snap;
   // App UI language: the stored choice wins; until the user picks,
@@ -913,6 +1118,13 @@ function render(snap: Snapshot, force = false) {
   // privacy-isolation language pages see.
   const lang = snapshotLanguage(snap);
   if (lang !== uiLanguage()) setUiLanguage(lang);
+  else if (!staticI18nApplied) {
+    // Static shell text must match the i18n table even when the
+    // stored language equals the navigator default (setUiLanguage
+    // is skipped then, and stale static labels survived).
+    staticI18nApplied = true;
+    applyStaticI18n();
+  }
   const langSelect = $<HTMLSelectElement>("set-ui-language");
   if (force || document.activeElement !== langSelect) langSelect.value = lang;
   applyTheme(snap.theme);
@@ -1037,8 +1249,11 @@ function render(snap: Snapshot, force = false) {
     routeActions.classList.remove("hidden");
   }
 
-  // Compact route indicator in the toolbar: with Accounts first in
-  // the sidebar, route state + exit IP must stay visible at a glance.
+  // Route chip in the top bar: country · route state · timezone ·
+  // language, e.g. "SG · VPN on · Asia/Singapore · en-SG". Green
+  // only once the tunnel + IP proof passed (phase connected);
+  // click re-checks the public IP.
+  currentCountryCode = routeCountryCode(snap);
   const ipChip = $("ip-chip");
   const routeLabel =
     snap.phase === "connected"
@@ -1048,16 +1263,21 @@ function render(snap: Snapshot, force = false) {
           ? "VLESS/VMess"
           : snap.route.kind === "ssh"
             ? "SSH"
-            : "VPN"
+            : t("vpnOnShort")
       : snap.phase === "connecting"
         ? t("connecting").replace("…", "")
         : snap.phase === "failed"
           ? t("blocked")
-          : t("direct");
-  ipChip.textContent = snap.publicIp
-    ? `${routeLabel} · IP: ${snap.publicIp}`
-    : `${routeLabel} · IP: …`;
+          : t("vpnOffShort");
+  const effForChip = snap.effectiveIsolation;
+  ipChip.textContent = [
+    currentCountryCode || "—",
+    routeLabel,
+    effForChip.timezone ?? t("systemTimezone"),
+    effForChip.language ?? t("systemLanguage"),
+  ].join(" · ");
   ipChip.className = `ip-chip ip-chip-${snap.phase}`;
+  renderStatusStrip(snap);
   $("crypto-warning").classList.toggle("hidden", snap.encryptionAvailable);
   $("warnings").innerHTML = snap.warnings
     .filter((w) => !w.includes("keychain"))
@@ -1134,8 +1354,8 @@ function render(snap: Snapshot, force = false) {
   if (selectWasFocused) select.focus();
   }
 
-  // Accounts: compact profile hub (chips, density, search/filter/
-  // sort, bulk sleep/wake, virtual list, radar, activity log).
+  // Accounts: ultra-compact column (search/filter/sort, bulk
+  // sleep/wake, virtual list, radar, activity log).
   renderAccountHub(snap);
 
   const active = snap.accounts.find((a) => a.id === snap.activeAccountId);
@@ -1550,7 +1770,7 @@ function showEmailModal(account: Account) {
  * dialog never deletes by itself — each action is confirmed.
  */
 // ------------------------------------------------- profile hub
-// Ultra-compact account hub. Rows are virtualized: only the
+// Ultra-compact account column. Rows are virtualized: only the
 // visible window (+ a small buffer) exists in the DOM, so 50+
 // accounts scroll like five. Sleeping accounts render as rows
 // only — their webviews are the backend's business and stay
@@ -1559,9 +1779,10 @@ function showEmailModal(account: Account) {
 function rowHeightPx(): number {
   const root =
     Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-  // Compact 38px / Comfortable 54px at the default 16px root;
-  // rem-based so large system text grows rows instead of clipping.
-  return Math.round((density === "compact" ? 2.375 : 3.375) * root);
+  // Single ultra-compact density: 34px rows at the default 16px
+  // root; rem-based so large system text grows rows instead of
+  // clipping them (CSS height is max(34px, 2.125rem)).
+  return Math.max(34, Math.round(2.125 * root));
 }
 
 function filteredAccounts(snap: Snapshot): Account[] {
@@ -1629,30 +1850,6 @@ async function toggleAccountSleeping(account: Account) {
   }
 }
 
-async function setDensity(next: Density) {
-  if (next === density) return;
-  const previous = density;
-  density = next;
-  storageSet("muse-deck.density", next);
-  if (snapshot) renderAccountHub(snapshot);
-  try {
-    const result = await invoke<Snapshot | undefined>("set_density", {
-      density: next,
-    });
-    if (result && typeof result === "object" && "accounts" in result) {
-      render(result);
-    }
-  } catch (error) {
-    // Older backend without set_density: localStorage already
-    // persisted it, so the choice still survives restarts.
-    if (isMissingCommand(error)) return;
-    density = previous;
-    storageSet("muse-deck.density", previous);
-    if (snapshot) renderAccountHub(snapshot);
-    fail(error);
-  }
-}
-
 async function setPinned(account: Account, next: boolean) {
   const previous = pinOverrides.get(account.id);
   pinOverrides.set(account.id, next);
@@ -1679,38 +1876,60 @@ async function setPinned(account: Account, next: boolean) {
   }
 }
 
+/** Accounts that are awake but doing nothing: not the active
+ *  account and no agent working / waiting / possibly stuck.
+ *  "Sleep idle" targets exactly these. */
+function idleTargets(snap: Snapshot): Account[] {
+  return snap.accounts.filter((account) => {
+    if (account.sleeping || account.id === snap.activeAccountId) return false;
+    const kind = agentStatusFor(snap, account)?.kind;
+    return kind !== "working" && kind !== "waiting-approval" && kind !== "stuck";
+  });
+}
+
+async function runBulkSleeping(
+  targets: Account[],
+  sleeping: boolean,
+  kind: "shown" | "idle",
+) {
+  if (bulkBusy || targets.length === 0) return;
+  bulkBusy = true;
+  if (snapshot) renderAccountHub(snapshot);
+  let done = 0;
+  let failed = 0;
+  for (const account of targets) {
+    try {
+      await invoke("set_account_sleeping", {
+        accountId: account.id,
+        sleeping,
+      });
+      done += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+  bulkBusy = false;
+  if (done > 0) {
+    if (kind === "idle") {
+      logActivity("activitySleepIdle", { n: done });
+      toast(t("sleepIdleDone", { n: done }));
+    } else {
+      logActivity(sleeping ? "activityBulkSlept" : "activityBulkWoke", {
+        n: done,
+      });
+      toast(t(sleeping ? "bulkSleepDone" : "bulkWakeDone", { n: done }));
+    }
+  }
+  if (failed > 0) toast(t("bulkFailed", { n: failed }));
+  if (snapshot) renderAccountHub(snapshot);
+}
+
 async function bulkSetSleeping(sleeping: boolean) {
   if (bulkBusy || !snapshot) return;
   const targets = filteredAccounts(snapshot).filter(
     (account) => account.sleeping !== sleeping,
   );
   if (targets.length === 0) return;
-  const run = async () => {
-    bulkBusy = true;
-    if (snapshot) renderAccountHub(snapshot);
-    let done = 0;
-    let failed = 0;
-    for (const account of targets) {
-      try {
-        await invoke("set_account_sleeping", {
-          accountId: account.id,
-          sleeping,
-        });
-        done += 1;
-      } catch {
-        failed += 1;
-      }
-    }
-    bulkBusy = false;
-    if (done > 0) {
-      logActivity(sleeping ? "activityBulkSlept" : "activityBulkWoke", {
-        n: done,
-      });
-      toast(t(sleeping ? "bulkSleepDone" : "bulkWakeDone", { n: done }));
-    }
-    if (failed > 0) toast(t("bulkFailed", { n: failed }));
-    if (snapshot) renderAccountHub(snapshot);
-  };
   // Waking many accounts at once loads many pages into RAM; make
   // that a deliberate choice. Sleeping is always safe to bulk-do.
   if (!sleeping && targets.length > 5) {
@@ -1718,18 +1937,19 @@ async function bulkSetSleeping(sleeping: boolean) {
       title: t("bulkWakeConfirmTitle", { n: targets.length }),
       bodyHtml: `<p>${t("bulkWakeConfirmBody")}</p>`,
       okLabel: t("bulkWake"),
-      onOk: run,
+      onOk: () => runBulkSleeping(targets, sleeping, "shown"),
     });
     return;
   }
-  await run();
+  await runBulkSleeping(targets, sleeping, "shown");
+}
+
+async function sleepIdleAccounts() {
+  if (bulkBusy || !snapshot) return;
+  await runBulkSleeping(idleTargets(snapshot), true, "idle");
 }
 
 function renderAccountHub(snap: Snapshot) {
-  // Backend-persisted density wins when the backend sends it.
-  if (snap.density === "compact" || snap.density === "comfortable") {
-    density = snap.density;
-  }
   // Drop pin overrides the backend now agrees with.
   let overridesChanged = false;
   for (const account of snap.accounts) {
@@ -1760,20 +1980,14 @@ function renderAccountHub(snap: Snapshot) {
 
   const onCount = snap.accounts.filter((a) => !a.sleeping).length;
   const sleepingCount = snap.accounts.length - onCount;
-  const signedCount = snap.accounts.filter(
-    (a) => a.sessionStatus === "active",
-  ).length;
-  $("chip-on").textContent = `${t("chipOn")} ${onCount}`;
-  $("chip-sleeping").textContent = `${t("chipSleeping")} ${sleepingCount}`;
-  $("chip-signed").textContent = `${t("chipSignedIn")} ${signedCount}`;
+  $("account-count").textContent = String(snap.accounts.length);
+  $("account-summary").textContent = t("accountSummary", {
+    active: onCount,
+    sleeping: sleepingCount,
+  });
+  $<HTMLButtonElement>("sleep-idle").disabled =
+    bulkBusy || idleTargets(snap).length === 0;
 
-  document
-    .querySelectorAll<HTMLButtonElement>(".density-seg")
-    .forEach((button) => {
-      const active = button.dataset.density === density;
-      button.classList.toggle("active", active);
-      button.setAttribute("aria-pressed", String(active));
-    });
   document
     .querySelectorAll<HTMLButtonElement>(".filter-seg")
     .forEach((button) => {
@@ -1783,11 +1997,6 @@ function renderAccountHub(snap: Snapshot) {
     });
   const sortSelect = $<HTMLSelectElement>("account-sort");
   if (document.activeElement !== sortSelect) sortSelect.value = accountSort;
-  $("account-viewport").classList.toggle("density-compact", density === "compact");
-  $("account-viewport").classList.toggle(
-    "density-comfortable",
-    density === "comfortable",
-  );
 
   const list = filteredAccounts(snap);
   const shown = $("hub-shown");
@@ -1805,7 +2014,7 @@ function renderAccountHub(snap: Snapshot) {
   const sig = JSON.stringify([
     uiLanguage(),
     snap.activeAccountId,
-    density,
+    currentCountryCode,
     accountQuery,
     accountFilter,
     accountSort,
@@ -1850,11 +2059,8 @@ function renderAccountWindow() {
   const rowHeight = rowHeightPx();
   const totalHeight = list.length * rowHeight;
   spacer.style.height = `${totalHeight}px`;
-  const maxHeight = Math.min(
-    density === "compact" ? 456 : 432,
-    Math.max(160, Math.floor(window.innerHeight * 0.52)),
-  );
-  viewport.style.height = `${Math.min(totalHeight, maxHeight)}px`;
+  // The viewport flexes to the column height (accounts panel is a
+  // flex column); no fixed cap, so taller windows show more rows.
   viewport.classList.toggle("hidden", list.length === 0);
   if (list.length === 0) {
     ul.innerHTML = "";
@@ -1898,26 +2104,29 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
   li.dataset.accountId = account.id;
   li.dataset.index = String(index);
   li.tabIndex = 0;
-  li.title = account.name;
-  // Row sub-line is status only (last active lives in the sheet
-  // and the Last-active sort; no "recently used" strip). Sleeping
-  // uses the short chip label so it fits a compact row.
+  // One 34px line: coloured avatar (radar dot on its corner),
+  // name, route country code, pin, green toggle, … menu. Session
+  // status lives in the title/aria-label and the account sheet;
+  // sleeping uses the short label so it stays readable.
   const statusText = info
     ? agentStatusLabel(info.kind)
     : account.sleeping
       ? t("chipSleeping")
       : sessionLabel(account);
   li.setAttribute("aria-label", `${account.name} — ${statusText}`);
+  li.title = `${account.name} — ${statusText}`;
   const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
   const on = !account.sleeping;
   li.innerHTML = `
-    <span class="radar-dot${info ? ` radar-${info.kind}` : " radar-none"}"
-      ${info ? `title="${escapeHtml(statusText)}"` : ""} aria-hidden="true"></span>
-    <span class="avatar">${initial}</span>
+    <span class="avatar-wrap">
+      <span class="avatar" style="background:${avatarColor(account)}">${initial}</span>
+      <span class="radar-dot${info ? ` radar-${info.kind}` : " radar-none"}"
+        ${info ? `title="${escapeHtml(statusText)}"` : ""} aria-hidden="true"></span>
+    </span>
     <span class="account-main">
       <span class="account-name">${escapeHtml(account.name)}</span>
-      <span class="account-sub">${escapeHtml(statusText)}</span>
     </span>
+    <span class="country-code" aria-hidden="true">${escapeHtml(currentCountryCode || "—")}</span>
     <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"
       aria-pressed="${pinned}"
       aria-label="${escapeHtml(pinned ? t("unpinAccount") : t("pinAccount"))}"
@@ -1928,7 +2137,6 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
       role="switch" aria-checked="${on}"
       aria-label="${escapeHtml(on ? t("accountOnHint") : t("accountOffHint"))}"
       title="${escapeHtml(on ? t("accountOnHint") : t("accountOffHint"))}">
-      <span class="switch-label">${on ? t("accountOn") : t("accountOff")}</span>
       <span class="switch-track"><span class="switch-thumb"></span></span>
     </button>
     <button class="account-menu-btn" data-action="menu" type="button"
@@ -2041,6 +2249,7 @@ function flashRow(accountId: string | null) {
 function jumpToAccount(accountId: string) {
   const snap = snapshot;
   if (!snap) return;
+  showPanel("accounts");
   let list = filteredAccounts(snap);
   let index = list.findIndex((a) => a.id === accountId);
   if (index < 0) {
@@ -2127,7 +2336,7 @@ function renderInbox() {
     const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
     button.innerHTML = `
       <span class="radar-dot radar-${info.kind}" aria-hidden="true"></span>
-      <span class="avatar">${initial}</span>
+      <span class="avatar" style="background:${avatarColor(account)}">${initial}</span>
       <span class="account-main">
         <span class="account-name">${escapeHtml(account.name)}</span>
         <span class="account-sub">${escapeHtml(agentStatusLabel(info.kind))}</span>
@@ -2221,7 +2430,7 @@ function renderAccountSheet() {
     `<button type="button" class="sheet-action ${cls}" data-sheet="${action}">${escapeHtml(label)}</button>`;
   $("sheet-body").innerHTML = `
     <div class="sheet-hero">
-      <span class="avatar avatar-large">${initial}</span>
+      <span class="avatar avatar-large" style="background:${avatarColor(account)}">${initial}</span>
       <div class="sheet-hero-main">
         <strong>${escapeHtml(account.name)}</strong>
         <span class="account-sub">${escapeHtml(info ? agentStatusLabel(info.kind) : sessionLabel(account))}</span>
@@ -2315,13 +2524,6 @@ function renderAccountSheet() {
 }
 
 function wireAccountHub() {
-  document
-    .querySelectorAll<HTMLButtonElement>(".density-seg")
-    .forEach((button) => {
-      button.addEventListener("click", () => {
-        void setDensity(button.dataset.density as Density);
-      });
-    });
   $<HTMLInputElement>("account-search").addEventListener("input", (event) => {
     accountQuery = (event.target as HTMLInputElement).value;
     $("account-viewport").scrollTop = 0;
@@ -2343,6 +2545,7 @@ function wireAccountHub() {
   });
   $("bulk-sleep").addEventListener("click", () => void bulkSetSleeping(true));
   $("bulk-wake").addEventListener("click", () => void bulkSetSleeping(false));
+  $("sleep-idle").addEventListener("click", () => void sleepIdleAccounts());
 
   // Virtual window follows the viewport scroll (rAF-throttled).
   let scrollQueued = false;
@@ -2921,6 +3124,14 @@ function wireEvents() {
               slept: String(report.sleptAccounts),
             });
       note.classList.remove("hidden");
+      // The status strip's RAM figure is this measurement (the
+      // snapshot has no live RAM field); persist it so it survives
+      // restarts, labelled ± because it ages.
+      if (report.afterMb !== null && report.afterMb > 0) {
+        lastRamMb = report.afterMb;
+        storageSet("muse-deck.lastRamMb", String(report.afterMb));
+        if (snapshot) renderStatusStrip(snapshot);
+      }
     } catch (error) {
       fail(error);
     }
@@ -3280,55 +3491,63 @@ interface TourStep {
   titleKey: string;
   bodyKey: string;
   openDetails?: string;
+  /** Panel the column must show for this step's target. */
+  panel?: PanelId;
 }
 
 const TOUR_STEPS: TourStep[] = [
   { target: null, titleKey: "tourWelcomeTitle", bodyKey: "tourWelcomeBody" },
-  { target: "#drawer-toggle", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody" },
-  { target: ".accounts", titleKey: "tourAccountsTitle", bodyKey: "tourAccountsBody" },
-  { target: "#import-profile", titleKey: "tourImportTitle", bodyKey: "tourImportBody" },
-  { target: "#vpn-switch", titleKey: "tourVpnTitle", bodyKey: "tourVpnBody" },
+  { target: "#rail", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody", panel: "accounts" },
+  { target: ".accounts", titleKey: "tourAccountsTitle", bodyKey: "tourAccountsBody", panel: "accounts" },
+  { target: "#import-profile", titleKey: "tourImportTitle", bodyKey: "tourImportBody", panel: "route" },
+  { target: "#vpn-switch", titleKey: "tourVpnTitle", bodyKey: "tourVpnBody", panel: "route" },
   {
     target: "#alt-box",
     titleKey: "tourAltTitle",
     bodyKey: "tourAltBody",
     openDetails: "alt-box",
+    panel: "route",
   },
   {
     target: "#privacy-box",
     titleKey: "tourPrivacyTitle",
     bodyKey: "tourPrivacyBody",
     openDetails: "privacy-box",
+    panel: "privacy",
   },
   {
     target: "#app-box",
     titleKey: "tourAppTitle",
     bodyKey: "tourAppBody",
     openDetails: "app-box",
+    panel: "settings",
   },
   { target: null, titleKey: "tourFinishTitle", bodyKey: "tourFinishBody" },
 ];
 
 // Existing users updating see this once (see whatsnew.ts); new
-// users get the regular tour instead. v0.4.0 adds the compact
-// profile hub, agent radar and decision inbox on top of the
+// users get the regular tour instead. v0.4.0 adds the
+// ultra-compact account column, agent radar and decision inbox
+// on top of the
 // stability/privacy audit, so the steps point at all of it.
 const WHATS_NEW_STEPS: TourStep[] = [
   { target: null, titleKey: "whatsNewTitle", bodyKey: "whatsNewBody" },
-  { target: "#drawer-toggle", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody" },
-  { target: ".accounts", titleKey: "whatsNewHubTitle", bodyKey: "whatsNewHubBody" },
-  { target: "#decision-bell", titleKey: "whatsNewInboxTitle", bodyKey: "whatsNewInboxBody" },
+  { target: "#rail", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody", panel: "accounts" },
+  { target: ".accounts", titleKey: "whatsNewHubTitle", bodyKey: "whatsNewHubBody", panel: "accounts" },
+  { target: "#decision-bell", titleKey: "whatsNewInboxTitle", bodyKey: "whatsNewInboxBody", panel: "accounts" },
   {
     target: "#privacy-box",
     titleKey: "whatsNewPrivacyTitle",
     bodyKey: "whatsNewPrivacyBody",
     openDetails: "privacy-box",
+    panel: "privacy",
   },
   {
     target: "#app-box",
     titleKey: "whatsNewStabilityTitle",
     bodyKey: "whatsNewStabilityBody",
     openDetails: "app-box",
+    panel: "settings",
   },
   { target: null, titleKey: "whatsNewFinishTitle", bodyKey: "whatsNewFinishBody" },
 ];
@@ -3343,6 +3562,7 @@ let tourIndex = -1;
 // finishing the tour does not leave the sidebar fully expanded.
 let tourOpenedDetails: Array<[string, boolean]> = [];
 let tourPrevSidebar: { pref: boolean; drawer: boolean } | null = null;
+let tourPrevPanel: PanelId | null = null;
 
 function renderTourStep() {
   const steps = activeTourSteps();
@@ -3362,6 +3582,7 @@ function renderTourStep() {
   $("tour-next").textContent =
     tourIndex === steps.length - 1 ? t("tourDone") : t("tourNext");
 
+  if (step.panel) setPanel(step.panel);
   if (step.openDetails) {
     const details = $<HTMLDetailsElement>(step.openDetails);
     if (!tourOpenedDetails.some(([id]) => id === step.openDetails)) {
@@ -3423,6 +3644,10 @@ async function endTour() {
     drawerOpen = tourPrevSidebar.drawer;
     tourPrevSidebar = null;
   }
+  if (tourPrevPanel) {
+    setPanel(tourPrevPanel);
+    tourPrevPanel = null;
+  }
   syncDrawer();
   syncOverlayInert();
   await setNativeViewsHiddenForModal(false);
@@ -3475,6 +3700,7 @@ function startTour(mode: "regular" | "whatsnew" = "regular") {
   // narrow windows, un-collapse in wide without persisting, so the
   // remembered preference survives the tour).
   tourPrevSidebar = { pref: sidebarOpenPref, drawer: drawerOpen };
+  tourPrevPanel = activePanel;
   if (isNarrowWindow()) drawerOpen = true;
   else sidebarOpenPref = true;
   syncDrawer();
@@ -3563,6 +3789,8 @@ async function main() {
   wireEvents();
   wireAccountHub();
   wireDrawer();
+  wireRail();
+  setPanel("accounts");
   wireOnboarding();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
   await listen<string>("toast", (event) => toast(event.payload));

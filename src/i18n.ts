@@ -8,13 +8,8 @@
 export type UiLanguage = "en" | "id";
 
 const STRINGS: Record<string, { en: string; id: string }> = {
-  tagline: { en: "Many Muse accounts, one window.", id: "Banyak akun Muse, satu jendela." },
   accounts: { en: "Accounts", id: "Akun" },
   addAccount: { en: "+ Add account", id: "+ Tambah akun" },
-  accountsNote: {
-    en: "Each account has a fully separate login. Switching accounts never changes the IP — the Internet route below decides that.",
-    id: "Tiap akun login-nya terpisah penuh. Ganti akun tidak mengubah IP — yang menentukan itu Jalur internet di bawah.",
-  },
   internetRoute: { en: "Internet route", id: "Jalur internet" },
   loading: { en: "Loading…", id: "Memuat…" },
   tryAgain: { en: "Try again", id: "Coba lagi" },
@@ -81,7 +76,7 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   appLanguage: { en: "App language", id: "Bahasa aplikasi" },
   appLanguageNote: {
     en: "Language of this app's menus. Separate from the language websites see (Privacy isolation above).",
-    id: "Bahasa menu aplikasi ini. Terpisah dari bahasa yang dilihat website (Isolasi privasi di atas).",
+    id: "Bahasa menu aplikasi ini. Terpisah dari bahasa yang dilihat website (Isolasi privasi).",
   },
   takeTour: { en: "Take the tour", id: "Lihat panduan" },
   leakTest: { en: "Leak test", id: "Tes kebocoran" },
@@ -407,8 +402,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   tourAccountsTitle: { en: "Your accounts", id: "Akun-akunmu" },
   tourAccountsBody: {
-    en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, switch Comfortable/Compact rows, and use the … button for the full account sheet.",
-    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, ganti baris Nyaman/Ringkas, dan pakai tombol … untuk lembar akun penuh.",
+    en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, sleep idle accounts to save RAM, and use the … button for the full account sheet.",
+    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, tidurkan akun yang idle untuk hemat RAM, dan pakai tombol … untuk lembar akun penuh.",
   },
   tourImportTitle: { en: "Import a VPN profile", id: "Impor profil VPN" },
   tourImportBody: {
@@ -561,8 +556,6 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Inside the Internet route card, “Other route options” holds optional extras: a VLESS/VMess link or an SSH tunnel to your own VPS. WireGuard stays the default — skip this unless you already use those.",
     id: "Di dalam kartu Jalur internet, “Pilihan jalur lain” berisi tambahan opsional: link VLESS/VMess atau tunnel SSH ke VPS kamu. WireGuard tetap jalur utama — lewati ini kecuali kamu memang sudah memakainya.",
   },
-  accountOn: { en: "On", id: "On" },
-  accountOff: { en: "Off", id: "Off" },
   accountOnHint: {
     en: "Account is awake. Turn Off to sleep it and save RAM; the login stays saved.",
     id: "Akun bangun. Matikan (Off) untuk menidurkannya dan hemat RAM; login tetap tersimpan.",
@@ -632,8 +625,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   menuLabel: { en: "Menu", id: "Menu" },
   drawerStepTitle: { en: "Menu & small windows", id: "Menu & jendela kecil" },
   drawerStepBody: {
-    en: "The ☰ button hides or shows this menu. Shrink the window as narrow as a phone and the menu becomes a drawer over the page — accounts, VPN and settings stay one tap away.",
-    id: "Tombol ☰ menyembunyikan atau menampilkan menu ini. Kecilkan jendela sesempit HP dan menu jadi drawer di atas halaman — akun, VPN, dan pengaturan tetap satu ketukan.",
+    en: "The ☰ button hides or shows the account column; the icon rail on the left switches between Accounts, Internet route, Privacy and Settings. Shrink the window as narrow as a phone and the column becomes a drawer over the page.",
+    id: "Tombol ☰ menyembunyikan atau menampilkan kolom akun; rail ikon di kiri berpindah antara Akun, Jalur internet, Privasi, dan Pengaturan. Kecilkan jendela sesempit HP dan kolomnya jadi drawer di atas halaman.",
   },
   themeLabel: { en: "Theme", id: "Tema" },
   pageZoom: { en: "Page zoom", id: "Zoom halaman" },
@@ -685,17 +678,58 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   // Compact profile hub + agent radar + decision inbox.
   // No token/quota numbers anywhere: session + agent status only.
-  chipOn: { en: "On", id: "On" },
   chipSleeping: { en: "Sleeping", id: "Tidur" },
-  chipSignedIn: { en: "Signed in", id: "Sudah login" },
-  densityLabel: { en: "Row density", id: "Kepadatan baris" },
-  densityComfortable: { en: "Comfortable", id: "Nyaman" },
-  densityCompact: { en: "Compact", id: "Ringkas" },
+  railLabel: { en: "Panels", id: "Panel" },
+  accountSummary: {
+    en: "{active} active · {sleeping} sleeping",
+    id: "{active} aktif · {sleeping} tidur",
+  },
+  sleepIdle: { en: "Sleep idle accounts", id: "Tidurkan yang idle" },
+  sleepIdleDone: {
+    en: "{n} idle account(s) put to sleep.",
+    id: "{n} akun idle ditidurkan.",
+  },
+  activitySleepIdle: {
+    en: "Put {n} idle account(s) to sleep",
+    id: "Menidurkan {n} akun idle",
+  },
+  statusVpnOn: { en: "VPN connected", id: "VPN terhubung" },
+  statusProxyOn: { en: "Proxy connected", id: "Proxy terhubung" },
+  statusXrayOn: { en: "VLESS/VMess connected", id: "VLESS/VMess terhubung" },
+  statusSshOn: { en: "SSH connected", id: "SSH terhubung" },
+  statusDirect: { en: "Direct (no VPN)", id: "Direct (tanpa VPN)" },
+  statusConnecting: { en: "Connecting…", id: "Menghubungkan…" },
+  statusBlocked: { en: "Blocked — route failed", id: "Terblokir — jalur gagal" },
+  statusIpVerified: { en: "IP verified {ip}", id: "IP terverifikasi {ip}" },
+  statusIpPublic: { en: "Public IP {ip}", id: "IP publik {ip}" },
+  statusIpUnverified: {
+    en: "IP not verified yet — traffic blocked",
+    id: "IP belum terverifikasi — trafik diblokir",
+  },
+  statusIpUnknown: { en: "IP unknown", id: "IP belum diketahui" },
+  statusFollowsRoute: {
+    en: "{tz} · {lang} follows route",
+    id: "{tz} · {lang} ikut route",
+  },
+  statusRamMeasured: { en: "RAM ±{mb} MB", id: "RAM ±{mb} MB" },
+  statusRamUnknown: { en: "RAM —", id: "RAM —" },
+  statusRamTitle: {
+    en: "Memory is only measured by Clean up (Settings). Run it to update this number; nothing is invented in between.",
+    id: "Memori hanya diukur oleh Bersih-bersih (Pengaturan). Jalankan untuk memperbarui angka ini; tidak ada angka karangan di antaranya.",
+  },
+  statusLastDownload: {
+    en: "Last download .{ext} · {time}",
+    id: "Unduhan terakhir .{ext} · {time}",
+  },
+  statusNoDownload: { en: "No downloads yet", id: "Belum ada unduhan" },
+  statusWarnings: { en: "⚠ {n} warning(s)", id: "⚠ {n} peringatan" },
+  vpnOnShort: { en: "VPN on", id: "VPN on" },
+  vpnOffShort: { en: "VPN off", id: "VPN off" },
   searchAccounts: { en: "Search accounts…", id: "Cari akun…" },
   accountFilterLabel: { en: "Filter accounts", id: "Saring akun" },
   filterAll: { en: "All", id: "Semua" },
-  filterOn: { en: "On", id: "On" },
-  filterSleeping: { en: "Sleeping", id: "Tidur" },
+  filterOn: { en: "Active", id: "Aktif" },
+  filterSleeping: { en: "Sleep", id: "Tidur" },
   filterPinned: { en: "Pinned", id: "Pin" },
   sortLabel: { en: "Sort accounts", id: "Urutkan akun" },
   sortName: { en: "Name", id: "Nama" },
@@ -789,20 +823,20 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "Unduhan selesai ({detail})",
   },
   whatsNewHubTitle: {
-    en: "Compact profile hub",
-    id: "Hub profil ringkas",
+    en: "Ultra-compact account column",
+    id: "Kolom akun ultra-ringkas",
   },
   whatsNewHubBody: {
-    en: "Accounts now live in a compact hub: search, filter, sort, pin favourites to the top, sleep or wake everything shown at once, and jump A–Z. Switch between Comfortable and Compact rows — even 50+ accounts stay smooth, and sleeping accounts use no page memory.",
-    id: "Akun sekarang tinggal di hub ringkas: cari, saring, urutkan, pin favorit ke atas, tidurkan atau bangunkan semua yang tampil sekaligus, dan lompat A–Z. Ganti baris Nyaman/Ringkas — 50+ akun tetap mulus, dan akun tidur tidak memakai memori halaman.",
+    en: "Accounts now live in one ultra-compact column: search, filter, sort, pin favourites to the top, sleep idle accounts or everything shown at once, and jump A–Z. Even 50+ accounts stay smooth, and sleeping accounts use no page memory.",
+    id: "Akun sekarang tinggal di satu kolom ultra-ringkas: cari, saring, urutkan, pin favorit ke atas, tidurkan akun idle atau semua yang tampil sekaligus, dan lompat A–Z. 50+ akun tetap mulus, dan akun tidur tidak memakai memori halaman.",
   },
   whatsNewInboxTitle: {
     en: "Radar & decision inbox",
     id: "Radar & kotak keputusan",
   },
   whatsNewInboxBody: {
-    en: "A small dot shows each account's agent state — working, done, possibly stuck (a guess), or waiting for approval. The bell in the top bar counts accounts that need you; tapping one opens that account. Approvals are never executed from the inbox.",
-    id: "Titik kecil menunjukkan keadaan agen tiap akun — sedang bekerja, selesai, mungkin macet (dugaan), atau menunggu persetujuan. Lonceng di bar atas menghitung akun yang membutuhkanmu; ketuk satu untuk membuka akun itu. Persetujuan tidak pernah dieksekusi dari kotak keputusan.",
+    en: "A small dot on each avatar shows the agent state — working, done, possibly stuck (a guess), or waiting for approval. The bell in the left rail counts accounts that need you; tapping one opens that account. Approvals are never executed from the inbox.",
+    id: "Titik kecil di avatar menunjukkan keadaan agen tiap akun — sedang bekerja, selesai, mungkin macet (dugaan), atau menunggu persetujuan. Lonceng di rail kiri menghitung akun yang membutuhkanmu; ketuk satu untuk membuka akun itu. Persetujuan tidak pernah dieksekusi dari kotak keputusan.",
   },
 };
 

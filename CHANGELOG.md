@@ -5,19 +5,22 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
-- **Ultra-compact account hub + agent radar + decision inbox
-  (desktop and Android, unreleased).** Accounts now live in a
-  compact hub — search, filter chips (All / Awake / Sleeping /
-  Pinned / Working / Needs decision), sort, pin favourites to
-  the top, sleep/wake everything shown at once, and a short
-  recent-activity list. Rows are **Compact by default** on both
-  platforms; the **Comfortable** toggle stays, is remembered,
-  and an explicitly saved choice is never overwritten by the
-  new default. On Android the hub is its own full screen (tap
-  the active account name, the bell, or **Accounts (n) ›** in
-  the now-slim ☰ menu, which keeps only Internet route and
-  Settings); on desktop it is the sidebar hub plus a
-  full-screen account sheet. A coloured radar dot per account
+- **Ultra-compact desktop shell + agent radar + decision inbox
+  (unreleased).** Desktop is now one ultra-compact layout: a
+  44px icon rail (Accounts / Internet route / Privacy /
+  Settings + decision bell), a 200px account column, a 36px
+  top bar with a route chip (**SG · VPN on · Asia/Singapore ·
+  en-SG**), and a 22px status strip (route, verified IP,
+  timezone/language following the route, last measured RAM,
+  last download). Account rows are 34px — coloured avatar with
+  radar dot, name, route country code, green toggle — with
+  search, filter chips (All / Active / Sleep / Pinned), sort,
+  pin, **Sleep idle accounts**, sleep/wake everything shown,
+  and a short recent-activity list. There is a single density:
+  the Comfortable/Compact toggle is gone. On Android the hub
+  is its own full screen (tap the active account name, the
+  bell, or **Accounts (n) ›** in the now-slim ☰ menu, which
+  keeps only Internet route and Settings). A coloured radar dot per account
   shows the agent state read from that account's own page —
   working, done and unseen, waiting for your approval, or
   *possibly stuck*, which is a suspicion (working for a long
@@ -30,12 +33,13 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   existing users updating get a one-time 3-step "What's new"
   tour (skippable, never shown again).
 
-- **Drawer sidebar + phone-like windows (desktop, unreleased).**
-  The ☰ button hides/shows the sidebar (remembered across
-  restarts); drag the window as narrow as a phone (380px) and the
-  sidebar becomes an overlay drawer — accounts, VPN, privacy and
-  settings stay one tap away while the account page keeps the
-  full width. The What's-new tour points it out once.
+- **Drawer column + phone-like windows (desktop, unreleased).**
+  The ☰ button hides/shows the 200px column (remembered across
+  restarts; the icon rail always stays); drag the window as
+  narrow as a phone (380px) and the column becomes an overlay
+  drawer beside the rail — accounts, VPN, privacy and settings
+  stay one tap away while the account page keeps the rest. The
+  What's-new tour points it out once.
 
 - **Notification sound on by default** for new installs
   (desktop and Android); an explicit earlier choice is kept.

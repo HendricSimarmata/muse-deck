@@ -441,10 +441,9 @@ class Store(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_AGENT, value).apply()
 
     // ---------- hub akun + tour "Yang baru" ----------
-    /** Kepadatan baris hub (Nyaman/Ringkas), awet restart. */
-    var hubDensityRaw: String?
-        get() = prefs.getString(KEY_HUB_DENSITY, null)
-        set(value) = prefs.edit().putString(KEY_HUB_DENSITY, value).apply()
+    // Baris hub hanya ultra-compact: tidak ada preferensi
+    // kepadatan. Kunci lama "hubDensity" di prefs pengguna
+    // lama dibiarkan yatim (tidak dibaca lagi, tidak berbahaya).
 
     /** Urutan daftar hub terpilih, awet restart. */
     var hubSortRaw: String?
@@ -553,7 +552,6 @@ class Store(context: Context) {
         private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
         private const val KEY_NOTIFY_SOUND = "notifySound"
         private const val KEY_NOTIFY_AGENT = "notifyAgentEvents"
-        private const val KEY_HUB_DENSITY = "hubDensity"
         private const val KEY_HUB_SORT = "hubSort"
         private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
         private const val KEY_ACTIVITY_LOG = "activityLog"

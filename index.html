@@ -7,55 +7,87 @@
 <link rel="stylesheet" href="/src/styles.css">
 </head>
 <body>
+<!-- Ultra-compact desktop shell (single density, no Comfortable
+     mode): 44px icon rail, 200px column whose panel switches
+     between Accounts / Internet route / Privacy / Settings, 36px
+     top bar, 22px status strip. The account page gets the rest.
+     Narrow windows: the column becomes a drawer over the page,
+     opened with the ☰ button; the rail stays put. -->
 <div id="app">
   <div id="drawer-scrim" class="hidden" aria-hidden="true"></div>
-  <aside id="sidebar">
-    <header class="brand">
-      <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
-      <div>
-        <h1>Muse Deck</h1>
-        <p data-i18n="tagline">Many Muse accounts, one window.</p>
-      </div>
-    </header>
 
-    <section class="accounts" data-i18n-aria="accounts" aria-label="Accounts">
-      <div class="card-head">
-        <h2 data-i18n="accounts">Accounts</h2>
-        <span class="head-actions">
-          <button id="tidy-accounts" class="btn btn-ghost" data-i18n="tidyAccounts">Tidy up</button>
-          <button id="add-account" class="btn btn-ghost" data-i18n="addAccount">+ Add account</button>
-        </span>
-      </div>
-      <div class="hub-chips" aria-live="polite">
-        <span class="hub-chip"><span class="chip-dot chip-dot-on" aria-hidden="true"></span><span id="chip-on">On 0</span></span>
-        <span class="hub-chip"><span class="chip-dot chip-dot-sleep" aria-hidden="true"></span><span id="chip-sleeping">Sleeping 0</span></span>
-        <span class="hub-chip"><span class="chip-dot chip-dot-signed" aria-hidden="true"></span><span id="chip-signed">Signed in 0</span></span>
-      </div>
-      <div class="segmented hub-density" role="group" data-i18n-aria="densityLabel" aria-label="Row density">
-        <button class="seg density-seg" data-density="comfortable" type="button" data-i18n="densityComfortable">Comfortable</button>
-        <button class="seg density-seg" data-density="compact" type="button" data-i18n="densityCompact">Compact</button>
-      </div>
-      <div class="hub-search-row">
-        <input id="account-search" class="hub-search" type="search" autocomplete="off" spellcheck="false"
-          data-i18n-placeholder="searchAccounts" data-i18n-aria="searchAccounts"
-          placeholder="Search accounts…" aria-label="Search accounts…">
+  <nav id="rail" data-i18n-aria="railLabel" aria-label="Panels">
+    <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+    <button id="rail-accounts" class="rail-btn active" type="button" data-panel="accounts"
+      data-i18n-aria="accounts" data-i18n-title="accounts" aria-label="Accounts" title="Accounts">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/><path d="M16 5.4a3.2 3.2 0 0 1 0 5.9M17.8 15.3c1.6.7 2.5 2.1 2.8 4.2"/></svg>
+    </button>
+    <button id="rail-route" class="rail-btn" type="button" data-panel="route"
+      data-i18n-aria="internetRoute" data-i18n-title="internetRoute" aria-label="Internet route" title="Internet route">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.3 2.4 3.4 5.2 3.4 8.5s-1.1 6.1-3.4 8.5c-2.3-2.4-3.4-5.2-3.4-8.5s1.1-6.1 3.4-8.5z"/></svg>
+    </button>
+    <button id="rail-privacy" class="rail-btn" type="button" data-panel="privacy"
+      data-i18n-aria="privacyIsolation" data-i18n-title="privacyIsolation" aria-label="Privacy isolation" title="Privacy isolation">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 2.6v5.2c0 4.6-3 7.7-7 9.2-4-1.5-7-4.6-7-9.2V6.1z"/><path d="M9.2 12l2 2 3.6-3.8"/></svg>
+    </button>
+    <button id="rail-settings" class="rail-btn" type="button" data-panel="settings"
+      data-i18n-aria="appBackupLock" data-i18n-title="appBackupLock" aria-label="App, backup &amp; lock" title="App, backup &amp; lock">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/></svg>
+    </button>
+    <span class="rail-spacer" aria-hidden="true"></span>
+    <button id="decision-bell" class="rail-btn bell-btn" type="button"
+      data-i18n-aria="decisionInbox" data-i18n-title="decisionInbox" aria-label="Needs your decision" title="Needs your decision">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/></svg>
+      <span id="bell-badge" class="bell-badge hidden" aria-hidden="true">0</span>
+    </button>
+  </nav>
+
+  <header id="topbar">
+    <button id="drawer-toggle" class="icon-btn" type="button" aria-expanded="true" aria-controls="sidebar" data-i18n-aria="menuLabel" data-i18n-title="menuLabel" aria-label="Menu" title="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+    <span class="app-name">Muse Deck</span>
+    <button id="ip-chip" class="ip-chip" data-i18n-title="ipChipTitle" title="Click to re-check the public IP">…</button>
+    <div class="nav-btns">
+      <button id="nav-back" class="icon-btn" data-i18n-aria="back" data-i18n-title="back" aria-label="Back" title="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+      <button id="nav-forward" class="icon-btn" data-i18n-aria="forward" data-i18n-title="forward" aria-label="Forward" title="Forward"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+      <button id="nav-home" class="icon-btn" data-i18n-aria="goHome" data-i18n-title="goHome" aria-label="Go to muse.ai" title="Go to muse.ai"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg></button>
+    </div>
+    <div id="url-pill" title="">muse.ai</div>
+    <div class="zoom-ctl" role="group" data-i18n-aria="pageZoom" aria-label="Page zoom">
+      <button id="zoom-out" class="icon-btn" data-i18n-aria="zoomOut" data-i18n-title="zoomOutTitle" aria-label="Zoom out" title="Zoom out (Ctrl+-)">−</button>
+      <button id="zoom-reset" class="zoom-label" data-i18n-title="zoomResetTitle" title="Reset zoom (Ctrl+0)">100%</button>
+      <button id="zoom-in" class="icon-btn" data-i18n-aria="zoomIn" data-i18n-title="zoomInTitle" aria-label="Zoom in" title="Zoom in (Ctrl++)">+</button>
+    </div>
+    <button id="topbar-search" class="icon-btn" type="button" data-i18n-aria="searchAccounts" data-i18n-title="searchAccounts" aria-label="Search accounts…" title="Search accounts…"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button>
+    <button id="nav-reload" class="icon-btn" data-i18n-aria="reload" data-i18n-title="reload" aria-label="Reload" title="Reload"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button>
+    <button id="topbar-settings" class="icon-btn" type="button" data-i18n-aria="appBackupLock" data-i18n-title="appBackupLock" aria-label="App, backup &amp; lock" title="App, backup &amp; lock"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/></svg></button>
+  </header>
+
+  <aside id="sidebar">
+    <!-- Accounts panel -->
+    <section id="panel-accounts" class="panel accounts" data-i18n-aria="accounts" aria-label="Accounts">
+      <div class="panel-head">
+        <h2><span data-i18n="accounts">Accounts</span> <span id="account-count" class="account-count"></span></h2>
+        <button id="tidy-accounts" class="mini-icon-btn" type="button" data-i18n-aria="tidyAccounts" data-i18n-title="tidyAccounts" aria-label="Tidy up" title="Tidy up">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 12h9M5 18h6"/><path d="M16.5 15.5l2 2 3.5-3.5"/></svg>
+        </button>
         <select id="account-sort" class="hub-sort" data-i18n-aria="sortLabel" aria-label="Sort accounts">
           <option value="name" data-i18n="sortName">Name</option>
           <option value="recent" data-i18n="sortRecent">Last active</option>
           <option value="pinned" data-i18n="sortPinned">Pinned first</option>
         </select>
       </div>
-      <div class="segmented hub-filter" role="group" data-i18n-aria="accountFilterLabel" aria-label="Filter accounts">
-        <button class="seg filter-seg" data-filter="all" type="button" data-i18n="filterAll">All</button>
-        <button class="seg filter-seg" data-filter="on" type="button" data-i18n="filterOn">On</button>
-        <button class="seg filter-seg" data-filter="sleeping" type="button" data-i18n="filterSleeping">Sleeping</button>
-        <button class="seg filter-seg" data-filter="pinned" type="button" data-i18n="filterPinned">Pinned</button>
+      <input id="account-search" class="hub-search" type="search" autocomplete="off" spellcheck="false"
+        data-i18n-placeholder="searchAccounts" data-i18n-aria="searchAccounts"
+        placeholder="Search accounts…" aria-label="Search accounts…">
+      <div class="filter-chips" role="group" data-i18n-aria="accountFilterLabel" aria-label="Filter accounts">
+        <button class="filter-chip filter-seg" data-filter="all" type="button" data-i18n="filterAll">All</button>
+        <button class="filter-chip filter-seg" data-filter="on" type="button" data-i18n="filterOn">Active</button>
+        <button class="filter-chip filter-seg" data-filter="sleeping" type="button" data-i18n="filterSleeping">Sleep</button>
+        <button class="filter-chip filter-seg filter-chip-pin" data-filter="pinned" type="button"
+          data-i18n-aria="filterPinned" data-i18n-title="filterPinned" aria-label="Pinned" title="Pinned">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/></svg>
+        </button>
       </div>
-      <div class="hub-row2">
-        <button id="bulk-sleep" class="hub-bulk" type="button" data-i18n="bulkSleep" data-i18n-title="bulkSleep">Sleep shown</button>
-        <button id="bulk-wake" class="hub-bulk" type="button" data-i18n="bulkWake" data-i18n-title="bulkWake">Wake shown</button>
-      </div>
-      <p id="hub-shown" class="hub-shown" aria-live="polite"></p>
       <div id="account-viewport" class="account-viewport">
         <div id="account-spacer" class="account-spacer">
           <ul id="account-list" class="account-list"></ul>
@@ -63,16 +95,27 @@
         <nav id="az-rail" class="az-rail hidden" data-i18n-aria="azRailLabel" aria-label="Jump to letter"></nav>
       </div>
       <p id="account-empty" class="note hidden" data-i18n="noAccountsMatch">No accounts match.</p>
-      <details id="activity-log" class="activity-log">
-        <summary><span data-i18n="activityLog">Activity</span> <span id="activity-count" class="activity-count"></span></summary>
-        <ul id="activity-list" class="activity-list"></ul>
-        <p id="activity-empty" class="note" data-i18n="activityEmpty">Nothing yet this session.</p>
-      </details>
-      <p class="note" data-i18n="accountsNote">Each account has a fully separate login. Switching accounts never changes the IP — the Internet route below decides that.</p>
+      <div class="accounts-foot">
+        <p id="account-summary" class="account-summary" aria-live="polite"></p>
+        <p id="hub-shown" class="hub-shown hidden" aria-live="polite"></p>
+        <button id="add-account" class="btn btn-primary btn-block" type="button" data-i18n="addAccount">+ Add account</button>
+        <button id="sleep-idle" class="btn btn-secondary btn-block" type="button" data-i18n="sleepIdle">Sleep idle accounts</button>
+        <div class="bulk-row">
+          <button id="bulk-sleep" class="bulk-link" type="button" data-i18n="bulkSleep">Sleep shown</button>
+          <span class="bulk-sep" aria-hidden="true">·</span>
+          <button id="bulk-wake" class="bulk-link" type="button" data-i18n="bulkWake">Wake shown</button>
+        </div>
+        <details id="activity-log" class="activity-log">
+          <summary><span data-i18n="activityLog">Activity</span> <span id="activity-count" class="activity-count"></span></summary>
+          <ul id="activity-list" class="activity-list"></ul>
+          <p id="activity-empty" class="note" data-i18n="activityEmpty">Nothing yet this session.</p>
+        </details>
+      </div>
     </section>
 
-    <section class="card" data-i18n-aria="internetRoute" aria-label="Internet route">
-      <div class="card-head">
+    <!-- Internet route panel -->
+    <section id="panel-route" class="panel hidden" data-i18n-aria="internetRoute" aria-label="Internet route">
+      <div class="panel-head">
         <h2 data-i18n="internetRoute">Internet route</h2>
         <span id="route-dot" class="dot dot-off" aria-hidden="true"></span>
       </div>
@@ -164,10 +207,9 @@
       <p id="crypto-warning" class="note note-warn hidden" data-i18n="cryptoWarning">OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.</p>
     </section>
 
-
-
-    <section class="card privacy" data-i18n-aria="privacyIsolation" aria-label="Privacy isolation">
-      <details id="privacy-box">
+    <!-- Privacy panel -->
+    <section id="panel-privacy" class="panel privacy hidden" data-i18n-aria="privacyIsolation" aria-label="Privacy isolation">
+      <details id="privacy-box" open>
         <summary><span data-i18n="privacyIsolation">Privacy isolation</span> <span id="privacy-summary" class="privacy-summary"></span></summary>
         <p class="note" data-i18n="privacyNote">What account pages see as your timezone, language and location. Auto follows the VPN location, so the browser never contradicts the exit IP.</p>
         <label class="field-label" for="iso-tz-mode" data-i18n="timezone">Timezone</label>
@@ -202,15 +244,22 @@
       </details>
     </section>
 
-    <section class="card" data-i18n-aria="appBackupLock" aria-label="App, backup &amp; lock">
-      <details id="app-box">
+    <!-- Settings panel -->
+    <section id="panel-settings" class="panel hidden" data-i18n-aria="appBackupLock" aria-label="App, backup &amp; lock">
+      <details id="app-box" open>
         <summary data-i18n="appBackupLock">App, backup &amp; lock</summary>
+        <label class="field-label" data-i18n="themeLabel">Theme</label>
+        <div class="segmented" role="group" data-i18n-aria="themeLabel" aria-label="Theme">
+          <button class="seg theme-seg" data-theme="auto" type="button" data-i18n="themeAuto">Auto</button>
+          <button class="seg theme-seg" data-theme="light" type="button" data-i18n="themeLight">Light</button>
+          <button class="seg theme-seg" data-theme="dark" type="button" data-i18n="themeDark">Dark</button>
+        </div>
         <label class="field-label" for="set-ui-language" data-i18n="appLanguage">App language</label>
         <select id="set-ui-language">
           <option value="en">English</option>
           <option value="id">Bahasa Indonesia</option>
         </select>
-        <p class="note" data-i18n="appLanguageNote">Language of this app's menus. Separate from the language websites see (Privacy isolation above).</p>
+        <p class="note" data-i18n="appLanguageNote">Language of this app's menus. Separate from the language websites see (Privacy isolation).</p>
         <div class="row-gap">
           <button id="take-tour" class="btn btn-secondary" data-i18n="takeTour">Take the tour</button>
         </div>
@@ -283,41 +332,12 @@
         <p class="note" data-i18n="quotaNote">Muse does not offer a stable way for other apps to read account quota/credits, so Muse Deck shows session status and last active instead of inventing numbers.</p>
         <p class="note" id="lock-note">App lock is off. While locked, account pages are hidden and account traffic is blocked until you unlock.</p>
       </details>
-    </section>
-
-
-    <footer class="sidebar-foot">
-      <div class="segmented" role="group" data-i18n-aria="themeLabel" aria-label="Theme">
-        <button class="seg theme-seg" data-theme="auto" type="button" data-i18n="themeAuto">Auto</button>
-        <button class="seg theme-seg" data-theme="light" type="button" data-i18n="themeLight">Light</button>
-        <button class="seg theme-seg" data-theme="dark" type="button" data-i18n="themeDark">Dark</button>
-      </div>
       <div id="warnings"></div>
       <button type="button" class="note version-note" id="version-note"></button>
-    </footer>
+    </section>
   </aside>
 
   <main id="main">
-    <div id="topbar">
-      <button id="drawer-toggle" class="icon-btn" type="button" aria-expanded="true" aria-controls="sidebar" data-i18n-aria="menuLabel" data-i18n-title="menuLabel" aria-label="Menu" title="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
-      <div class="nav-btns">
-        <button id="nav-back" class="icon-btn" data-i18n-aria="back" data-i18n-title="back" aria-label="Back" title="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
-        <button id="nav-forward" class="icon-btn" data-i18n-aria="forward" data-i18n-title="forward" aria-label="Forward" title="Forward"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
-        <button id="nav-reload" class="icon-btn" data-i18n-aria="reload" data-i18n-title="reload" aria-label="Reload" title="Reload"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button>
-        <button id="nav-home" class="icon-btn" data-i18n-aria="goHome" data-i18n-title="goHome" aria-label="Go to muse.ai" title="Go to muse.ai"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg></button>
-      </div>
-      <div id="url-pill" title="">muse.ai</div>
-      <div class="zoom-ctl" role="group" data-i18n-aria="pageZoom" aria-label="Page zoom">
-        <button id="zoom-out" class="icon-btn" data-i18n-aria="zoomOut" data-i18n-title="zoomOutTitle" aria-label="Zoom out" title="Zoom out (Ctrl+-)">−</button>
-        <button id="zoom-reset" class="zoom-label" data-i18n-title="zoomResetTitle" title="Reset zoom (Ctrl+0)">100%</button>
-        <button id="zoom-in" class="icon-btn" data-i18n-aria="zoomIn" data-i18n-title="zoomInTitle" aria-label="Zoom in" title="Zoom in (Ctrl++)">+</button>
-      </div>
-      <button id="decision-bell" class="icon-btn bell-btn" type="button" data-i18n-aria="decisionInbox" data-i18n-title="decisionInbox" aria-label="Needs your decision" title="Needs your decision">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/></svg>
-        <span id="bell-badge" class="bell-badge hidden" aria-hidden="true">0</span>
-      </button>
-      <button id="ip-chip" class="ip-chip" data-i18n-title="ipChipTitle" title="Click to re-check the public IP">IP: …</button>
-    </div>
     <div id="banner" class="hidden" role="alert"></div>
     <div id="view-host">
       <div id="view-placeholder">
@@ -326,6 +346,22 @@
       </div>
     </div>
   </main>
+
+  <footer id="status-strip">
+    <button id="status-route" class="status-item" type="button"></button>
+    <span class="status-sep" aria-hidden="true">·</span>
+    <span id="status-ip" class="status-item"></span>
+    <span class="status-sep status-hide-narrow" aria-hidden="true">·</span>
+    <span id="status-iso" class="status-item status-hide-narrow"></span>
+    <span class="status-sep status-hide-mid" aria-hidden="true">·</span>
+    <button id="status-ram" class="status-item status-hide-mid" type="button"></button>
+    <span class="status-sep status-hide-mid" aria-hidden="true">·</span>
+    <button id="status-download" class="status-item status-hide-mid" type="button"></button>
+    <span id="status-warnings-wrap" class="hidden">
+      <span class="status-sep" aria-hidden="true">·</span>
+      <button id="status-warnings" class="status-item status-warn" type="button"></button>
+    </span>
+  </footer>
 </div>
 
 <!-- Full-screen sheets: account detail/menu and the decision

@@ -127,4 +127,22 @@ class IsolationTest {
         assertTrue(script.contains("Date.prototype.toDateString"))
         assertTrue(script.contains("Date.prototype.toLocaleString"))
     }
+
+    @Test
+    fun `kode negara rute dari zona lalu bahasa`() {
+        assertEquals(
+            "SG", countryCodeForRoute("Asia/Singapore", "en-SG")
+        )
+        assertEquals(
+            "ID", countryCodeForRoute("Asia/Jakarta", "id-ID")
+        )
+        // Zona tak dikenal: region bahasa yang dipakai.
+        assertEquals(
+            "SG", countryCodeForRoute("Custom/Zone", "en-SG")
+        )
+        assertEquals("US", countryCodeForRoute("UTC", "en-US"))
+        // Mode System: tidak mengarang negara dari nilai HP.
+        assertEquals(null, countryCodeForRoute(null, null))
+        assertEquals(null, countryCodeForRoute(null, "en"))
+    }
 }

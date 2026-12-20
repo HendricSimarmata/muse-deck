@@ -3,14 +3,18 @@
 
 Alur yang dibuktikan di emulator sungguhan (bukan unit test):
 install baru -> layar pilih bahasa -> tour 6 langkah di atas UI
-nyata (☰+lonceng -> hub akun full-screen -> + Tambah akun ->
-radar/kotak keputusan -> switch VPN drawer -> Pengaturan;
-Lanjut/Kembali/Selesai, screenshot tiap langkah) -> layar utama
-bersih + drawer ☰ ramping (pintu hub, Jalur internet,
-Pengaturan; ketuk luar/Back/geser tepi) + hub akun full-screen
-(baris/menu akun di hub, BUKAN di drawer; chip filter, bawaan
-Ringkas, toggle Nyaman/Ringkas persisten, lonceng kotak
-keputusan) ->
+nyata (chat+chip rute+navigasi bawah -> layar Akun -> + Tambah
+akun -> radar/kotak keputusan -> Privasi+switch VPN -> Setelan;
+Lanjut/Kembali/Selesai, screenshot tiap langkah) -> chat layar
+penuh dengan chip rute selalu kelihatan + navigasi bawah 5 tab
+(Chat/Akun/File/Privasi/Setelan, badge jumlah akun di Akun) +
+layar Akun full-screen (judul+jumlah, search+chip nempel, grup
+PIN+A-Z, avatar berwarna+kode negara+toggle, HANYA ultra-compact
+tanpa toggle kepadatan, + Tambah akun + Tidurkan idle di bawah,
+lonceng kotak keputusan) + layar File (daftar unduhan) + layar
+Privasi (kartu rute, fail-closed selalu nyala, ringkasan
+akun/RAM, unduhan terakhir) + layar Setelan (semua pengaturan
+lama) ->
 tambah akun -> import .conf dummy via SAF picker -> nyalakan VPN
 -> consent VpnService -> endpoint dummy gagal -> status fail-closed jujur
 (tidak crash, tidak bocor) -> matikan VPN -> Direct -> force-stop ->
@@ -20,7 +24,7 @@ launch lagi -> akun + profil persisten -> halaman uji getUserMedia
 -> restart -> izin tersimpan tampil di Privasi -> cabut -> dialog muncul
 lagi -> blokir -> restart -> keputusan blokir persisten. Di tengah:
 ganti bahasa tampilan ke English dan kembali langsung, putar ulang
-tour dari drawer lalu Lewati, tour "Yang baru" 3 langkah untuk
+tour dari Setelan lalu Lewati, tour "Yang baru" 3 langkah untuk
 pengguna lama hasil update (disimulasikan dengan mengembalikan
 penanda whatsNewSeenVersion ke versi lama pada build debug;
 tampil sekali, tidak tampil lagi sesudah Selesai+restart), dan
@@ -81,8 +85,9 @@ def nodes(xml):
 
 
 def _offscreen_left(node):
-    # Drawer tertutup: node-nya tetap di hierarki tapi bounds-nya
-    # sepenuhnya di kiri layar. Itu BUKAN terlihat/terketuk.
+    # Node di luar layar kiri (mis. chip filter yang tergeser
+    # scroll horizontal): bounds-nya sepenuhnya di kiri layar.
+    # Itu BUKAN terlihat/terketuk.
     m = re.match(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]",
                  node.get("bounds", ""))
     return bool(m) and int(m.group(3)) <= 0
@@ -122,7 +127,7 @@ def tap_node(node, x_frac=0.5):
     time.sleep(1.2)
 
 
-def find_all(xml, desc=None, text=None):
+def find_all(xml, desc=None, text=None, contains=None):
     out = []
     for n in nodes(xml):
         if _offscreen_left(n):
@@ -131,13 +136,14 @@ def find_all(xml, desc=None, text=None):
             continue
         if text is not None and n.get("text", "").lower() != text.lower():
             continue
+        if contains is not None and contains not in n.get("text", ""):
+            continue
         out.append(n)
     return out
 
 
 def tap_desc(desc, index=0):
-    # Menu akun ("…") tinggal di baris hub full-screen, bukan
-    # drawer: buka hub dulu.
+    # Menu akun ("…") tinggal di baris layar Akun: buka dulu.
     open_hub()
     node, _ = wait_for(f"desc {desc}", desc=desc)
     matches = find_all(dump_ui(), desc=desc)
@@ -175,7 +181,7 @@ def assert_within_screen(xml, label):
             continue
         x1, _y1, x2, _y2 = map(int, m.groups())
         if x2 <= 0:
-            continue  # drawer tertutup, memang di luar layar
+            continue  # di luar layar, memang tidak terlihat
         if x1 < 0 or x2 > width + 2:
             bad.append((n.get("text", ""), n.get("bounds", "")))
     assert not bad, f"{label}: node keluar layar {width}px: {bad[:5]}"
@@ -184,104 +190,113 @@ def assert_within_screen(xml, label):
 
 def hub_open(xml=None):
     xml = xml or dump_ui()
-    # Hub full-screen: pasangan toggle kepadatan hanya ada di hub
-    # (teks persis; badan kartu tour menyebut "Nyaman/Ringkas"
-    # sebagai substring, bukan node berteks itu).
-    return ((find(xml, text="Nyaman") is not None
-             and find(xml, text="Ringkas") is not None)
-            or (find(xml, text="Comfortable") is not None
-                and find(xml, text="Compact") is not None))
+    # Layar Akun: footer "+ Tambah akun + Tidurkan idle" nempel
+    # di bawah, selalu terlihat di tab Akun (halaman GONE tidak
+    # masuk dump). Tidak ada toggle kepadatan lagi.
+    return (find(xml, contains="Tidurkan idle") is not None
+            or find(xml, contains="Sleep idle") is not None)
 
 
-def drawer_open(xml=None):
+def privacy_open(xml=None):
     xml = xml or dump_ui()
-    if hub_open(xml):
-        return False  # hub menutupi drawer; drawer dianggap tutup
-    # Drawer ramping: hanya pintu hub + Jalur internet +
-    # Pengaturan. Baris akun TIDAK ada di drawer lagi, jadi
-    # "+ Tambah akun"/"Akun (n)" bukan penanda drawer (keduanya
-    # juga ada di hub). Node drawer tertutup bounds-nya di kiri
-    # layar dan sudah disaring find().
-    return any(find(xml, text=row) is not None for row in (
-        "Jalur internet", "Internet route", "Ulangi tour",
-        "Replay the tour", "Impor file .conf", "Import .conf file",
-        "Pengaturan", "Settings"))
+    return (find(xml, text="Impor file .conf") is not None
+            or find(xml, text="Import .conf file") is not None)
 
 
-def open_drawer():
-    if hub_open():
-        close_hub()  # hub full-screen menutupi drawer
-    if drawer_open():
-        return
-    node, _ = wait_for("tombol menu hamburger", text="\u2630")
-    assert node.get("clickable") == "true", "tombol \u2630 tidak clickable"
+def settings_open(xml=None):
+    xml = xml or dump_ui()
+    return (find(xml, text="Jalur internet / VPN") is not None
+            or find(xml, text="Internet route / VPN") is not None)
+
+
+def files_open(xml=None):
+    xml = xml or dump_ui()
+    return (find(xml, contains="Folder bawaan") is not None
+            or find(xml, contains="Folder custom") is not None
+            or find(xml, contains="Default folder") is not None
+            or find(xml, contains="Custom folder") is not None)
+
+
+def chat_open(xml=None):
+    xml = xml or dump_ui()
+    # Chip rute di atas chat: "● zona · bahasa · ...".
+    for n in nodes(xml):
+        t = n.get("text", "")
+        if t.startswith("\u25cf") and " \u00b7 " in t:
+            return True
+    return False
+
+
+
+
+def tap_tab(*labels):
+    """Ketuk tab navigasi bawah (label paling bawah di layar;
+    judul halaman berteks sama ada di atas)."""
+    height = screen_height()
     for attempt in range(3):
-        tap_node(node)
-        deadline = time.time() + 12
-        while time.time() < deadline:
-            if drawer_open():
-                time.sleep(1.2)  # tunggu animasi geser drawer selesai
-                print("[ok] drawer terbuka", flush=True)
-                return
-            time.sleep(1.0)
-        print("[info] drawer belum terbuka, ketuk hamburger lagi",
-              flush=True)
-        node, _ = wait_for("tombol menu hamburger (ulang)", text="\u2630")
-    save_debug("drawer-tidak-terbuka")
-    raise AssertionError("drawer tidak terbuka sesudah ketuk hamburger")
+        xml = dump_ui()
+        candidates = []
+        for label in labels:
+            candidates.extend(find_all(xml, text=label))
+        bottom = [n for n in candidates
+                  if bounds_center(n)[1] > int(height * 0.78)]
+        if bottom:
+            tap_node(max(bottom, key=lambda n: bounds_center(n)[1]))
+            time.sleep(0.8)
+            return
+        time.sleep(1.5)
+    save_debug("tab-tidak-ketemu")
+    raise AssertionError(f"tab navigasi bawah {labels} tidak ketemu")
 
 
-def close_drawer():
-    if hub_open():
-        close_hub()
-    if drawer_open():
-        adb("shell", "input", "keyevent", "4")  # BACK menutup drawer
-        time.sleep(1.2)
-    assert not drawer_open(), "drawer tidak menutup dengan Back"
+def open_chat():
+    if not chat_open():
+        tap_tab("Chat")
+    assert chat_open(), "tab Chat tidak terbuka"
 
 
 def open_hub():
-    """Buka hub akun full-screen lewat pintu "Akun (n) ›" di drawer."""
+    """Buka layar Akun lewat tab Akun/Accounts di bar bawah."""
     if hub_open():
         return
-    open_drawer()
-    for attempt in range(3):
-        door = None
-        for n in nodes(dump_ui()):
-            if _offscreen_left(n):
-                continue
-            if re.match(r"^(Akun|Accounts) \(\d+\) ›$",
-                        n.get("text", "")):
-                door = n
-                break
-        assert door is not None, "pintu hub Akun (n) › tidak ada di drawer"
-        tap_node(door)
-        deadline = time.time() + 12
-        while time.time() < deadline:
-            if hub_open():
-                time.sleep(0.8)
-                print("[ok] hub akun full-screen terbuka", flush=True)
-                return
-            time.sleep(1.0)
-        print("[info] hub belum terbuka, ketuk pintu hub lagi",
-              flush=True)
-        open_drawer()
+    tap_tab("Akun", "Accounts")
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        if hub_open():
+            print("[ok] layar Akun terbuka", flush=True)
+            return
+        time.sleep(1.0)
     save_debug("hub-tidak-terbuka")
-    raise AssertionError("hub akun tidak terbuka sesudah ketuk pintu drawer")
+    raise AssertionError("layar Akun tidak terbuka sesudah ketuk tab")
 
 
 def close_hub():
     if not hub_open():
         return
-    node = find(dump_ui(), desc="Tutup daftar akun")
-    if node is None:
-        node = find(dump_ui(), desc="Close the account list")
-    if node is not None:
-        tap_node(node)
-    else:
-        adb("shell", "input", "keyevent", "4")  # BACK menutup hub
-        time.sleep(1.2)
-    assert not hub_open(), "hub tidak menutup"
+    tap_tab("Chat")
+    assert not hub_open(), "layar Akun tidak menutup ke Chat"
+    assert chat_open(), "sesudah tutup Akun harus di Chat"
+
+
+def open_privacy():
+    if not privacy_open():
+        tap_tab("Privasi", "Privacy")
+    assert privacy_open(), "tab Privasi tidak terbuka"
+
+
+def open_files():
+    if not files_open():
+        tap_tab("File", "Files")
+    assert files_open(), "tab File tidak terbuka"
+
+
+def open_settings():
+    if not settings_open():
+        tap_tab("Setelan", "Settings")
+    assert settings_open(), "tab Setelan tidak terbuka"
+
+
+
 
 
 def scroll_hub_until(desc=None, text=None, contains=None, tries=22):
@@ -318,7 +333,7 @@ def hub_row_height_dp(desc_contains):
 
 
 def tap_account_row(name):
-    # Baris akun ada di hub full-screen, bukan drawer. Nama akun
+    # Baris akun ada di layar Akun. Nama akun
     # aktif juga tampil di bar atas (di belakang hub); baris hub
     # adalah node berteks sama jauh di bawah bar atas.
     open_hub()
@@ -338,48 +353,68 @@ def tap_account_row(name):
     raise AssertionError(f"baris akun {name} tidak ketemu di hub")
 
 
-def scroll_drawer_until(desc=None, text=None, contains=None, tries=22):
-    open_drawer()
+PRIVACY_TARGETS = (
+    "Impor file .conf", "Import .conf file",
+    "Kelola profil VPN", "Manage VPN profiles",
+    "terpilih:", "selected:",
+)
+
+
+def _route_to_page(target):
+    """Target Privasi dibuka di tab Privasi, sisanya Setelan."""
+    if target and any(marker in target for marker in PRIVACY_TARGETS):
+        open_privacy()
+    else:
+        open_settings()
+
+
+def scroll_page_until(desc=None, text=None, contains=None, tries=22):
+    _route_to_page(text or contains or desc)
+    height = screen_height()
     for _ in range(tries):
         xml = dump_ui()
-        if desc:
-            node = find(xml, desc=desc)
-        elif contains:
-            node = find(xml, contains=contains)
-        else:
-            node = find(xml, text=text)
-        if node is not None and bounds_center(node)[1] <= 1800:
-            return node
-        size = adb("shell", "wm", "size")
-        m = re.search(r"(\d+)x(\d+)", size)
-        height = int(m.group(2)) if m else 1920
-        # Langkah kecil: swipe besar melompati baris target
-        # (terlihat di dump lalu hilang ke atas viewport).
+        candidates = find_all(xml, desc=desc, text=text,
+                              contains=contains)
+        # Hanya node yang pusatnya di area isi (di atas bar
+        # navigasi bawah) yang bisa diketuk dengan aman; label
+        # tab berteks sama (mis. Privasi) tidak boleh terketuk.
+        in_content = [
+            n for n in candidates
+            if bounds_center(n)[1] <= int(height * 0.86)
+        ]
+        clickable = [n for n in in_content
+                     if n.get("clickable") == "true"]
+        if clickable:
+            return clickable[0]
+        if in_content and desc is None and text is None:
+            return in_content[0]
+        if in_content and len(candidates) == 1:
+            return in_content[0]
         y1 = int(height * 0.66)
         y2 = int(height * 0.42)
-        adb("shell", "input", "swipe", "300", str(y1), "300",
-            str(y2), "350")
+        adb("shell", "input", "swipe", str(screen_width() // 2),
+            str(y1), str(screen_width() // 2), str(y2), "350")
         time.sleep(1.0)
-    screenshot("FAIL-scroll-drawer")
-    raise AssertionError(f"target drawer tidak terjangkau: {desc or text or contains}")
+    screenshot("FAIL-scroll-page")
+    raise AssertionError(
+        f"target halaman tidak terjangkau: {desc or text or contains}")
+
+
 
 
 def open_settings_row(row_text, settings_text=None):
-    # Menu Pengaturan/Jalur internet adalah baris di drawer \u2630
-    # ramping. Buka drawer (menutup hub bila terbuka), scroll
-    # bila baris di bawah lipatan.
-    row = scroll_drawer_until(text=row_text)
+    # Baris pengaturan: sebagian di tab Privasi (impor/kelola
+    # profil), Unduhan di tab File, sisanya tab Setelan.
+    if row_text in ("Unduhan", "Downloads"):
+        open_files()
+        return
+    row = scroll_page_until(text=row_text)
     xml = dump_ui()
-    assert row.get("clickable") == "true", f"baris {row_text} tidak clickable"
-    assert_within_screen(xml, f"drawer sebelum {row_text}")
-    for _ in range(4):
-        _x, y = bounds_center(row)
-        if y <= 1500:
-            break
-        adb("shell", "input", "swipe", "300", "1400", "300", "600", "300")
-        time.sleep(1.2)
-        row, _ = wait_for(f"baris drawer {row_text} (scroll)", text=row_text)
+    assert row.get("clickable") == "true", \
+        f"baris {row_text} tidak clickable"
+    assert_within_screen(xml, f"halaman sebelum {row_text}")
     tap_node(row)
+
 
 
 def dismiss_anr(xml):
@@ -567,42 +602,48 @@ def main():
     node, _ = wait_for("pilihan Bahasa Indonesia", text="Bahasa Indonesia")
     tap_node(node)
     # Tour 6 langkah dalam bahasa terpilih, di atas UI NYATA:
-    # 1 ☰+lonceng (layar utama), 2-4 hub akun full-screen,
-    # 5 switch VPN + 6 Pengaturan (drawer ramping).
+    # 1 chat+chip rute+navigasi bawah, 2-4 layar Akun,
+    # 5 Privasi+switch VPN, 6 Setelan.
     wait_for("tour langkah 1", contains="Langkah 1 dari 6")
-    wait_for("tour menunjuk tombol menu", contains="Tombol menu")
-    wait_for("tour: tombol hamburger nyata terlihat", text="\u2630")
+    wait_for("tour menunjuk chip rute", contains="chip rute")
+    wait_for("tour: navigasi bawah terlihat", text="Setelan")
     wait_for("tour: lonceng keputusan terlihat", text="\U0001f514")
-    assert not hub_open(), "langkah 1 tour: hub harus tertutup"
-    assert not drawer_open(), "langkah 1 tour: drawer harus tertutup"
-    screenshot("tour-step-1-menu-bell")
+    assert chat_open(), "langkah 1 tour: harus di Chat"
+    assert not hub_open(), "langkah 1 tour: Akun harus tertutup"
+    screenshot("tour-step-1-chat-route")
     node, _ = wait_for("tombol Lanjut tour", text="Lanjut")
     tap_node(node)
     wait_for("tour langkah 2", contains="Langkah 2 dari 6")
-    wait_for("tour langkah 2: hub full-screen", text="Akun (1)")
-    wait_for("tour langkah 2: baris akun di hub", text="Akun 1")
-    wait_for("tour langkah 2: toggle Ringkas", text="Ringkas")
+    wait_for("tour langkah 2: layar Akun", text="Akun (1)")
+    wait_for("tour langkah 2: baris akun", text="Akun 1")
     wait_for("tour langkah 2: chip Semua", text="Semua 1")
-    assert hub_open(), "langkah 2 tour: hub harus terbuka"
-    assert find(dump_ui(), text="Jalur internet") is None, \
-        "langkah 2 tour: drawer harus tertutup di belakang hub"
-    screenshot("tour-step-2-hub")
+    wait_for("tour langkah 2: grup huruf A", text="A")
+    assert hub_open(), "langkah 2 tour: Akun harus terbuka"
+    xml = dump_ui()
+    assert find(xml, text="Nyaman") is None, \
+        "toggle kepadatan Nyaman harus sudah hilang"
+    assert find(xml, text="Ringkas") is None, \
+        "toggle kepadatan Ringkas harus sudah hilang"
+    screenshot("tour-step-2-accounts")
     node, _ = wait_for("tombol Kembali tour", text="Kembali")
     tap_node(node)
     wait_for("tour kembali langkah 1", contains="Langkah 1 dari 6")
-    assert not hub_open(), "Kembali ke langkah 1: hub harus menutup"
+    assert not hub_open(), "Kembali ke langkah 1: Akun harus menutup"
+    assert chat_open(), "Kembali ke langkah 1: harus di Chat"
     node, _ = wait_for("tombol Lanjut tour (lagi)", text="Lanjut")
     tap_node(node)
     wait_for("tour langkah 2 lagi", contains="Langkah 2 dari 6")
-    assert hub_open(), "langkah 2 lagi: hub harus terbuka lagi"
+    assert hub_open(), "langkah 2 lagi: Akun harus terbuka lagi"
     node, _ = wait_for("tombol Lanjut ke 3", text="Lanjut")
     tap_node(node)
     wait_for("tour langkah 3", contains="Langkah 3 dari 6")
-    wait_for("tour langkah 3: + Tambah akun di hub",
+    wait_for("tour langkah 3: + Tambah akun",
              text="+ Tambah akun")
-    wait_for("tour langkah 3: menu akun di baris hub",
+    wait_for("tour langkah 3: Tidurkan idle",
+             contains="Tidurkan idle")
+    wait_for("tour langkah 3: menu akun di baris",
              desc="Menu akun Akun 1")
-    assert hub_open(), "langkah 3 tour: hub harus terbuka"
+    assert hub_open(), "langkah 3 tour: Akun harus terbuka"
     screenshot("tour-step-3-add-account")
     node, _ = wait_for("tombol Lanjut ke 4", text="Lanjut")
     tap_node(node)
@@ -613,142 +654,124 @@ def main():
              contains="diduga macet")
     wait_for("tour langkah 4: persetujuan hanya di halaman akun",
              contains="Persetujuan hanya bisa diklik di halaman")
-    assert hub_open(), "langkah 4 tour: hub harus terbuka"
+    assert hub_open(), "langkah 4 tour: Akun harus terbuka"
     screenshot("tour-step-4-radar-inbox")
     node, _ = wait_for("tombol Lanjut ke 5", text="Lanjut")
     tap_node(node)
     wait_for("tour langkah 5", contains="Langkah 5 dari 6")
     wait_for("tour langkah 5: switch VPN", text="VPN", cls="Switch")
-    wait_for("tour langkah 5: Jalur internet drawer",
-             text="Jalur internet")
-    assert not hub_open(), "langkah 5 tour: hub harus menutup"
-    assert drawer_open(), "langkah 5 tour: drawer harus terbuka"
-    screenshot("tour-step-5-vpn-switch")
+    wait_for("tour langkah 5: kartu rute Privasi",
+             contains="VPN mati")
+    assert not hub_open(), "langkah 5 tour: Akun harus menutup"
+    assert privacy_open(), "langkah 5 tour: Privasi harus terbuka"
+    screenshot("tour-step-5-privacy-vpn")
     node, _ = wait_for("tombol Lanjut ke 6", text="Lanjut")
     tap_node(node)
     wait_for("tour langkah 6", contains="Langkah 6 dari 6")
-    wait_for("tour langkah 6: Pengaturan", text="Pengaturan")
-    assert not hub_open(), "langkah 6 tour: hub harus tertutup"
-    assert drawer_open(), "langkah 6 tour: drawer harus terbuka"
+    wait_for("tour langkah 6: Setelan", text="Setelan")
+    assert not hub_open(), "langkah 6 tour: Akun harus tertutup"
+    assert settings_open(), "langkah 6 tour: Setelan harus terbuka"
     screenshot("tour-step-6-settings")
     node, _ = wait_for("tombol Selesai tour", text="Selesai")
     tap_node(node)
     print("[ok] pilih bahasa + tour 6 langkah di UI nyata jalan",
           flush=True)
     screenshot("launch")
-    # Layar utama bersih: bar atas tipis (\u2630 + akun aktif +
-    # status VPN ringkas), TANPA daftar akun/panel menu terlihat.
+    # Chat layar penuh: header akun aktif + chip rute selalu
+    # kelihatan + navigasi bawah 5 tab, TANPA daftar akun.
     xml = dump_ui()
-    assert find(xml, text="\u2630") is not None, "tombol \u2630 tidak tampil"
+    assert chat_open(xml), "sesudah tour harus di Chat"
+    assert find(xml, text="\u2630") is None, \
+        "tombol hamburger lama harus sudah hilang"
     assert find(xml, text="\U0001f514") is not None, \
-        "lonceng kotak keputusan tidak tampil di bar atas"
-    assert not hub_open(xml), "hub harus tertutup sesudah tour"
-    assert not drawer_open(xml), "drawer harus tertutup sesudah tour"
+        "lonceng kotak keputusan tidak tampil di header chat"
+    for tab in ("Chat", "Akun", "File", "Privasi", "Setelan"):
+        assert find(xml, text=tab) is not None, \
+            f"tab navigasi bawah {tab} tidak tampil"
+    assert not hub_open(xml), "Akun harus tertutup sesudah tour"
     assert find(xml, text="+ Tambah akun") is None, \
-        "daftar akun harus tersembunyi (hub/drawer tertutup)"
-    assert find(xml, text="Ringkas") is None, \
-        "toggle kepadatan hub tidak boleh tampil di layar utama"
-    assert find(xml, text="Jalur internet") is None, \
-        "panel Jalur internet tidak boleh tampil di layar utama"
-    for clipped in ("Privasi\u2026", "Bahasa\u2026", "Pembaruan\u2026",
-                    "Diagnostik\u2026", "Unduhan\u2026", "Notifikasi\u2026",
-                    "\u2699 Pengaturan"):
-        assert find(xml, text=clipped) is None, f"tombol lama {clipped} masih ada"
-    wait_for("akun aktif di bar atas", text="Akun 1")
-    wait_for("status VPN ringkas di bar atas", contains="VPN mati")
-    assert_within_screen(xml, "layar utama drawer tertutup")
-    screenshot("main-screen-drawer-closed")
-    print("[ok] layar utama bersih, drawer tertutup", flush=True)
+        "daftar akun harus tersembunyi di Chat"
+    assert find(xml, text="Nyaman") is None
+    assert find(xml, text="Ringkas") is None
+    wait_for("akun aktif di header chat", text="Akun 1")
+    wait_for("chip rute VPN mati", contains="VPN mati")
+    wait_for("chip rute timezone+bahasa", contains="\u00b7")
+    assert_within_screen(xml, "chat + navigasi bawah")
+    screenshot("main-chat-bottom-nav")
+    print("[ok] chat layar penuh + chip rute + 5 tab", flush=True)
 
-    # Drawer: buka via \u2630, isi lengkap, tutup via ketuk luar,
-    # buka lagi, tutup via Back, buka via geser tepi kiri.
-    open_drawer()
-    for row in ("Akun (1) ›", "+ Tambah akun", "Jalur internet",
-                "Impor file .conf", "Pengaturan", "Privasi"):
-        wait_for(f"drawer berisi {row}", contains=row)
-    xml = dump_ui()
-    # Drawer ramping: baris/menu akun TIDAK di drawer lagi.
-    assert find(xml, desc="Menu akun") is None, \
-        "menu akun masih ada di drawer (harusnya di hub)"
-    assert find(xml, text="Ringkas") is None, \
-        "toggle kepadatan masih ada di drawer (harusnya di hub)"
-    assert find(xml, text="Semua 1") is None, \
-        "chip filter masih ada di drawer (harusnya di hub)"
-    assert_within_screen(xml, "drawer terbuka")
-    screenshot("drawer-open")
-    # Pintu drawer -> hub akun full-screen, lalu Back menutup hub.
+    # Layar Akun lewat tab: judul+jumlah, search+chip nempel,
+    # grup A-Z, kode negara, footer + Tambah + Tidurkan idle.
     open_hub()
-    wait_for("hub: judul Akun (1)", text="Akun (1)")
-    wait_for("hub: baris Akun 1", text="Akun 1")
-    wait_for("hub: menu akun di baris", desc="Menu akun Akun 1")
-    for chip in ("Semua 1", "Bangun 1", "Tidur 0", "Pin 0",
+    wait_for("akun: judul Akun (1)", text="Akun (1)")
+    wait_for("akun: baris Akun 1", text="Akun 1")
+    wait_for("akun: menu akun di baris", desc="Menu akun Akun 1")
+    wait_for("akun: grup huruf A", text="A")
+    for chip in ("Semua 1", "Aktif 1", "Tidur 0", "Pin 0",
                  "Bekerja 0", "Perlu keputusan 0"):
-        wait_for(f"hub: chip {chip}", text=chip)
-    wait_for("hub: toggle Nyaman", text="Nyaman")
-    wait_for("hub: toggle Ringkas", text="Ringkas")
-    wait_for("hub: urutan", contains="Urut:")
-    wait_for("hub: tidur massal", contains="Tidurkan tampil")
-    wait_for("hub: bangun massal", contains="Bangunkan tampil")
-    wait_for("hub: + Tambah akun", text="+ Tambah akun")
+        wait_for(f"akun: chip {chip}", text=chip)
     xml = dump_ui()
+    assert find(xml, text="Nyaman") is None, \
+        "toggle Nyaman masih ada di layar Akun"
+    assert find(xml, text="Ringkas") is None, \
+        "toggle Ringkas masih ada di layar Akun"
     assert find(xml, cls="EditText") is not None, \
-        "hub: kolom cari akun tidak ada"
-    assert find(xml, text="Jalur internet") is None, \
-        "hub full-screen: drawer harus tertutup"
-    screenshot("hub-open")
-    adb("shell", "input", "keyevent", "4")  # BACK menutup hub
+        "akun: kolom cari tidak ada"
+    wait_for("akun: urutan", contains="Urut:")
+    wait_for("akun: Tidurkan idle", contains="Tidurkan idle")
+    wait_for("akun: + Tambah akun", text="+ Tambah akun")
+    screenshot("accounts-open")
+    adb("shell", "input", "keyevent", "4")  # BACK -> Chat
     time.sleep(1.2)
-    assert not hub_open(), "Back tidak menutup hub"
-    wait_for("kembali ke utama sesudah Back dari hub", text="\u2630")
-    print("[ok] hub full-screen dari pintu drawer, Back menutup",
+    assert not hub_open(), "Back tidak kembali dari Akun"
+    assert chat_open(), "Back dari Akun harus ke Chat"
+    print("[ok] layar Akun dari tab, Back kembali ke Chat",
           flush=True)
-    open_drawer()
-    # Baris Pengaturan bawah lipatan: scroll drawer, semua utuh.
-    for _ in range(4):
-        adb("shell", "input", "swipe", "300", "1400", "300", "600", "300")
-        time.sleep(1.0)
-        if find(dump_ui(), text="Ulangi tour") is not None:
-            break
-    for row in ("Tes kebocoran", "Bahasa", "Pembaruan", "Diagnostik",
-                "Unduhan", "Notifikasi", "Ulangi tour"):
-        wait_for(f"drawer berisi {row}", contains=row)
-    assert_within_screen(dump_ui(), "drawer terbuka (scroll)")
-    screenshot("drawer-open-scrolled")
-    print("[ok] drawer ramping berisi pintu hub+VPN+Pengaturan",
-          flush=True)
-    adb("shell", "input", "tap", str(screen_width() - 40), "900")
-    time.sleep(1.2)
-    assert not drawer_open(), "ketuk luar tidak menutup drawer"
-    print("[ok] ketuk luar menutup drawer", flush=True)
-    open_drawer()
-    close_drawer()
-    print("[ok] Back menutup drawer", flush=True)
-    # Geser dari dekat tepi kiri (bukan 0px: itu gestur Back sistem
-    # Android yang melempar aplikasi ke latar).
-    adb("shell", "input", "swipe", "40", "900", "700", "900", "500")
-    time.sleep(1.5)
-    if drawer_open():
-        print("[ok] geser tepi kiri membuka drawer", flush=True)
-        screenshot("drawer-edge-swipe")
-        close_drawer()
-    else:
-        print("[info] geser tepi tidak membuka drawer di emulator "
-              "(gestur sistem); tombol \u2630 tetap jalur utama",
-              flush=True)
-        if find(dump_ui(), text="\u2630") is None:
-            launch()  # gestur sistem melempar ke home; kembali lagi
-            wait_for("kembali ke aplikasi sesudah gestur tepi",
-                     text="\u2630")
 
-    # --- bar bawah: semua tombol bisa diklik nyata ---
+    # Layar File: daftar unduhan (masih kosong) + folder.
+    open_files()
+    wait_for("file: folder bawaan", contains="Folder bawaan")
+    wait_for("file: kosong jujur",
+             contains="Belum ada unduhan")
+    screenshot("files-open")
+    print("[ok] layar File tampil", flush=True)
+
+    # Layar Privasi: kartu rute + fail-closed + ringkasan.
+    open_privacy()
+    wait_for("privasi: kartu rute", contains="VPN mati")
+    wait_for("privasi: fail-closed selalu nyala",
+             contains="Fail-closed (selalu nyala)")
+    wait_for("privasi: ringkasan akun", contains="Akun aktif")
+    wait_for("privasi: RAM", contains="RAM aplikasi")
+    wait_for("privasi: unduhan terakhir",
+             contains="Belum ada unduhan")
+    wait_for("privasi: impor .conf", text="Impor file .conf")
+    screenshot("privacy-open")
+    print("[ok] layar Privasi tampil", flush=True)
+
+    # Layar Setelan: semua pengaturan lama, teks utuh.
+    open_settings()
+    for row in ("Jalur internet / VPN", "Privasi",
+                "Tes kebocoran", "Bahasa", "Pembaruan",
+                "Diagnostik", "Unduhan", "Notifikasi",
+                "Ulangi tour"):
+        node = scroll_page_until(text=row)
+        print(f"[ok] setelan berisi {row}", flush=True)
+    assert_within_screen(dump_ui(), "setelan terbuka (scroll)")
+    screenshot("settings-open")
+    print("[ok] layar Setelan berisi semua pengaturan lama",
+          flush=True)
+    open_chat()
+
+    # --- tombol navigasi halaman di header chat ---
     for desc in ("Kembali ke halaman sebelumnya",
                  "Maju ke halaman berikutnya",
                  "Muat ulang halaman", "Ke beranda Muse"):
         node, _ = wait_for(f"tombol bawah {desc}", desc=desc)
         assert node.get("clickable") == "true", f"{desc} tidak clickable"
         tap_node(node)
-        wait_for("tetap di layar utama", text="\u2630")
-    print("[ok] bar bawah back/forward/reload/home bisa diklik", flush=True)
+        assert chat_open(), "tetap di Chat sesudah tombol header"
+    print("[ok] header back/forward/reload/home bisa diklik", flush=True)
     # Beranda memuat muse.ai asli: halaman login harus terbaca
     # "Belum login" di baris akun (bukti bug HP fisik beres),
     # bukan "Sudah login".
@@ -761,7 +784,7 @@ def main():
 
     # --- tambah akun ---
     for attempt in range(3):
-        open_drawer()
+        open_hub()
         node, _ = wait_for("tombol + Tambah akun", text="+ Tambah akun")
         tap_node(node)
         try:
@@ -775,11 +798,11 @@ def main():
     screenshot("add-account-dialog")
     node, _ = wait_for("tombol Tambah", text="Tambah")
     tap_node(node)
-    wait_for("akun aktif Akun 2 di bar atas", text="Akun 2")
+    wait_for("akun aktif Akun 2 di header chat", text="Akun 2")
     screenshot("account-added")
     print("[ok] tambah akun jalan", flush=True)
 
-    # --- import .conf dummy via SAF (Pengaturan -> Impor file .conf) ---
+    # --- import .conf dummy via SAF (Privasi -> Impor file .conf) ---
     open_settings_row("Impor file .conf")
     time.sleep(2)
     screenshot("saf-picker")
@@ -820,10 +843,10 @@ def main():
     tap_node(node)
     time.sleep(3)
     screenshot("after-save-profile")
-    # Profil terpilih tampil di baris Kelola profil VPN di drawer.
-    scroll_drawer_until(contains="terpilih: musedeck-dummy")
-    print("[ok] profil terpilih tampil di drawer", flush=True)
-    screenshot("drawer-profile-selected")
+    # Profil terpilih tampil di baris Kelola profil VPN (Privasi).
+    scroll_page_until(contains="terpilih: musedeck-dummy")
+    print("[ok] profil terpilih tampil di Privasi", flush=True)
+    screenshot("privacy-profile-selected")
     node, _ = wait_for("baris Kelola profil VPN",
                        contains="Kelola profil VPN")
     tap_node(node)
@@ -838,10 +861,10 @@ def main():
     open_settings_row("Privasi")
     wait_for("dialog Privasi", contains="Privasi / isolasi")
     screenshot("privacy-dialog")
-    adb("shell", "input", "keyevent", "4")  # BACK dari pengaturan
+    adb("shell", "input", "keyevent", "4")  # BACK tutup dialog
     time.sleep(1.2)
-    wait_for("kembali ke utama sesudah Back dari Privasi", text="\u2630")
-    print("[ok] Back dari dialog Privasi kembali ke utama", flush=True)
+    assert settings_open(), "Back dari dialog Privasi harus ke Setelan"
+    print("[ok] Back dari dialog Privasi kembali ke Setelan", flush=True)
     open_settings_row("Tes kebocoran")
     wait_for("hasil tes kebocoran", contains="IP publik yang terlihat", timeout=30)
     wait_for("gps diblokir di tes", contains="Lokasi GPS: diblokir")
@@ -851,9 +874,8 @@ def main():
     print("[ok] privacy isolation + tes kebocoran tampil", flush=True)
 
     # --- nyalakan VPN: consent -> connecting -> failed fail-closed ---
-    # Switch VPN di bawah lipatan drawer: scroll sampai baris
-    # Impor terlihat, switch tepat di atasnya.
-    scroll_drawer_until(text="Impor file .conf")
+    # Switch VPN di layar Privasi, di bawah kartu rute.
+    open_privacy()
     xml = dump_ui()
     # BUKAN `or`: Element daun bernilai falsy, fallback akan
     # mengambil switch akun pertama (bug terbukti di CI).
@@ -906,7 +928,7 @@ def main():
     assert_no_crash()
     # Tombol Coba lagi di overlay benar-benar menyambung ulang
     # (dan gagal lagi dengan jujur, endpoint dummy tetap mati).
-    close_drawer()
+    open_chat()
     node, _ = wait_for("tombol Coba lagi overlay", text="Coba lagi")
     tap_node(node)
     wait_for("retry: menyambung lagi", contains="Menyambung VPN", timeout=20)
@@ -917,7 +939,7 @@ def main():
           flush=True)
 
     # --- matikan VPN -> Direct ---
-    close_drawer()
+    open_chat()
     xml = dump_ui()
     off = find(xml, text="Matikan VPN")
     if off is not None:
@@ -934,10 +956,10 @@ def main():
     time.sleep(1)
     launch()
     screenshot("relaunch")
-    wait_for("Akun 2 persisten (bar atas)", text="Akun 2")
-    scroll_drawer_until(contains="terpilih: musedeck-dummy")
-    print("[ok] profil persisten di drawer", flush=True)
-    close_drawer()
+    wait_for("Akun 2 persisten (header chat)", text="Akun 2")
+    scroll_page_until(contains="terpilih: musedeck-dummy")
+    print("[ok] profil persisten di Privasi", flush=True)
+    open_chat()
     open_hub()
     wait_for("Akun 1 persisten di hub", text="Akun 1")
     wait_for("Akun 2 persisten di hub", text="Akun 2")
@@ -955,19 +977,28 @@ def main():
     screenshot("language-dialog")
     node, _ = wait_for("pilihan English di dialog", text="English")
     tap_node(node)
-    wait_for("UI English: VPN off", contains="VPN off")
-    scroll_drawer_until(text="Internet route")
-    scroll_drawer_until(text="Replay the tour")
-    print("[ok] UI English: drawer Internet route + Settings rows",
+    # Rebuild bahasa mempertahankan tab Setelan.
+    wait_for("UI English: Settings", text="Settings")
+    open_chat()
+    wait_for("UI English: VPN off chip", contains="VPN off")
+    scroll_page_until(contains="Internet route")
+    scroll_page_until(text="Replay the tour")
+    print("[ok] UI English: Settings rows + route chip",
           flush=True)
     open_hub()
-    wait_for("hub English: Accounts (2)", text="Accounts (2)")
-    wait_for("hub English: Comfortable", text="Comfortable")
-    wait_for("hub English: Compact", text="Compact")
-    wait_for("hub English: chip All", text="All 2")
-    wait_for("hub English: chip Needs decision",
+    wait_for("accounts English: Accounts (2)", text="Accounts (2)")
+    xml = dump_ui()
+    assert find(xml, text="Comfortable") is None, \
+        "density toggle Comfortable harus hilang"
+    assert find(xml, text="Compact") is None, \
+        "density toggle Compact harus hilang"
+    wait_for("accounts English: chip All", text="All 2")
+    wait_for("accounts English: chip Active", text="Active 2")
+    wait_for("accounts English: Sleep idle",
+             contains="Sleep idle")
+    wait_for("accounts English: chip Needs decision",
              contains="Needs decision")
-    screenshot("hub-english")
+    screenshot("accounts-english")
     close_hub()
     screenshot("ui-english")
     print("[ok] ganti bahasa ke English langsung tanpa restart", flush=True)
@@ -976,19 +1007,21 @@ def main():
     node, _ = wait_for("pilihan Bahasa Indonesia di dialog",
                        text="Bahasa Indonesia")
     tap_node(node)
-    wait_for("UI Indonesia lagi", contains="VPN mati")
+    wait_for("UI Indonesia lagi: Setelan", text="Setelan")
+    open_chat()
+    wait_for("UI Indonesia lagi: chip VPN mati",
+             contains="VPN mati")
     print("[ok] ganti kembali ke Bahasa Indonesia langsung", flush=True)
 
-    # --- putar ulang tour dari drawer, lalu Lewati ---
+    # --- putar ulang tour dari Setelan, lalu Lewati ---
     open_settings_row("Ulangi tour")
     wait_for("tour ulang langkah 1", contains="Langkah 1 dari 6")
     screenshot("tour-replay-step-1")
     node, _ = wait_for("tombol Lewati tour ulang", text="Lewati")
     tap_node(node)
-    wait_for("kembali ke UI utama setelah Lewati", text="\u2630")
-    assert not drawer_open(), "drawer harus tertutup sesudah tour"
-    assert not hub_open(), "hub harus tertutup sesudah tour"
-    print("[ok] tour diputar ulang dari drawer, Lewati jalan", flush=True)
+    assert chat_open(), "sesudah Lewati harus kembali ke Chat"
+    assert not hub_open(), "Akun harus tertutup sesudah tour"
+    print("[ok] tour diputar ulang dari Setelan, Lewati jalan", flush=True)
     assert_no_crash()
 
     # --- "Yang baru" pengguna lama hasil update: sekali saja ---
@@ -996,37 +1029,36 @@ def main():
     launch()
     wait_for("yang baru langkah 1", contains="Langkah 1 dari 3",
              timeout=40)
-    wait_for("yang baru: hub full-screen",
-             contains="Yang baru: hub akun full-screen")
-    wait_for("yang baru langkah 1: hub terbuka", text="Akun (2)")
-    assert hub_open(), "yang baru langkah 1: hub harus terbuka"
-    screenshot("whatsnew-step-1-hub")
+    wait_for("yang baru: navigasi bawah",
+             contains="Yang baru: navigasi bawah 5 tab")
+    assert chat_open(), "yang baru langkah 1: harus di Chat"
+    assert not hub_open(), "yang baru langkah 1: Akun tertutup"
+    screenshot("whatsnew-step-1-nav")
     node, _ = wait_for("tombol Lanjut yang baru", text="Lanjut")
     tap_node(node)
     wait_for("yang baru langkah 2", contains="Langkah 2 dari 3")
-    wait_for("yang baru: radar + lonceng",
-             contains="Titik radar + lonceng keputusan")
-    wait_for("yang baru: diduga macet itu dugaan",
-             contains="diduga macet")
+    wait_for("yang baru: akun ultra-compact",
+             contains="Akun ultra-compact")
+    wait_for("yang baru: toggle kepadatan dihapus",
+             contains="toggle kepadatan sudah")
     wait_for("yang baru: persetujuan hanya di halaman akun",
-             contains="Persetujuan tetap hanya bisa diklik di")
-    wait_for("yang baru: kuota tidak ditampilkan",
-             contains="kuota tidak")
-    assert hub_open(), "yang baru langkah 2: hub harus terbuka"
-    screenshot("whatsnew-step-2-radar")
+             contains="persetujuan tetap hanya bisa")
+    wait_for("yang baru langkah 2: Akun (2)", text="Akun (2)")
+    assert hub_open(), "yang baru langkah 2: Akun harus terbuka"
+    screenshot("whatsnew-step-2-accounts")
     node, _ = wait_for("tombol Lanjut yang baru ke 3", text="Lanjut")
     tap_node(node)
     wait_for("yang baru langkah 3", contains="Langkah 3 dari 3")
-    wait_for("yang baru: itu saja", text="Itu saja")
-    assert not hub_open(), "yang baru langkah 3: hub harus menutup"
-    assert not drawer_open(), \
-        "yang baru langkah 3: drawer harus tertutup"
-    screenshot("whatsnew-step-3-menu")
+    wait_for("yang baru: Privasi File Setelan",
+             contains="Privasi + File + Setelan")
+    assert not hub_open(), "yang baru langkah 3: Akun harus menutup"
+    assert privacy_open(), \
+        "yang baru langkah 3: Privasi harus terbuka"
+    screenshot("whatsnew-step-3-privacy")
     node, _ = wait_for("tombol Selesai yang baru", text="Selesai")
     tap_node(node)
-    wait_for("kembali ke UI utama sesudah Yang baru", text="\u2630")
-    assert not hub_open() and not drawer_open(), \
-        "hub/drawer harus tertutup sesudah Yang baru"
+    assert chat_open(), "sesudah Yang baru harus kembali ke Chat"
+    assert not hub_open(), "Akun harus tertutup sesudah Yang baru"
     print("[ok] Yang baru 3 langkah jalan untuk pengguna lama",
           flush=True)
     # Sekali saja: restart tidak memunculkannya lagi, akun utuh.
@@ -1043,51 +1075,45 @@ def main():
     print("[ok] Yang baru hanya sekali, tidak tampil lagi", flush=True)
     assert_no_crash()
 
-    # --- hub akun ringkas satu mode + email login per akun ---
+    # --- layar Akun ultra-compact satu mode + email per akun ---
     open_hub()
-    wait_for("hub: header akun", text="Akun (2)")
-    wait_for("hub: baris Akun 1", text="Akun 1")
-    wait_for("hub: baris Akun 2", text="Akun 2")
-    wait_for("hub: switch On", text="On")
-    for chip in ("Semua 2", "Bangun 2", "Tidur 0", "Pin 0",
+    wait_for("akun: header", text="Akun (2)")
+    wait_for("akun: baris Akun 1", text="Akun 1")
+    wait_for("akun: baris Akun 2", text="Akun 2")
+    wait_for("akun: switch On", text="On")
+    wait_for("akun: grup huruf A", text="A")
+    for chip in ("Semua 2", "Aktif 2", "Tidur 0", "Pin 0",
                  "Bekerja 0", "Perlu keputusan 0"):
-        wait_for(f"hub: chip {chip}", text=chip)
+        wait_for(f"akun: chip {chip}", text=chip)
     xml = dump_ui()
     assert find(xml, text="Grid") is None, "tombol Grid harus sudah hilang"
-    screenshot("hub-account-list")
-    print("[ok] hub akun ringkas satu mode, tanpa Grid", flush=True)
-    # Bawaan ultra-compact: baris Ringkas (~44dp) tanpa disentuh.
+    assert find(xml, text="Nyaman") is None, \
+        "toggle Nyaman harus sudah hilang sepenuhnya"
+    assert find(xml, text="Ringkas") is None, \
+        "toggle Ringkas harus sudah hilang sepenuhnya"
+    screenshot("accounts-list")
+    print("[ok] layar Akun ultra-compact, tanpa toggle kepadatan",
+          flush=True)
+    # Baris ultra-compact, target sentuh tetap >= 44dp.
     height_dp = hub_row_height_dp("Akun 1,")
-    assert height_dp <= 50, \
-        f"bawaan harus Ringkas, baris {height_dp:.1f}dp"
-    print(f"[ok] bawaan Ringkas: baris {height_dp:.1f}dp", flush=True)
-    # Toggle Nyaman: baris lega, dan pilihan awet restart.
-    node, _ = wait_for("toggle Nyaman", text="Nyaman")
-    tap_node(node)
-    time.sleep(1)
-    height_dp = hub_row_height_dp("Akun 1,")
-    assert height_dp >= 54, \
-        f"Nyaman harus lega, baris {height_dp:.1f}dp"
-    print(f"[ok] toggle Nyaman: baris {height_dp:.1f}dp", flush=True)
+    assert 44 <= height_dp <= 56, \
+        f"baris ultra-compact harus 44-56dp, dapat {height_dp:.1f}dp"
+    print(f"[ok] baris ultra-compact: {height_dp:.1f}dp", flush=True)
+    # Restart: tetap ultra-compact, toggle tidak muncul lagi.
     close_hub()
-    time.sleep(2)  # prefs apply() async: beri waktu flush ke disk
     adb("shell", "am", "force-stop", PKG)
     time.sleep(1)
     launch()
-    wait_for("Akun 2 sesudah restart kepadatan", text="Akun 2")
+    wait_for("Akun 2 sesudah restart", text="Akun 2")
     open_hub()
     height_dp = hub_row_height_dp("Akun 1,")
-    assert height_dp >= 54, \
-        f"pilihan Nyaman tidak awet restart: {height_dp:.1f}dp"
-    print("[ok] pilihan Nyaman awet restart (tidak ditimpa bawaan)",
+    assert 44 <= height_dp <= 56, \
+        f"sesudah restart baris berubah: {height_dp:.1f}dp"
+    xml = dump_ui()
+    assert find(xml, text="Nyaman") is None
+    assert find(xml, text="Ringkas") is None
+    print("[ok] ultra-compact awet restart, tanpa toggle",
           flush=True)
-    node, _ = wait_for("toggle Ringkas", text="Ringkas")
-    tap_node(node)
-    time.sleep(1)
-    height_dp = hub_row_height_dp("Akun 1,")
-    assert height_dp <= 50, \
-        f"kembali Ringkas gagal: baris {height_dp:.1f}dp"
-    print(f"[ok] kembali Ringkas: baris {height_dp:.1f}dp", flush=True)
     # Lonceng = kotak keputusan: catatan persetujuan + kosong jujur.
     close_hub()
     node, _ = wait_for("lonceng kotak keputusan", text="\U0001f514")
@@ -1110,44 +1136,44 @@ def main():
     node, _ = wait_for("tombol Batal menu akun (screenshot)", text="Batal")
     tap_node(node)
 
-    # --- lebar 360dp + font besar: drawer teks utuh, bisa diklik ---
+    # --- lebar 360dp + font besar: teks utuh, bisa diklik ---
     adb("shell", "wm", "density", "480")  # 1080px / 480dpi = 360dp
     adb("shell", "settings", "put", "system", "font_scale", "1.3")
     adb("shell", "am", "force-stop", PKG)
     time.sleep(1)
     launch()
-    wait_for("layar utama 360dp font besar", text="\u2630")
-    wait_for("status VPN ringkas 360dp", contains="VPN mati")
-    assert_within_screen(dump_ui(), "layar utama 360dp font 1.3")
+    assert chat_open(), "chat 360dp font besar tidak terbuka"
+    wait_for("chip rute 360dp", contains="VPN mati")
+    for tab in ("Chat", "Akun", "File", "Privasi", "Setelan"):
+        wait_for(f"tab 360dp {tab}", text=tab)
+    assert_within_screen(dump_ui(), "chat 360dp font 1.3")
     screenshot("main-360dp-font-besar")
-    open_drawer()
-    for row in ("+ Tambah akun", "Jalur internet", "Impor file .conf"):
-        wait_for(f"baris utuh 360dp {row}", contains=row)
-    screenshot("drawer-360dp-font-besar-top")
-    for row in ("Privasi", "Tes kebocoran"):
-        scroll_drawer_until(text=row)
-        print(f"[ok] baris utuh 360dp {row}", flush=True)
-    assert_within_screen(dump_ui(), "drawer 360dp font 1.3")
-    screenshot("drawer-360dp-font-besar")
-    # Baris bawah lipatan: geser drawer, harus utuh juga.
-    for _ in range(4):
-        adb("shell", "input", "swipe", "300", "1400", "300", "600", "300")
-        time.sleep(1.2)
-        if find(dump_ui(), text="Ulangi tour") is not None:
-            break
-    for row in ("Unduhan", "Notifikasi", "Ulangi tour"):
-        wait_for(f"baris utuh 360dp {row}", text=row)
-    assert_within_screen(dump_ui(), "drawer 360dp font 1.3 (scroll)")
-    screenshot("drawer-360dp-font-besar-scroll")
-    # Hub full-screen 360dp font besar: judul/baris/toggle utuh.
+    open_privacy()
+    for row in ("Impor file .conf", "Fail-closed (selalu nyala)"):
+        scroll_page_until(contains=row)
+        print(f"[ok] baris Privasi utuh 360dp {row}", flush=True)
+    screenshot("privacy-360dp-font-besar")
+    open_settings()
+    for row in ("Jalur internet / VPN", "Privasi",
+                "Tes kebocoran", "Bahasa", "Pembaruan",
+                "Diagnostik", "Unduhan", "Notifikasi",
+                "Ulangi tour"):
+        scroll_page_until(text=row)
+        print(f"[ok] baris Setelan utuh 360dp {row}", flush=True)
+    assert_within_screen(dump_ui(), "setelan 360dp font 1.3")
+    screenshot("settings-360dp-font-besar")
+    # Layar Akun 360dp font besar: judul/baris/footer utuh.
     # (Chip memang scroll horizontal, jadi tanpa assert lebar.)
     open_hub()
-    wait_for("hub 360dp: judul", text="Akun (2)")
-    wait_for("hub 360dp: baris Akun 1", text="Akun 1")
-    wait_for("hub 360dp: Nyaman", text="Nyaman")
-    wait_for("hub 360dp: Ringkas", text="Ringkas")
-    wait_for("hub 360dp: + Tambah akun", text="+ Tambah akun")
-    screenshot("hub-360dp-font-besar")
+    wait_for("akun 360dp: judul", text="Akun (2)")
+    wait_for("akun 360dp: baris Akun 1", text="Akun 1")
+    wait_for("akun 360dp: + Tambah akun", text="+ Tambah akun")
+    wait_for("akun 360dp: Tidurkan idle",
+             contains="Tidurkan idle")
+    xml = dump_ui()
+    assert find(xml, text="Nyaman") is None
+    assert find(xml, text="Ringkas") is None
+    screenshot("accounts-360dp-font-besar")
     close_hub()
     # Baris tetap bisa diklik nyata pada font besar.
     open_settings_row("Bahasa")
@@ -1159,8 +1185,8 @@ def main():
     adb("shell", "am", "force-stop", PKG)
     time.sleep(1)
     launch()
-    wait_for("layar utama normal lagi", text="\u2630")
-    print("[ok] 360dp + font besar: teks utuh, drawer+hub bisa diklik",
+    assert chat_open(), "chat normal lagi tidak terbuka"
+    print("[ok] 360dp + font besar: teks utuh, semua tab bisa diklik",
           flush=True)
 
     tap_desc("Menu akun Akun 2")
@@ -1309,13 +1335,12 @@ def main():
     tap_node(node)
     print("[ok] cookie impor/status/hapus, nilai tidak tampil", flush=True)
 
-    # --- unduhan: folder bawaan tampil ---
-    open_settings_row("Unduhan")
+    # --- layar File: folder bawaan tampil ---
+    open_files()
     wait_for("folder bawaan Downloads", contains="Folder bawaan: Downloads")
-    screenshot("downloads-dialog")
-    node, _ = wait_for("tombol Tutup unduhan", text="Tutup")
-    tap_node(node)
-    print("[ok] dialog unduhan tampil", flush=True)
+    screenshot("files-page")
+    print("[ok] layar File tampil", flush=True)
+    open_chat()
 
     # --- notifikasi peristiwa: toggle suara ---
     open_settings_row("Notifikasi")
@@ -1439,8 +1464,8 @@ def main():
           "(Pictures/Movies Muse Deck), file lain di Downloads, "
           "tanpa download.bin, tanpa overwrite", flush=True)
 
-    # Daftar Unduhan: file terakhir tampil, bisa Buka/Bagikan.
-    open_settings_row("Unduhan")
+    # Layar File: file terakhir tampil, bisa Buka/Bagikan.
+    open_files()
     wait_for("unduhan terakhir tampil",
              contains="muse-test-artifact.html", timeout=15)
     screenshot("downloads-recent-list")
@@ -1451,7 +1476,7 @@ def main():
     screenshot("downloads-open-share")
     node, _ = wait_for("tombol Batal buka/bagikan", text="Batal")
     tap_node(node)
-    print("[ok] daftar Unduhan: file terakhir + Buka/Bagikan tampil",
+    print("[ok] layar File: file terakhir + Buka/Bagikan tampil",
           flush=True)
 
     tap_account_row("Akun 1")
@@ -1507,8 +1532,8 @@ def main():
     print("[ok] tidurkan akun: status tidur + switch Off", flush=True)
     # Ketuk baris akun tidur = bangun + pindah ke akun itu, hub tutup.
     tap_account_row("Akun 2")
-    assert not hub_open(), "memilih akun harus menutup hub"
-    assert not drawer_open(), "memilih akun harus menutup drawer"
+    assert not hub_open(), "memilih akun harus kembali ke Chat"
+    assert chat_open(), "memilih akun harus membuka Chat"
     open_hub()
     wait_for("ketuk baris tidur membangunkan", text="On")
     screenshot("hub-account-woken")
@@ -1619,23 +1644,24 @@ def main():
     screenshot("mic-blocked-saved")
     print("[ok] keputusan blokir persisten setelah restart", flush=True)
 
-    # --- tema gelap: layar utama + drawer tetap terbaca ---
+    # --- tema gelap: chat + Privasi + Akun tetap terbaca ---
     adb("shell", "cmd", "uimode", "night", "yes")
     adb("shell", "am", "force-stop", PKG)
     time.sleep(1)
     launch()
-    wait_for("layar utama tema gelap", text="\u2630")
+    assert chat_open(), "chat tema gelap tidak terbuka"
     screenshot("main-dark")
-    open_drawer()
-    wait_for("drawer tema gelap", text="Jalur internet")
-    screenshot("drawer-dark")
+    open_privacy()
+    wait_for("privasi tema gelap", contains="Fail-closed")
+    screenshot("privacy-dark")
     open_hub()
-    wait_for("hub tema gelap", text="Akun (2)")
-    wait_for("hub tema gelap: Ringkas", text="Ringkas")
-    screenshot("hub-dark")
+    wait_for("akun tema gelap", text="Akun (2)")
+    xml = dump_ui()
+    assert find(xml, text="Ringkas") is None
+    screenshot("accounts-dark")
     close_hub()
     adb("shell", "cmd", "uimode", "night", "no")
-    print("[ok] tema gelap: utama + drawer + hub tampil", flush=True)
+    print("[ok] tema gelap: chat + Privasi + Akun tampil", flush=True)
 
     # --- QA: 11 akun, nama panjang, campuran On/Off ---
     for n in range(3, 12):
@@ -1658,18 +1684,19 @@ def main():
     print("[ok] 11 akun: hub scroll rapi sampai Akun 11",
           flush=True)
     close_hub()
-    # Drawer tetap ramping walau 11 akun: Jalur internet langsung
-    # terjangkau tanpa melewati daftar akun.
-    open_drawer()
-    wait_for("pintu hub 11 akun di drawer", contains="Akun (11) ›")
-    assert_within_screen(dump_ui(), "drawer 11 akun")
-    wait_for("Jalur internet terjangkau sesudah 11 akun",
-             text="Jalur internet")
-    screenshot("drawer-11-accounts-slim")
-    print("[ok] 11 akun: drawer tetap ramping", flush=True)
-    close_drawer()
-    screenshot("main-11-accounts-drawer-closed")
-    wait_for("webview area tetap ada (bar bawah)", desc="Muat ulang halaman")
+    # Badge tab Akun = 11, Privasi/Setelan tetap langsung
+    # terjangkau walau akun banyak.
+    xml = dump_ui()
+    assert find(xml, text="11") is not None, \
+        "badge jumlah akun 11 tidak tampil di tab Akun"
+    open_privacy()
+    wait_for("Privasi terjangkau sesudah 11 akun",
+             text="Impor file .conf")
+    screenshot("privacy-11-accounts")
+    print("[ok] 11 akun: badge tab + Privasi terjangkau", flush=True)
+    open_chat()
+    screenshot("main-11-accounts")
+    wait_for("webview area tetap ada (header)", desc="Muat ulang halaman")
     # Ganti nama akun aktif jadi sangat panjang lewat menu ...
     # di baris hub (buka hub dulu, scroll daftar hub).
     node = scroll_hub_until(desc="Menu akun Akun 11")
@@ -1689,13 +1716,13 @@ def main():
     node, _ = wait_for("tombol Simpan nama", text="Simpan")
     tap_node(node)
     time.sleep(1)
-    close_hub()  # menu akun tidak menutup hub; bar atas di belakangnya
-    wait_for("nama panjang di bar atas",
+    close_hub()  # menu akun tidak menutup Akun; header di Chat
+    wait_for("nama panjang di header chat",
              contains="Akun_Kerja_Utama_Sangat_Panjang")
-    assert_within_screen(dump_ui(), "bar atas nama panjang")
+    assert_within_screen(dump_ui(), "header chat nama panjang")
     screenshot("main-long-account-name")
     print("[ok] nama akun sangat panjang tidak keluar layar", flush=True)
-    # Campuran On/Off: tidurkan Akun 2 lalu Akun 1 dari hub.
+    # Campuran On/Off: tidurkan dua akun pertama dari layar Akun.
     open_hub()
     switches = find_all(dump_ui(), desc="Akun bangun")
     assert len(switches) >= 2, "switch akun untuk campuran On/Off"
@@ -1714,23 +1741,23 @@ def main():
     adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
     adb("shell", "settings", "put", "system", "user_rotation", "1")
     time.sleep(3)
-    wait_for("layar utama landscape", text="\u2630")
+    assert chat_open(), "chat landscape tidak terbuka"
     screenshot("main-landscape")
-    open_drawer()
-    screenshot("drawer-landscape")
+    open_privacy()
+    screenshot("privacy-landscape")
     open_hub()
-    wait_for("hub landscape", contains="Akun (11)")
-    screenshot("hub-landscape")
+    wait_for("akun landscape", contains="Akun (11)")
+    screenshot("accounts-landscape")
     close_hub()
     adb("shell", "settings", "put", "system", "user_rotation", "0")
     # Tetap kunci portrait: sensor emulator bisa memutar balik ke
     # landscape dan mengacaukan koordinat scroll berikutnya.
     time.sleep(3)
-    wait_for("kembali portrait", text="\u2630")
-    print("[ok] rotasi landscape + drawer + hub, kembali portrait",
+    assert chat_open(), "kembali portrait harus di Chat"
+    print("[ok] rotasi landscape + Privasi + Akun, kembali portrait",
           flush=True)
 
-    # --- QA: hapus akun AKTIF saat hub terbuka ---
+    # --- QA: hapus akun AKTIF saat layar Akun terbuka ---
     node = scroll_hub_until(
         # Nama tersimpan dipotong sanitizeName ke 40 karakter.
         desc="Menu akun Akun_Kerja_Utama_Sangat_Panjang_Sekali_2")
@@ -1751,7 +1778,7 @@ def main():
     print("[ok] hapus akun aktif: fallback akun pertama tampil",
           flush=True)
 
-    # --- QA: tidurkan akun AKTIF dari hub ---
+    # --- QA: tidurkan akun AKTIF dari layar Akun ---
     # Akun 1 sedang tidur (campuran tadi): bangunkan lewat barisnya,
     # lalu tidurkan lagi lewat switch-nya selagi aktif.
     tap_account_row("Akun 1")

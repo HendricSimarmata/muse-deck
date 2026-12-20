@@ -101,16 +101,21 @@ appear. What you *can* do is verify you got the real file:
    loading on your real IP — the app reconnects by itself or
    tells you plainly what happened.
 
-Accounts live in an ultra-compact hub: search, filter chips
-(All / Awake / Sleeping / Pinned / Working / Needs decision),
-sort, pin favourites to the top, and sleep/wake everything
-shown at once. Each row is small on purpose: a radar dot,
-avatar, name, a status line (**Signed in / Not signed in**), a
-green **On/Off** switch (**On** = awake, **Off** = sleeping to
+On desktop the shell is one ultra-compact layout: a 44px icon
+rail (Accounts / Internet route / Privacy / Settings, plus the
+decision bell), a 200px account column, a 36px top bar with the
+route chip (e.g. **SG · VPN on · Asia/Singapore · en-SG**), and
+a 22px status strip (route, verified IP, timezone/language
+following the route, last measured RAM, last download) — the
+account page gets everything else. The column has search,
+filter chips (All / Active / Sleep / Pinned), sort, pin
+favourites to the top, **Sleep idle accounts**, and
+sleep/wake everything shown at once. Each 34px row is small on
+purpose: a coloured avatar with a radar dot, name, route
+country code, a green toggle (on = awake, off = sleeping to
 save RAM, login kept), and a **…** menu (pin, e-mail autofill,
-cookie, rename, delete). Rows are **Compact by default**; the
-**Comfortable/Compact** toggle is remembered, and a saved
-choice is never overwritten. The radar dot is the agent state
+cookie, rename, delete). There is a single density — no
+Comfortable mode. The radar dot is the agent state
 from that account's own page — working, done and unseen,
 waiting for your approval, or *possibly stuck* (a suspicion
 after long work with no page change, not a verdict). The 🔔
@@ -138,9 +143,10 @@ at these real buttons step by step.
 
 - **Multi-account, truly isolated** — cookies and storage never
   mix between accounts; switching is instant.
-- **Ultra-compact account hub + agent radar** — search, filter,
-  sort, pin, bulk sleep/wake; Compact rows by default with a
-  remembered Comfortable toggle. Radar dots and the 🔔 decision
+- **Ultra-compact account column + agent radar** — 44px icon
+  rail, 200px column, 34px rows, one density only; search,
+  filter, sort, pin, sleep-idle, bulk sleep/wake. Radar dots
+  and the 🔔 decision
   inbox surface accounts that need you ("possibly stuck" is a
   suspicion, not a verdict); approvals happen only on the
   account page, never from the inbox, and no quota/token
@@ -358,15 +364,20 @@ bisa. 4) Nyalakan saklar VPN, tunggu **VPN terhubung** dengan IP
 lama → IP baru. 5) Selesai — kalau VPN putus, halaman diblokir
 (bukan bocor ke IP asli) dan aplikasi menyambung lagi sendiri.
 
-Akun tinggal di hub ultra-compact: cari, saring lewat chip
-(Semua / Bangun / Tidur / Pin / Bekerja / Perlu keputusan),
-urutkan, pin favorit ke atas, tidurkan/bangunkan semua yang
-tampil sekaligus. Tiap baris kecil: titik radar, avatar, nama,
-status (**Sudah login / Belum login**), switch hijau **On/Off**
-(On = bangun, Off = tidur hemat RAM, login tetap tersimpan),
-dan menu **…** (pin, email, cookie, ganti nama, hapus). Baris
-**Ringkas secara bawaan**; toggle **Nyaman/Ringkas** diingat
-dan pilihan tersimpan tidak ditimpa. Titik radar adalah status
+Di desktop tampilannya satu layout ultra-compact: rail ikon
+44px (Akun / Jalur internet / Privasi / Pengaturan + lonceng
+keputusan), kolom akun 200px, topbar 36px dengan chip route
+(mis. **SG · VPN on · Asia/Singapore · en-SG**), dan status
+strip 22px (route, IP terverifikasi, zona waktu/bahasa ikut
+route, RAM terakhir terukur, unduhan terakhir) — sisanya untuk
+halaman akun. Kolomnya ada cari, chip saring (Semua / Aktif /
+Tidur / Pin), urutkan, pin favorit ke atas, **Tidurkan yang
+idle**, dan tidurkan/bangunkan semua yang tampil sekaligus.
+Tiap baris 34px kecil: avatar berwarna dengan titik radar,
+nama, kode negara route, toggle hijau (on = bangun, off =
+tidur hemat RAM, login tetap tersimpan), dan menu **…** (pin,
+email, cookie, ganti nama, hapus). Satu kepadatan saja —
+tidak ada mode Nyaman. Titik radar adalah status
 agent dari halaman akun itu sendiri — bekerja, selesai belum
 dilihat, menunggu persetujuanmu, atau *diduga macet* (dugaan
 sesudah bekerja lama tanpa perubahan halaman, bukan vonis).

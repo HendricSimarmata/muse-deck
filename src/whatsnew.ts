@@ -11,8 +11,8 @@
 // without the app: tests/whatsnew.test.mjs.
 
 /** Release whose features the current What's-new tour describes.
- *  v0.4.0 (unreleased): compact profile hub (search/filter/sort/
- *  pin/bulk sleep-wake, Comfortable/Compact density, virtual list),
+ *  v0.4.0 (unreleased): ultra-compact account column (search/filter/sort/
+ *  pin/bulk sleep-wake, sleep-idle, virtual list),
  *  agent radar dots, decision inbox bell, full-screen account
  *  sheet — plus the stability/privacy audit. The tour steps live
  *  in main.ts (WHATS_NEW_STEPS); keep them in sync with this note. */

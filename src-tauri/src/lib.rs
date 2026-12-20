@@ -39,8 +39,12 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 
 const HOME_URL: &str = "https://muse.ai/";
-const SIDEBAR_WIDTH: f64 = 320.0;
-const TOPBAR_HEIGHT: f64 = 53.0;
+/// Ultra-compact shell chrome the account webview must never
+/// cover: 44px icon rail + 200px panel column, 36px top bar,
+/// 22px status strip (src/styles.css grid). Keep in sync.
+const SIDEBAR_WIDTH: f64 = 244.0;
+const TOPBAR_HEIGHT: f64 = 36.0;
+const STATUS_STRIP_HEIGHT: f64 = 22.0;
 /// Browser arguments for every webview on Windows. They must be identical
 /// for the shell, account, and auth webviews: WebView2 rejects a webview
 /// whose environment options differ from the browser process serving the
@@ -112,8 +116,8 @@ impl Default for Bounds {
         Bounds {
             x: SIDEBAR_WIDTH,
             y: TOPBAR_HEIGHT,
-            width: 960.0,
-            height: 747.0,
+            width: 1036.0,
+            height: 742.0,
         }
     }
 }
@@ -233,8 +237,6 @@ struct Snapshot {
     notifications_enabled: bool,
     notification_sound: bool,
     sidebar_open: bool,
-    /// "comfortable" | "compact"
-    density: String,
     /// Recent app events, oldest first, capped at 200. Machine
     /// labels only in detail — never names/e-mails/paths/hosts.
     activity: Vec<store::ActivityEntry>,
@@ -289,9 +291,6 @@ fn sanitize_loaded_state(state: &mut store::State) {
     };
     if !matches!(state.theme.as_str(), "auto" | "light" | "dark") {
         state.theme = "auto".to_string();
-    }
-    if !store::valid_density(&state.density) {
-        state.density = store::default_density();
     }
     state.sanitize_activity();
     if !matches!(
@@ -489,7 +488,6 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         notifications_enabled: store.state.notifications_enabled,
         notification_sound: store.state.notification_sound,
         sidebar_open: store.state.sidebar_open,
-        density: store.state.density.clone(),
         activity: store.state.activity.clone(),
     }
 }
@@ -3327,16 +3325,17 @@ fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: 
     );
     let inner_w = finite(inner_w, 1280.0);
     let inner_h = finite(inner_h, 800.0);
-    // x may legitimately be 0: collapsed sidebar (wide) and narrow
-    // drawer windows give the account page the full width. Only the
-    // toolbar stays protected (y), plus the window edges.
+    // x may legitimately be the rail width alone: a collapsed
+    // column (wide) or a closed drawer (narrow) leaves only the
+    // 44px rail beside the page. The top bar (y) and the status
+    // strip (bottom) stay protected, plus the window edges.
     let x = x.clamp(0.0, (inner_w - 50.0).max(0.0));
     let y = y.clamp(TOPBAR_HEIGHT, (inner_h - 50.0).max(TOPBAR_HEIGHT));
     Bounds {
         x,
         y,
         width: width.clamp(50.0, (inner_w - x).max(50.0)),
-        height: height.clamp(50.0, (inner_h - y).max(50.0)),
+        height: height.clamp(50.0, (inner_h - y - STATUS_STRIP_HEIGHT).max(50.0)),
     }
 }
 
@@ -3376,18 +3375,6 @@ async fn set_account_pinned(
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     store.state.set_account_pinned(&account_id, pinned)?;
-    store.save_state()?;
-    drop(store);
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Shell layout density: "comfortable" | "compact" only.
-#[tauri::command]
-async fn set_density(app: AppHandle, density: String) -> Result<Snapshot, String> {
-    let state = app.state::<AppState>();
-    let mut store = state.store.lock().unwrap();
-    store.state.set_density(&density)?;
     store.save_state()?;
     drop(store);
     emit_state(&app);
@@ -5117,7 +5104,6 @@ pub fn run() {
             set_ui_language,
             set_sidebar_open,
             set_account_pinned,
-            set_density,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,
@@ -5175,18 +5161,18 @@ mod tests {
         assert_eq!(b.x, 0.0);
         assert_eq!(b.y, TOPBAR_HEIGHT);
         assert_eq!(b.x + b.width, 1280.0);
-        assert_eq!(b.y + b.height, 800.0);
+        assert_eq!(b.y + b.height, 800.0 - STATUS_STRIP_HEIGHT);
         // A correct rect passes through unchanged.
-        let b = clamp_bounds(320.0, 53.0, 960.0, 747.0, 1280.0, 800.0);
-        assert_eq!((b.x, b.y, b.width, b.height), (320.0, 53.0, 960.0, 747.0));
+        let b = clamp_bounds(244.0, 36.0, 1036.0, 742.0, 1280.0, 800.0);
+        assert_eq!((b.x, b.y, b.width, b.height), (244.0, 36.0, 1036.0, 742.0));
         // Minimum window.
-        let b = clamp_bounds(320.0, 53.0, 580.0, 547.0, 900.0, 600.0);
+        let b = clamp_bounds(244.0, 36.0, 656.0, 542.0, 900.0, 600.0);
         assert_eq!(b.x + b.width, 900.0);
-        assert_eq!(b.y + b.height, 600.0);
-        // Narrow phone-like window, drawer closed: full width.
-        let b = clamp_bounds(0.0, 53.0, 420.0, 700.0, 420.0, 753.0);
-        assert_eq!((b.x, b.width), (0.0, 420.0));
-        assert_eq!(b.y + b.height, 753.0);
+        assert_eq!(b.y + b.height, 600.0 - STATUS_STRIP_HEIGHT);
+        // Narrow phone-like window, drawer closed: rail + page.
+        let b = clamp_bounds(44.0, 36.0, 376.0, 695.0, 420.0, 753.0);
+        assert_eq!((b.x, b.width), (44.0, 376.0));
+        assert_eq!(b.y + b.height, 753.0 - STATUS_STRIP_HEIGHT);
     }
 
     #[test]

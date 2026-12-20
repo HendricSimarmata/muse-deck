@@ -22,17 +22,8 @@ package com.musedeck.app
  * sendiri di halaman Muse akun itu.
  */
 
-/** Kepadatan baris hub: Nyaman (lega) atau Ringkas (padat). */
-enum class HubDensity { COMFORTABLE, COMPACT }
-
-/**
- * Bawaan hub ultra-compact: Ringkas. Pilihan Nyaman yang sudah
- * tersimpan eksplisit tetap menang; hanya nilai kosong/rusak
- * yang jatuh ke bawaan.
- */
-fun parseHubDensity(raw: String?): HubDensity =
-    HubDensity.entries.firstOrNull { it.name == raw }
-        ?: HubDensity.COMPACT
+// Baris hub HANYA ultra-compact: tidak ada mode kepadatan lain
+// dan tidak ada toggle-nya. Target sentuh tetap >= 44dp.
 
 /** Filter chip hub. NEEDS_DECISION = isi decision inbox. */
 enum class HubFilter {
@@ -46,8 +37,14 @@ enum class HubFilter {
  */
 enum class HubSort { MANUAL, NAME_ASC, RECENT, STATUS }
 
+/**
+ * Bawaan urutan hub: Nama A-Z, supaya grup PIN + huruf A-Z dan
+ * fast-scroll selalu masuk akal sejak pertama dibuka. Pilihan
+ * tersimpan eksplisit pengguna tetap menang.
+ */
 fun parseHubSort(raw: String?): HubSort =
-    HubSort.entries.firstOrNull { it.name == raw } ?: HubSort.MANUAL
+    HubSort.entries.firstOrNull { it.name == raw }
+        ?: HubSort.NAME_ASC
 
 /** Status agent satu akun, dari sinyal halamannya sendiri. */
 enum class AgentStatus {
@@ -175,32 +172,74 @@ fun filterHubAccounts(
 }
 
 /**
- * Indeks fast-scroll A-Z untuk daftar yang sedang tampil
- * (urutan Nama A-Z): pasangan label bagian -> indeks baris
- * pertama bagian itu. Blok Pin di atas jadi bagian "★" sendiri
- * supaya huruf sesudahnya tetap urut. Nama non-huruf masuk "#".
+ * Label grup satu akun di daftar: blok Pin jadi grup "PIN"
+ * sendiri di atas, sisanya huruf awal nama (A-Z), nama
+ * non-huruf masuk "#".
  */
-fun fastScrollSections(
-    visible: List<HubAccount>
+fun hubGroupLabel(account: HubAccount): String {
+    if (account.pinned) return "PIN"
+    val first = account.name.trim().firstOrNull()?.uppercaseChar()
+    return if (first != null && first.isLetter()) {
+        first.toString()
+    } else {
+        "#"
+    }
+}
+
+/** Baris daftar hub: header grup atau akun (untuk recycle). */
+sealed interface HubRow {
+    data class Header(val label: String) : HubRow
+    data class AccountRow(val account: HubAccount) : HubRow
+}
+
+/**
+ * Sisipkan header grup (PIN, lalu A-Z) di daftar yang sedang
+ * tampil. Header muncul tiap label grup berubah; pada urutan
+ * Nama A-Z tiap huruf tepat sekali.
+ */
+fun hubRows(visible: List<HubAccount>): List<HubRow> {
+    val rows = mutableListOf<HubRow>()
+    var lastLabel: String? = null
+    for (account in visible) {
+        val label = hubGroupLabel(account)
+        if (label != lastLabel) {
+            rows.add(HubRow.Header(label))
+            lastLabel = label
+        }
+        rows.add(HubRow.AccountRow(account))
+    }
+    return rows
+}
+
+/**
+ * Indeks fast-scroll A-Z atas baris (header ikut terhitung):
+ * pasangan label bagian -> indeks baris header bagian itu.
+ * Grup PIN tampil sebagai "★" di rel fast-scroll.
+ */
+fun hubRowSections(
+    rows: List<HubRow>
 ): List<Pair<String, Int>> {
     val sections = mutableListOf<Pair<String, Int>>()
-    visible.forEachIndexed { index, account ->
-        val label = if (account.pinned) {
-            "★"
-        } else {
-            val first = account.name.trim().firstOrNull()
-                ?.uppercaseChar()
-            if (first != null && first.isLetter()) {
-                first.toString()
-            } else {
-                "#"
+    rows.forEachIndexed { index, row ->
+        if (row is HubRow.Header) {
+            val label = if (row.label == "PIN") "★" else row.label
+            if (sections.none { it.first == label }) {
+                sections.add(label to index)
             }
-        }
-        if (sections.none { it.first == label }) {
-            sections.add(label to index)
         }
     }
     return sections
+}
+
+/**
+ * Indeks warna avatar akun: deterministik dari id (stabil
+ * walau nama diganti), tersebar ke [paletteSize] warna.
+ */
+fun avatarColorIndex(id: String, paletteSize: Int): Int {
+    if (paletteSize <= 0) return 0
+    var hash = 0
+    for (ch in id) hash = hash * 31 + ch.code
+    return ((hash % paletteSize) + paletteSize) % paletteSize
 }
 
 /**

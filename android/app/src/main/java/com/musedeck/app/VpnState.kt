@@ -109,3 +109,13 @@ fun ipChangeProven(ipBefore: String?, ipNow: String?): Boolean {
 }
 
 fun isCurrent(state: VpnState, generation: Long): Boolean = state.generation == generation
+
+/**
+ * "IP terverifikasi OK" hanya boleh diklaim UI bila tunnel
+ * terhubung DAN perubahan IP dari baseline asli terbukti.
+ * CONNECTED saja tidak cukup (mis. baseline hilang sesudah
+ * restart proses): chip rute harus jujur, bukan hijau palsu.
+ */
+fun ipVerifiedOk(state: VpnState, ipBefore: String?): Boolean =
+    state.status == VpnStatus.CONNECTED &&
+        ipChangeProven(ipBefore ?: state.ipBefore, state.ipNow)

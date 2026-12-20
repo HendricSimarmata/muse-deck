@@ -152,7 +152,7 @@ class AccountHubTest {
     }
 
     @Test
-    fun `fast scroll sections pin dan huruf`() {
+    fun `grup PIN lalu huruf A-Z dan fast scroll atas baris`() {
         val visible = listOf(
             hub("p", "Zulu", pinned = true),
             hub("1", "Alpha"),
@@ -160,11 +160,42 @@ class AccountHubTest {
             hub("3", "Beta"),
             hub("4", "9cadangan")
         )
+        assertEquals("PIN", hubGroupLabel(visible[0]))
+        assertEquals("A", hubGroupLabel(visible[1]))
+        assertEquals("#", hubGroupLabel(visible[4]))
+        val rows = hubRows(visible)
         assertEquals(
-            listOf("★" to 0, "A" to 1, "B" to 3, "#" to 4),
-            fastScrollSections(visible)
+            listOf(
+                "PIN", "Zulu", "A", "Alpha", "alfa",
+                "B", "Beta", "#", "9cadangan"
+            ),
+            rows.map { row ->
+                when (row) {
+                    is HubRow.Header -> row.label
+                    is HubRow.AccountRow -> row.account.name
+                }
+            }
         )
-        assertTrue(fastScrollSections(emptyList()).isEmpty())
+        // Indeks fast-scroll menghitung header grup juga.
+        assertEquals(
+            listOf("★" to 0, "A" to 2, "B" to 5, "#" to 7),
+            hubRowSections(rows)
+        )
+        assertTrue(hubRows(emptyList()).isEmpty())
+        assertTrue(hubRowSections(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun `warna avatar deterministik dari id`() {
+        assertEquals(
+            avatarColorIndex("akun-1", 12),
+            avatarColorIndex("akun-1", 12)
+        )
+        for (i in 1..200) {
+            val index = avatarColorIndex("id-$i", 12)
+            assertTrue(index in 0 until 12)
+        }
+        assertEquals(0, avatarColorIndex("x", 0))
     }
 
     @Test
@@ -391,23 +422,14 @@ class AccountHubTest {
     }
 
     @Test
-    fun `parse preferensi hub nilai rusak kembali bawaan`() {
-        assertEquals(
-            HubDensity.COMPACT, parseHubDensity("COMPACT")
-        )
-        // Pilihan Nyaman tersimpan eksplisit tidak ditimpa bawaan.
-        assertEquals(
-            HubDensity.COMFORTABLE, parseHubDensity("COMFORTABLE")
-        )
-        // Bawaan hub ultra-compact: Ringkas.
-        assertEquals(
-            HubDensity.COMPACT, parseHubDensity("rusak")
-        )
-        assertEquals(
-            HubDensity.COMPACT, parseHubDensity(null)
-        )
+    fun `parse urutan hub bawaan nama A-Z`() {
         assertEquals(HubSort.NAME_ASC, parseHubSort("NAME_ASC"))
-        assertEquals(HubSort.MANUAL, parseHubSort(null))
+        // Pilihan tersimpan eksplisit tetap menang.
+        assertEquals(HubSort.MANUAL, parseHubSort("MANUAL"))
+        assertEquals(HubSort.RECENT, parseHubSort("RECENT"))
+        // Bawaan/rusak: Nama A-Z (grup PIN + A-Z masuk akal).
+        assertEquals(HubSort.NAME_ASC, parseHubSort("rusak"))
+        assertEquals(HubSort.NAME_ASC, parseHubSort(null))
     }
 
     @Test

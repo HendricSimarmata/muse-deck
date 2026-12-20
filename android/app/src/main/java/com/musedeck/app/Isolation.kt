@@ -125,6 +125,51 @@ fun effectiveIsolation(
     return EffectiveIsolation(zone, lang)
 }
 
+/** Zona IANA yang dikenal -> kode negara 2 huruf untuk chip rute. */
+private val ZONE_COUNTRY_CODES: Map<String, String> = mapOf(
+    "Asia/Singapore" to "SG",
+    "Asia/Jakarta" to "ID",
+    "Asia/Kuala_Lumpur" to "MY",
+    "Asia/Tokyo" to "JP",
+    "Australia/Sydney" to "AU",
+    "Australia/Melbourne" to "AU",
+    "Australia/Perth" to "AU",
+    "Europe/London" to "GB",
+    "Europe/Amsterdam" to "NL",
+    "Europe/Berlin" to "DE",
+    "Europe/Zurich" to "CH",
+    "Europe/Paris" to "FR",
+    "America/Toronto" to "CA",
+    "America/Vancouver" to "CA",
+    "America/New_York" to "US",
+    "America/Chicago" to "US",
+    "America/Denver" to "US",
+    "America/Los_Angeles" to "US",
+    "Asia/Hong_Kong" to "HK",
+    "Asia/Taipei" to "TW",
+    "Asia/Seoul" to "KR",
+    "Asia/Kolkata" to "IN",
+    "Europe/Bucharest" to "RO",
+    "Europe/Warsaw" to "PL"
+)
+
+/**
+ * Kode negara rute global (bukan per akun: rute VPN satu untuk
+ * seluruh aplikasi). Dari timezone efektif; bila zonanya tidak
+ * dikenal, dari region bahasa efektif (en-SG -> SG). Mode
+ * System (keduanya null) = null: UI menampilkan "—", tidak
+ * mengarang negara dari nilai asli HP.
+ */
+fun countryCodeForRoute(
+    timeZone: String?,
+    language: String?
+): String? {
+    ZONE_COUNTRY_CODES[timeZone]?.let { return it }
+    val region = language?.substringAfter('-', "")
+        ?.trim()?.uppercase()
+    return region?.takeIf { it.length == 2 && it.all { c -> c.isLetter() } }
+}
+
 val COMMON_TIMEZONES = listOf(
     "UTC", "Asia/Singapore", "Asia/Jakarta", "Asia/Kuala_Lumpur", "Asia/Tokyo",
     "Asia/Hong_Kong", "Asia/Taipei", "Asia/Seoul", "Asia/Kolkata",
