@@ -19,3 +19,4 @@ android/captures/
 *.jks
 *.keystore
 keystore.properties
+__pycache__/
