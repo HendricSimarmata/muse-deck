@@ -235,14 +235,15 @@ def chat_open(xml=None):
 def tap_tab(*labels):
     """Ketuk tab navigasi bawah (label paling bawah di layar;
     judul halaman berteks sama ada di atas)."""
-    height = screen_height()
     for attempt in range(3):
         xml = dump_ui()
         candidates = []
         for label in labels:
             candidates.extend(find_all(xml, text=label))
+        # wm size tidak ikut rotasi; label tab adalah kandidat
+        # paling bawah dan selalu di bawah judul halaman.
         bottom = [n for n in candidates
-                  if bounds_center(n)[1] > int(height * 0.78)]
+                  if bounds_center(n)[1] > 600]
         if bottom:
             tap_node(max(bottom, key=lambda n: bounds_center(n)[1]))
             time.sleep(0.8)
