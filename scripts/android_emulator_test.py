@@ -357,6 +357,7 @@ PRIVACY_TARGETS = (
     "Impor file .conf", "Import .conf file",
     "Kelola profil VPN", "Manage VPN profiles",
     "terpilih:", "selected:",
+    "Belum ada unduhan", "No downloads yet",
 )
 
 
