@@ -1393,8 +1393,9 @@ def main():
     assert_no_crash()
 
     # --- artifact-like: render/tombol/storage/download/permission ---
-    # Akun aktif Akun 2: storage fresh, lalu Akun 1 juga fresh
+    # Akun 2: storage fresh, lalu Akun 1 juga fresh
     # (isolasi per akun), kembali Akun 2 existing (persisten).
+    tap_account_row("Akun 2")
     launch_artifact_test()
     result = wait_test_result(contains="artifact=")
     screenshot("artifact-result")
