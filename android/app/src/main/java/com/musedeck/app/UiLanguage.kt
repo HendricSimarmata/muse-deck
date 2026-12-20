@@ -68,7 +68,29 @@ fun onboardingStage(
 }
 
 /** Jumlah langkah tour onboarding. */
-const val TOUR_STEP_COUNT = 5
+const val TOUR_STEP_COUNT = 6
+
+/** Versi tour "Yang baru" Android saat ini (paritas desktop). */
+const val WHATS_NEW_VERSION = "0.4.0"
+
+/**
+ * Tour "Yang baru" sekali tampil untuk pengguna lama hasil
+ * update: bukan onboarding paksa (bisa dilewati, tidak pernah
+ * tampil lagi sesudah dilihat/dilewati). Pengguna baru tidak
+ * melihatnya — mereka dapat tour pertama yang sudah memuat
+ * fitur yang sama. Versi tersimpan yang lebih baru/sama =
+ * sudah dilihat.
+ */
+fun shouldShowWhatsNew(
+    hasExistingData: Boolean,
+    onboardingPending: Boolean,
+    seenVersion: String?,
+    currentVersion: String = WHATS_NEW_VERSION
+): Boolean {
+    if (!hasExistingData || onboardingPending) return false
+    if (seenVersion.isNullOrBlank()) return true
+    return compareVersions(seenVersion, currentVersion) < 0
+}
 
 /** Pindah langkah tour dengan jepit di ujung (tidak pernah keluar rentang). */
 fun tourStepAfter(current: Int, delta: Int, total: Int = TOUR_STEP_COUNT): Int =

@@ -26,7 +26,48 @@
           <button id="add-account" class="btn btn-ghost" data-i18n="addAccount">+ Add account</button>
         </span>
       </div>
-      <ul id="account-list" class="account-list"></ul>
+      <div class="hub-chips" aria-live="polite">
+        <span class="hub-chip"><span class="chip-dot chip-dot-on" aria-hidden="true"></span><span id="chip-on">On 0</span></span>
+        <span class="hub-chip"><span class="chip-dot chip-dot-sleep" aria-hidden="true"></span><span id="chip-sleeping">Sleeping 0</span></span>
+        <span class="hub-chip"><span class="chip-dot chip-dot-signed" aria-hidden="true"></span><span id="chip-signed">Signed in 0</span></span>
+      </div>
+      <div class="segmented hub-density" role="group" data-i18n-aria="densityLabel" aria-label="Row density">
+        <button class="seg density-seg" data-density="comfortable" type="button" data-i18n="densityComfortable">Comfortable</button>
+        <button class="seg density-seg" data-density="compact" type="button" data-i18n="densityCompact">Compact</button>
+      </div>
+      <div class="hub-search-row">
+        <input id="account-search" class="hub-search" type="search" autocomplete="off" spellcheck="false"
+          data-i18n-placeholder="searchAccounts" data-i18n-aria="searchAccounts"
+          placeholder="Search accounts…" aria-label="Search accounts…">
+        <select id="account-sort" class="hub-sort" data-i18n-aria="sortLabel" aria-label="Sort accounts">
+          <option value="name" data-i18n="sortName">Name</option>
+          <option value="recent" data-i18n="sortRecent">Last active</option>
+          <option value="pinned" data-i18n="sortPinned">Pinned first</option>
+        </select>
+      </div>
+      <div class="segmented hub-filter" role="group" data-i18n-aria="accountFilterLabel" aria-label="Filter accounts">
+        <button class="seg filter-seg" data-filter="all" type="button" data-i18n="filterAll">All</button>
+        <button class="seg filter-seg" data-filter="on" type="button" data-i18n="filterOn">On</button>
+        <button class="seg filter-seg" data-filter="sleeping" type="button" data-i18n="filterSleeping">Sleeping</button>
+        <button class="seg filter-seg" data-filter="pinned" type="button" data-i18n="filterPinned">Pinned</button>
+      </div>
+      <div class="hub-row2">
+        <button id="bulk-sleep" class="hub-bulk" type="button" data-i18n="bulkSleep" data-i18n-title="bulkSleep">Sleep shown</button>
+        <button id="bulk-wake" class="hub-bulk" type="button" data-i18n="bulkWake" data-i18n-title="bulkWake">Wake shown</button>
+      </div>
+      <p id="hub-shown" class="hub-shown" aria-live="polite"></p>
+      <div id="account-viewport" class="account-viewport">
+        <div id="account-spacer" class="account-spacer">
+          <ul id="account-list" class="account-list"></ul>
+        </div>
+        <nav id="az-rail" class="az-rail hidden" data-i18n-aria="azRailLabel" aria-label="Jump to letter"></nav>
+      </div>
+      <p id="account-empty" class="note hidden" data-i18n="noAccountsMatch">No accounts match.</p>
+      <details id="activity-log" class="activity-log">
+        <summary><span data-i18n="activityLog">Activity</span> <span id="activity-count" class="activity-count"></span></summary>
+        <ul id="activity-list" class="activity-list"></ul>
+        <p id="activity-empty" class="note" data-i18n="activityEmpty">Nothing yet this session.</p>
+      </details>
       <p class="note" data-i18n="accountsNote">Each account has a fully separate login. Switching accounts never changes the IP — the Internet route below decides that.</p>
     </section>
 
@@ -271,6 +312,10 @@
         <button id="zoom-reset" class="zoom-label" data-i18n-title="zoomResetTitle" title="Reset zoom (Ctrl+0)">100%</button>
         <button id="zoom-in" class="icon-btn" data-i18n-aria="zoomIn" data-i18n-title="zoomInTitle" aria-label="Zoom in" title="Zoom in (Ctrl++)">+</button>
       </div>
+      <button id="decision-bell" class="icon-btn bell-btn" type="button" data-i18n-aria="decisionInbox" data-i18n-title="decisionInbox" aria-label="Needs your decision" title="Needs your decision">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/></svg>
+        <span id="bell-badge" class="bell-badge hidden" aria-hidden="true">0</span>
+      </button>
       <button id="ip-chip" class="ip-chip" data-i18n-title="ipChipTitle" title="Click to re-check the public IP">IP: …</button>
     </div>
     <div id="banner" class="hidden" role="alert"></div>
@@ -281,6 +326,35 @@
       </div>
     </div>
   </main>
+</div>
+
+<!-- Full-screen sheets: account detail/menu and the decision
+     inbox. Deliberately full-screen (not a partial drawer) so every
+     action stays reachable at narrow widths and large text. -->
+<div id="account-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+  <div class="sheet-inner">
+    <header class="sheet-head">
+      <button id="sheet-close" class="icon-btn" type="button" data-i18n-aria="closeLabel" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <h3 id="sheet-title"></h3>
+      <span class="sheet-head-spacer" aria-hidden="true"></span>
+    </header>
+    <div id="sheet-body" class="sheet-body"></div>
+  </div>
+</div>
+
+<div id="decision-inbox" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="inbox-title">
+  <div class="sheet-inner">
+    <header class="sheet-head">
+      <button id="inbox-close" class="icon-btn" type="button" data-i18n-aria="closeLabel" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <h3 id="inbox-title" data-i18n="decisionInbox">Needs your decision</h3>
+      <span class="sheet-head-spacer" aria-hidden="true"></span>
+    </header>
+    <div class="sheet-body">
+      <p class="note sheet-note" data-i18n="decisionInboxNote">Approvals are never executed here. Open the account and decide there.</p>
+      <div id="inbox-list" class="inbox-list"></div>
+      <p id="inbox-empty" class="note hidden" data-i18n="decisionInboxEmpty">Nothing needs your decision right now.</p>
+    </div>
+  </div>
 </div>
 
 <div id="modal-backdrop" class="hidden">

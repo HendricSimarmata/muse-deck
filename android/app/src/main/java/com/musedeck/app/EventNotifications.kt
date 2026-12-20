@@ -25,6 +25,10 @@ import androidx.core.content.ContextCompat
 object EventNotifications {
     private const val ID_VPN = 3001
     private const val ID_DOWNLOAD = 3002
+    private const val ID_AGENT_BASE = 4000
+
+    /** Extra intent: buka akun ini (dari notifikasi radar). */
+    const val EXTRA_OPEN_ACCOUNT_ID = "openAccountId"
 
     fun notifyVpnDropped(context: Context, store: Store) {
         if (!store.notifyVpnEvents) return
@@ -157,6 +161,90 @@ object EventNotifications {
         } catch (e: Exception) {
             // Panel notifikasi tidak tersedia: tidak ada yang nyangkut.
         }
+    }
+
+    /**
+     * Radar agent: selesai / diduga macet / menunggu persetujuan.
+     * Ketuk notifikasi hanya membuka akun itu di Muse Deck.
+     * Persetujuan TIDAK PERNAH bisa diklik dari notifikasi —
+     * keputusan tetap di halaman Muse akun tersebut.
+     */
+    fun notifyAgentEvent(
+        context: Context,
+        store: Store,
+        accountId: String,
+        accountName: String,
+        event: AgentEvent
+    ) {
+        if (!store.notifyAgentEvents) return
+        val id = indonesian(store)
+        val title = when (event) {
+            AgentEvent.DONE -> if (id) {
+                "$accountName selesai"
+            } else {
+                "$accountName is done"
+            }
+            AgentEvent.WAITING_APPROVAL -> if (id) {
+                "$accountName menunggu persetujuanmu"
+            } else {
+                "$accountName is waiting for your approval"
+            }
+            AgentEvent.STUCK_SUSPECTED -> if (id) {
+                "$accountName diduga macet"
+            } else {
+                "$accountName may be stuck"
+            }
+        }
+        val body = when (event) {
+            AgentEvent.DONE -> if (id) {
+                "Agent di akun ini berhenti bekerja. Ketuk untuk " +
+                    "membuka akunnya dan melihat hasilnya."
+            } else {
+                "The agent on this account stopped working. Tap " +
+                    "to open the account and see the result."
+            }
+            AgentEvent.WAITING_APPROVAL -> if (id) {
+                "Halaman akun ini menunggu keputusanmu. Ketuk " +
+                    "untuk membuka akunnya; persetujuan hanya bisa " +
+                    "diklik di halaman itu sendiri."
+            } else {
+                "This account's page is waiting for your " +
+                    "decision. Tap to open the account; approval " +
+                    "can only be tapped on that page itself."
+            }
+            AgentEvent.STUCK_SUSPECTED -> if (id) {
+                "Agent bekerja lama tanpa perubahan halaman. " +
+                    "Ketuk untuk memeriksa akunnya."
+            } else {
+                "The agent has been working a long time with " +
+                    "no page change. Tap to check the account."
+            }
+        }
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_ACCOUNT_ID, accountId)
+        }
+        // Id per akun: peristiwa akun lain tidak menimpa yang ini.
+        val notificationId = ID_AGENT_BASE +
+            (accountId.hashCode() and 0x3FF)
+        post(
+            context, store, notificationId,
+            channelBase = "agent_events",
+            channelName = if (id) "Status agent" else "Agent status",
+            title = title, body = body,
+            priority = if (event == AgentEvent.WAITING_APPROVAL) {
+                NotificationCompat.PRIORITY_HIGH
+            } else {
+                NotificationCompat.PRIORITY_DEFAULT
+            },
+            importance = if (event == AgentEvent.WAITING_APPROVAL) {
+                NotificationManager.IMPORTANCE_HIGH
+            } else {
+                NotificationManager.IMPORTANCE_DEFAULT
+            },
+            contentIntent = intent
+        )
     }
 
     private fun indonesian(store: Store): Boolean =

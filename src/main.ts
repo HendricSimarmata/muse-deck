@@ -15,6 +15,15 @@ interface Account {
   hasStoredCookie: boolean;
   sessionStatus: string;
   sleeping: boolean;
+  /** Backend pin state, when the backend provides it. */
+  pinned?: boolean;
+  /** Agent radar state: "idle" | "working" | "done" | "stuck" |
+   *  "waiting-approval" | "unknown" (heuristic, from page signals;
+   *  "stuck" is derived and labelled as a guess in the UI). */
+  agentStatus?: unknown;
+  agent_status?: unknown;
+  /** Unix seconds when the current agent status began. */
+  statusSince?: number | null;
 }
 
 interface AltProfileMeta {
@@ -128,6 +137,18 @@ interface Snapshot {
   notificationsEnabled: boolean;
   notificationSound: boolean;
   sidebarOpen: boolean;
+  /** Row density ("comfortable" | "compact") when the backend
+   *  persists it via set_density; absent = localStorage fallback. */
+  density?: string;
+  /** Agent radar snapshot: map accountId -> status, or a list of
+   *  { accountId/account_id/id, status }. Either naming accepted. */
+  agentStatus?: unknown;
+  agent_status?: unknown;
+  /** Backend activity entries (oldest first, capped): machine
+   *  kind labels only, never names/e-mails/paths. */
+  activity?: unknown;
+  activityLog?: unknown;
+  activity_log?: unknown;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -137,6 +158,272 @@ let connectingSince: number | null = null;
 let connectingTimer: number | undefined;
 let manualType = "socks5";
 let toastTimer: number | undefined;
+
+// ------------------------------------------------- profile hub state
+// Compact account hub: density, search/filter/sort, pins, agent
+// radar, decision inbox, activity log. Density/pins persist via
+// backend commands (set_density / set_account_pinned) when they
+// exist; until then localStorage is the fallback store. No
+// token/quota numbers are ever shown — session + agent status only.
+
+type Density = "comfortable" | "compact";
+type AccountFilter = "all" | "on" | "sleeping" | "pinned";
+type AccountSort = "name" | "recent" | "pinned";
+type AgentStatusKind = "working" | "done" | "stuck" | "waiting-approval";
+
+interface AgentStatusInfo {
+  kind: AgentStatusKind;
+  since: number | null;
+  detail: string | null;
+}
+
+function storageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function storageSet(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Storage unavailable (private mode etc.): state stays in memory.
+  }
+}
+
+// Ultra-compact hub by default; only an explicitly saved
+// Comfortable choice (here or in the backend snapshot) wins.
+let density: Density =
+  storageGet("muse-deck.density") === "comfortable" ? "comfortable" : "compact";
+let accountQuery = "";
+let accountFilter: AccountFilter = "all";
+let accountSort: AccountSort = "name";
+let bulkBusy = false;
+let sheetAccountId: string | null = null;
+let inboxOpen = false;
+let sheetReturnFocus: HTMLElement | null = null;
+let inboxReturnFocus: HTMLElement | null = null;
+let lastHubSig = "";
+let lastAzSig = "";
+let flashAccountId: string | null = null;
+const prevAgentKind = new Map<string, AgentStatusKind>();
+
+// Pin overrides: explicit local choices. They are the store when
+// the backend has no set_account_pinned yet, and an optimistic
+// layer (dropped once the backend agrees) when it does.
+const pinOverrides = new Map<string, boolean>(
+  (() => {
+    try {
+      const raw = JSON.parse(storageGet("muse-deck.pinnedAccounts") ?? "{}");
+      if (Array.isArray(raw)) {
+        // Older shape: a plain list of pinned ids.
+        return raw
+          .filter((x) => typeof x === "string")
+          .map((id) => [id, true] as [string, boolean]);
+      }
+      if (raw && typeof raw === "object") {
+        return Object.entries(raw).filter(
+          (entry): entry is [string, boolean] => typeof entry[1] === "boolean",
+        );
+      }
+      return [];
+    } catch {
+      return [];
+    }
+  })(),
+);
+
+function isPinned(account: Account): boolean {
+  return pinOverrides.get(account.id) ?? account.pinned ?? false;
+}
+
+function savePinOverrides() {
+  storageSet(
+    "muse-deck.pinnedAccounts",
+    JSON.stringify(Object.fromEntries(pinOverrides)),
+  );
+}
+
+/** True when an invoke failure just means the backend command does
+ *  not exist yet (older backend), so a local fallback is honest.
+ *  Real store errors must surface instead of being masked. */
+function isMissingCommand(error: unknown): boolean {
+  const text = typeof error === "string" ? error : String(error ?? "");
+  return /not found|unknown command|no such command/i.test(text);
+}
+
+function normalizeAgentStatus(raw: unknown): AgentStatusInfo | null {
+  if (!raw) return null;
+  let status = "";
+  let since: number | null = null;
+  let detail: string | null = null;
+  if (typeof raw === "string") {
+    status = raw;
+  } else if (typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    status = String(obj.status ?? obj.state ?? obj.kind ?? "");
+    const rawSince = obj.since ?? obj.updatedAt ?? obj.updated_at ?? obj.at;
+    if (typeof rawSince === "number" && rawSince > 0) {
+      // Accept seconds or milliseconds.
+      since = rawSince < 1e12 ? rawSince * 1000 : rawSince;
+    }
+    if (typeof obj.detail === "string" && obj.detail) detail = obj.detail;
+    if (typeof obj.label === "string" && obj.label) detail = obj.label;
+  }
+  const key = status.trim().toLowerCase().replaceAll("_", "-").replaceAll(" ", "-");
+  const kind: AgentStatusKind | null =
+    key === "working" || key === "running" || key === "busy"
+      ? "working"
+      : key === "done" || key === "finished" || key === "complete" || key === "completed"
+        ? "done"
+        : key === "stuck" || key === "possibly-stuck" || key === "idle-stuck"
+          ? "stuck"
+          : key === "waiting-approval" || key === "waiting-for-approval" ||
+              key === "needs-approval" || key === "approval" || key === "waiting"
+            ? "waiting-approval"
+            : null;
+  return kind ? { kind, since, detail } : null;
+}
+
+function agentStatusFor(snap: Snapshot, account: Account): AgentStatusInfo | null {
+  const own = normalizeAgentStatus(account.agentStatus ?? account.agent_status);
+  if (own) {
+    if (own.since === null && account.statusSince) {
+      own.since = account.statusSince * 1000;
+    }
+    return own;
+  }
+  const bag = snap.agentStatus ?? snap.agent_status;
+  if (!bag) return null;
+  if (Array.isArray(bag)) {
+    for (const entry of bag) {
+      if (!entry || typeof entry !== "object") continue;
+      const obj = entry as Record<string, unknown>;
+      const id = obj.accountId ?? obj.account_id ?? obj.id;
+      if (id === account.id) return normalizeAgentStatus(entry);
+    }
+    return null;
+  }
+  if (typeof bag === "object") {
+    return normalizeAgentStatus((bag as Record<string, unknown>)[account.id]);
+  }
+  return null;
+}
+
+function agentStatusLabel(kind: AgentStatusKind): string {
+  return kind === "working"
+    ? t("agentWorking")
+    : kind === "done"
+      ? t("agentDone")
+      : kind === "stuck"
+        ? t("agentStuck")
+        : t("agentWaitingApproval");
+}
+
+/** Accounts that need the user: waiting for approval, or possibly
+ *  stuck (a guess). The inbox only navigates — it never approves. */
+function decisionAccounts(snap: Snapshot): Array<{ account: Account; info: AgentStatusInfo }> {
+  const out: Array<{ account: Account; info: AgentStatusInfo }> = [];
+  for (const account of snap.accounts) {
+    const info = agentStatusFor(snap, account);
+    if (info && (info.kind === "waiting-approval" || info.kind === "stuck")) {
+      out.push({ account, info });
+    }
+  }
+  // Waiting-for-approval first, then oldest first.
+  out.sort((a, b) => {
+    const rank = (k: AgentStatusKind) => (k === "waiting-approval" ? 0 : 1);
+    return (
+      rank(a.info.kind) - rank(b.info.kind) ||
+      (a.info.since ?? 0) - (b.info.since ?? 0) ||
+      a.account.name.localeCompare(b.account.name)
+    );
+  });
+  return out;
+}
+
+// Activity log: small local ring buffer (names + event kinds only,
+// never page content), merged with backend entries when provided.
+interface ActivityEntry {
+  at: number;
+  key?: string;
+  vars?: Record<string, string | number>;
+  text?: string;
+}
+const activityLog: ActivityEntry[] = (() => {
+  try {
+    const raw = JSON.parse(storageGet("muse-deck.activityLog") ?? "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((e) => e && typeof e.at === "number" && typeof e.key === "string")
+      .slice(0, 40);
+  } catch {
+    return [];
+  }
+})();
+
+function logActivity(key: string, vars?: Record<string, string | number>) {
+  activityLog.unshift({ at: Date.now(), key, vars });
+  if (activityLog.length > 40) activityLog.length = 40;
+  storageSet(
+    "muse-deck.activityLog",
+    JSON.stringify(activityLog.filter((e) => e.key)),
+  );
+  renderActivityLog();
+}
+
+function backendActivity(snap: Snapshot): ActivityEntry[] {
+  const raw = snap.activity ?? snap.activityLog ?? snap.activity_log;
+  if (!Array.isArray(raw)) return [];
+  const out: ActivityEntry[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const rawAt = obj.ts ?? obj.at ?? obj.time ?? obj.timestamp ?? obj.createdAt;
+    const at =
+      typeof rawAt === "number" && rawAt > 0
+        ? rawAt < 1e12
+          ? rawAt * 1000
+          : rawAt
+        : Date.now();
+    // Current backend contract: whitelisted machine kind labels.
+    if (typeof obj.kind === "string" && obj.kind) {
+      const accountId = obj.accountId ?? obj.account_id;
+      const account =
+        typeof accountId === "string"
+          ? snap.accounts.find((a) => a.id === accountId)
+          : undefined;
+      const name = account?.name ?? t("accountDetails");
+      const detail = typeof obj.detail === "string" ? obj.detail : "";
+      const key =
+        obj.kind === "account-added"
+          ? "activityAccountAdded"
+          : obj.kind === "account-deleted"
+            ? "activityAccountDeleted"
+            : obj.kind === "account-sleep"
+              ? "activitySlept"
+              : obj.kind === "account-wake"
+                ? "activityWoke"
+                : obj.kind === "route-change"
+                  ? "activityRouteChange"
+                  : obj.kind === "profile-import"
+                    ? "activityProfileImport"
+                    : obj.kind === "update-found"
+                      ? "activityUpdateFound"
+                      : obj.kind === "download-done"
+                        ? "activityDownloadDone"
+                        : null;
+      if (key) {
+        out.push({ at, key, vars: { name, detail } });
+        continue;
+      }
+    }
+    const text = obj.text ?? obj.message ?? obj.label;
+    if (typeof text === "string" && text) out.push({ at, text });
+  }
+  return out;
+}
 
 function toast(text: string) {
   const el = $("toast");
@@ -161,6 +448,8 @@ function toast(text: string) {
 function syncOverlayInert() {
   const overlayOpen =
     modalOpen ||
+    sheetAccountId !== null ||
+    inboxOpen ||
     tourIndex >= 0 ||
     !$("language-picker").classList.contains("hidden") ||
     !$("lock-screen").classList.contains("hidden");
@@ -173,6 +462,8 @@ function syncOverlayInert() {
 function overlayBlockingShortcuts(): boolean {
   return (
     modalOpen ||
+    sheetAccountId !== null ||
+    inboxOpen ||
     tourIndex >= 0 ||
     !$("language-picker").classList.contains("hidden") ||
     !$("lock-screen").classList.contains("hidden")
@@ -275,6 +566,8 @@ function sidebarVisible(): boolean {
 function syncNativeViewsHidden() {
   const hidden =
     modalOpen ||
+    sheetAccountId !== null ||
+    inboxOpen ||
     tourIndex >= 0 ||
     !$("language-picker").classList.contains("hidden") ||
     (isNarrowWindow() && drawerOpen);
@@ -309,13 +602,13 @@ function syncDrawer() {
 function closeDrawer(returnFocus = false) {
   if (!drawerOpen) return;
   drawerOpen = false;
-  closeAccountMenu();
+  closeAccountSheet();
   syncDrawer();
   if (returnFocus) $("drawer-toggle").focus();
 }
 
 function toggleSidebar() {
-  closeAccountMenu();
+  closeAccountSheet();
   if (isNarrowWindow()) {
     drawerOpen = !drawerOpen;
     syncDrawer();
@@ -352,7 +645,7 @@ function wireDrawer() {
       // "open" across the crossing covered the page unexpectedly.
       wasNarrow = narrow;
       drawerOpen = false;
-      closeAccountMenu();
+      closeAccountSheet();
     }
     syncDrawer();
   });
@@ -368,7 +661,7 @@ let modalBusy = false;
 let pendingMediaRequests: MediaPermissionRequest[] = [];
 
 function showModal(options: ModalOptions) {
-  closeAccountMenu();
+  closeAccountSheet();
   const generation = ++modalGeneration;
   modalBusy = false;
   const backdrop = $("modal-backdrop");
@@ -600,7 +893,6 @@ function applyTheme(theme: string) {
 // event, and rebuilding the account/profile lists each time dropped
 // keyboard focus and swallowed clicks that landed mid-rebuild.
 // Rebuild only when what the list shows actually changed.
-let lastAccountSig = "";
 let lastProfileSig = "";
 let lastAltSig = "";
 let lastMediaSig = "";
@@ -842,103 +1134,9 @@ function render(snap: Snapshot, force = false) {
   if (selectWasFocused) select.focus();
   }
 
-  // Accounts: one compact list. Each row is avatar + name/status +
-  // an On/Off switch (On = awake, Off = sleeping to save RAM) and a
-  // "…" menu holding E-mail/Cookie/Rename/Delete, so a row can never
-  // overflow the sidebar the way the old button row did.
-  const accountList = $("account-list");
-  const accountSig = JSON.stringify([
-    uiLanguage(),
-    snap.activeAccountId,
-    snap.accounts.map((a) => [
-      a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
-      a.email, a.emailAutofill, a.hasStoredCookie,
-    ]),
-  ]);
-  if (accountSig !== lastAccountSig) {
-  lastAccountSig = accountSig;
-  closeAccountMenu();
-  accountList.innerHTML = "";
-  for (const account of snap.accounts) {
-    const li = document.createElement("li");
-    li.className = `${account.id === snap.activeAccountId ? "active" : ""}${account.sleeping ? " sleeping" : ""}`;
-    // Rows are keyboard-switchable too (Ctrl+1…9 stops at nine
-    // accounts); the full name is a tooltip since long names
-    // ellipsize in the sidebar.
-    li.tabIndex = 0;
-    li.title = account.name;
-    li.setAttribute("aria-label", account.name);
-    const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
-    const status = account.sleeping
-      ? t("sleepingNow")
-      : account.sessionStatus === "active"
-        ? t("sessionActive")
-        : account.sessionStatus === "may-need-sign-in"
-          ? t("mayNeedSignIn")
-          : t("neverOpened");
-    const lastActive = account.lastActiveAt
-      ? ` · ${t("lastActive", {
-          when: new Date(account.lastActiveAt * 1000).toLocaleString(undefined, {
-            day: "numeric",
-            month: "short",
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-        })}`
-      : "";
-    const on = !account.sleeping;
-    li.innerHTML = `
-      <span class="avatar">${initial}</span>
-      <span class="account-main">
-        <span class="account-name">${escapeHtml(account.name)}</span>
-        <span class="account-sub">${escapeHtml(status + lastActive)}</span>
-      </span>
-      <button class="account-switch${on ? " on" : ""}" data-action="sleep" type="button"
-        role="switch" aria-checked="${on}"
-        aria-label="${escapeHtml(on ? t("accountOnHint") : t("accountOffHint"))}"
-        title="${escapeHtml(on ? t("accountOnHint") : t("accountOffHint"))}">
-        <span class="switch-label">${on ? t("accountOn") : t("accountOff")}</span>
-        <span class="switch-track"><span class="switch-thumb"></span></span>
-      </button>
-      <button class="account-menu-btn" data-action="menu" type="button"
-        aria-haspopup="menu" aria-label="${escapeHtml(t("accountMenu"))}"
-        title="${escapeHtml(t("accountMenu"))}">…</button>`;
-    const switchTo = async () => {
-      closeDrawer();
-      try {
-        await invoke("switch_account", { accountId: account.id });
-      } catch (error) {
-        fail(error);
-      }
-    };
-    li.addEventListener("click", (event) => {
-      if ((event.target as HTMLElement).closest("button")) return;
-      void switchTo();
-    });
-    li.addEventListener("keydown", (event) => {
-      if (event.target !== li) return;
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        void switchTo();
-      }
-    });
-    li.querySelector('[data-action="sleep"]')?.addEventListener("click", async () => {
-      try {
-        await invoke("set_account_sleeping", {
-          accountId: account.id,
-          sleeping: !account.sleeping,
-        });
-        if (!account.sleeping) toast(t("accountSlept"));
-      } catch (error) {
-        fail(error);
-      }
-    });
-    li.querySelector('[data-action="menu"]')?.addEventListener("click", (event) => {
-      showAccountMenu(account, event.currentTarget as HTMLElement);
-    });
-    accountList.appendChild(li);
-  }
-  }
+  // Accounts: compact profile hub (chips, density, search/filter/
+  // sort, bulk sleep/wake, virtual list, radar, activity log).
+  renderAccountHub(snap);
 
   const active = snap.accounts.find((a) => a.id === snap.activeAccountId);
   // "Preparing…" forever is a lie when there is nothing to prepare:
@@ -1015,7 +1213,10 @@ function render(snap: Snapshot, force = false) {
   // The account menu is fixed-position above the sidebar; left open
   // it stayed focusable behind the lock screen (Enter could open a
   // rename/delete modal while locked).
-  if (snap.locked) closeAccountMenu();
+  if (snap.locked) {
+    closeAccountSheet();
+    closeInbox();
+  }
   lockScreen.classList.toggle("hidden", !snap.locked);
   syncOverlayInert();
   if (snap.locked && !wasLocked) {
@@ -1348,78 +1549,828 @@ function showEmailModal(account: Account) {
  * "may need sign-in" is only a guess from the last URL seen. The
  * dialog never deletes by itself — each action is confirmed.
  */
-/** Small "…" menu for one account: E-mail / Cookie / Rename / Delete.
- *  Fixed-position so the sidebar never clips it; closes on outside
- *  click, Escape, or after choosing an action. */
-let closeAccountMenu: () => void = () => {};
+// ------------------------------------------------- profile hub
+// Ultra-compact account hub. Rows are virtualized: only the
+// visible window (+ a small buffer) exists in the DOM, so 50+
+// accounts scroll like five. Sleeping accounts render as rows
+// only — their webviews are the backend's business and stay
+// uncreated until woken (existing behaviour, untouched here).
 
-function showAccountMenu(account: Account, anchor: HTMLElement) {
-  closeAccountMenu();
-  const menu = document.createElement("div");
-  menu.className = "account-menu";
-  menu.setAttribute("role", "menu");
-  menu.innerHTML = `
-    <button type="button" data-menu="email">${t("accountEmail")}</button>
-    <button type="button" data-menu="cookie">${t("cookieButton")}</button>
-    <button type="button" data-menu="rename">${t("rename")}</button>
-    <button type="button" data-menu="delete" class="danger">${t("delete")}</button>`;
-  document.body.appendChild(menu);
-  const rect = anchor.getBoundingClientRect();
-  const width = 180;
-  menu.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`;
-  menu.style.top = `${Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - menu.offsetHeight - 8))}px`;
-  const close = (restoreFocus = false) => {
-    menu.remove();
-    document.removeEventListener("click", onOutside, true);
-    document.removeEventListener("keydown", onKey, true);
-    if (closeAccountMenu === close) closeAccountMenu = () => {};
-    if (restoreFocus && anchor.isConnected) anchor.focus();
-  };
-  closeAccountMenu = close;
-  const onOutside = (event: Event) => {
-    if (!menu.contains(event.target as Node)) close();
-  };
-  const onKey = (event: KeyboardEvent) => {
-    if (event.key === "Escape") close(true);
-  };
-  document.addEventListener("click", onOutside, true);
-  document.addEventListener("keydown", onKey, true);
-  menu.querySelector('[data-menu="email"]')?.addEventListener("click", () => {
-    close(true);
-    showEmailModal(account);
+function rowHeightPx(): number {
+  const root =
+    Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  // Compact 38px / Comfortable 54px at the default 16px root;
+  // rem-based so large system text grows rows instead of clipping.
+  return Math.round((density === "compact" ? 2.375 : 3.375) * root);
+}
+
+function filteredAccounts(snap: Snapshot): Account[] {
+  const query = accountQuery.trim().toLowerCase();
+  const list = snap.accounts.filter((account) => {
+    if (accountFilter === "on" && account.sleeping) return false;
+    if (accountFilter === "sleeping" && !account.sleeping) return false;
+    if (accountFilter === "pinned" && !isPinned(account)) return false;
+    if (
+      query &&
+      !account.name.toLowerCase().includes(query) &&
+      !(account.email ?? "").toLowerCase().includes(query)
+    ) {
+      return false;
+    }
+    return true;
   });
-  menu.querySelector('[data-menu="cookie"]')?.addEventListener("click", () => {
-    close(true);
-    showCookieModal(account);
+  const byName = (a: Account, b: Account) =>
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  list.sort((a, b) => {
+    // Pinned accounts always sit on top, whatever the sort.
+    const pin = Number(isPinned(b)) - Number(isPinned(a));
+    if (pin) return pin;
+    if (accountSort === "recent") {
+      return (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || byName(a, b);
+    }
+    return byName(a, b);
   });
-  menu.querySelector('[data-menu="rename"]')?.addEventListener("click", () => {
-    close(true);
+  return list;
+}
+
+function sessionLabel(account: Account): string {
+  return account.sleeping
+    ? t("sleepingNow")
+    : account.sessionStatus === "active"
+      ? t("sessionActive")
+      : account.sessionStatus === "may-need-sign-in"
+        ? t("mayNeedSignIn")
+        : t("neverOpened");
+}
+
+async function switchToAccount(account: Account) {
+  closeDrawer();
+  const wasActive = snapshot?.activeAccountId === account.id && !account.sleeping;
+  try {
+    await invoke("switch_account", { accountId: account.id });
+    if (!wasActive) logActivity("activitySwitched", { name: account.name });
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function toggleAccountSleeping(account: Account) {
+  try {
+    await invoke("set_account_sleeping", {
+      accountId: account.id,
+      sleeping: !account.sleeping,
+    });
+    logActivity(account.sleeping ? "activityWoke" : "activitySlept", {
+      name: account.name,
+    });
+    if (!account.sleeping) toast(t("accountSlept"));
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function setDensity(next: Density) {
+  if (next === density) return;
+  const previous = density;
+  density = next;
+  storageSet("muse-deck.density", next);
+  if (snapshot) renderAccountHub(snapshot);
+  try {
+    const result = await invoke<Snapshot | undefined>("set_density", {
+      density: next,
+    });
+    if (result && typeof result === "object" && "accounts" in result) {
+      render(result);
+    }
+  } catch (error) {
+    // Older backend without set_density: localStorage already
+    // persisted it, so the choice still survives restarts.
+    if (isMissingCommand(error)) return;
+    density = previous;
+    storageSet("muse-deck.density", previous);
+    if (snapshot) renderAccountHub(snapshot);
+    fail(error);
+  }
+}
+
+async function setPinned(account: Account, next: boolean) {
+  const previous = pinOverrides.get(account.id);
+  pinOverrides.set(account.id, next);
+  savePinOverrides();
+  logActivity(next ? "activityPinned" : "activityUnpinned", {
+    name: account.name,
+  });
+  if (snapshot) renderAccountHub(snapshot);
+  try {
+    const result = await invoke<Snapshot | undefined>("set_account_pinned", {
+      accountId: account.id,
+      pinned: next,
+    });
+    if (result && typeof result === "object" && "accounts" in result) {
+      render(result);
+    }
+  } catch (error) {
+    if (isMissingCommand(error)) return; // local override is the store
+    if (previous === undefined) pinOverrides.delete(account.id);
+    else pinOverrides.set(account.id, previous);
+    savePinOverrides();
+    if (snapshot) renderAccountHub(snapshot);
+    fail(error);
+  }
+}
+
+async function bulkSetSleeping(sleeping: boolean) {
+  if (bulkBusy || !snapshot) return;
+  const targets = filteredAccounts(snapshot).filter(
+    (account) => account.sleeping !== sleeping,
+  );
+  if (targets.length === 0) return;
+  const run = async () => {
+    bulkBusy = true;
+    if (snapshot) renderAccountHub(snapshot);
+    let done = 0;
+    let failed = 0;
+    for (const account of targets) {
+      try {
+        await invoke("set_account_sleeping", {
+          accountId: account.id,
+          sleeping,
+        });
+        done += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    bulkBusy = false;
+    if (done > 0) {
+      logActivity(sleeping ? "activityBulkSlept" : "activityBulkWoke", {
+        n: done,
+      });
+      toast(t(sleeping ? "bulkSleepDone" : "bulkWakeDone", { n: done }));
+    }
+    if (failed > 0) toast(t("bulkFailed", { n: failed }));
+    if (snapshot) renderAccountHub(snapshot);
+  };
+  // Waking many accounts at once loads many pages into RAM; make
+  // that a deliberate choice. Sleeping is always safe to bulk-do.
+  if (!sleeping && targets.length > 5) {
+    showModal({
+      title: t("bulkWakeConfirmTitle", { n: targets.length }),
+      bodyHtml: `<p>${t("bulkWakeConfirmBody")}</p>`,
+      okLabel: t("bulkWake"),
+      onOk: run,
+    });
+    return;
+  }
+  await run();
+}
+
+function renderAccountHub(snap: Snapshot) {
+  // Backend-persisted density wins when the backend sends it.
+  if (snap.density === "compact" || snap.density === "comfortable") {
+    density = snap.density;
+  }
+  // Drop pin overrides the backend now agrees with.
+  let overridesChanged = false;
+  for (const account of snap.accounts) {
+    if (
+      typeof account.pinned === "boolean" &&
+      pinOverrides.get(account.id) === account.pinned
+    ) {
+      pinOverrides.delete(account.id);
+      overridesChanged = true;
+    }
+  }
+  if (overridesChanged) savePinOverrides();
+
+  // Agent radar transitions -> activity log (not the first sighting,
+  // so opening the app does not flood the log).
+  for (const account of snap.accounts) {
+    const info = agentStatusFor(snap, account);
+    if (!info) continue;
+    const previous = prevAgentKind.get(account.id);
+    if (previous && previous !== info.kind) {
+      logActivity("activityAgent", {
+        name: account.name,
+        status: agentStatusLabel(info.kind),
+      });
+    }
+    prevAgentKind.set(account.id, info.kind);
+  }
+
+  const onCount = snap.accounts.filter((a) => !a.sleeping).length;
+  const sleepingCount = snap.accounts.length - onCount;
+  const signedCount = snap.accounts.filter(
+    (a) => a.sessionStatus === "active",
+  ).length;
+  $("chip-on").textContent = `${t("chipOn")} ${onCount}`;
+  $("chip-sleeping").textContent = `${t("chipSleeping")} ${sleepingCount}`;
+  $("chip-signed").textContent = `${t("chipSignedIn")} ${signedCount}`;
+
+  document
+    .querySelectorAll<HTMLButtonElement>(".density-seg")
+    .forEach((button) => {
+      const active = button.dataset.density === density;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+  document
+    .querySelectorAll<HTMLButtonElement>(".filter-seg")
+    .forEach((button) => {
+      const active = button.dataset.filter === accountFilter;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+  const sortSelect = $<HTMLSelectElement>("account-sort");
+  if (document.activeElement !== sortSelect) sortSelect.value = accountSort;
+  $("account-viewport").classList.toggle("density-compact", density === "compact");
+  $("account-viewport").classList.toggle(
+    "density-comfortable",
+    density === "comfortable",
+  );
+
+  const list = filteredAccounts(snap);
+  const shown = $("hub-shown");
+  const isFiltered = list.length !== snap.accounts.length;
+  shown.textContent = isFiltered
+    ? t("shownCount", { shown: list.length, total: snap.accounts.length })
+    : "";
+  shown.classList.toggle("hidden", !isFiltered);
+  $("account-empty").classList.toggle("hidden", list.length > 0);
+  const sleepTargets = list.filter((a) => !a.sleeping).length;
+  const wakeTargets = list.filter((a) => a.sleeping).length;
+  $<HTMLButtonElement>("bulk-sleep").disabled = bulkBusy || sleepTargets === 0;
+  $<HTMLButtonElement>("bulk-wake").disabled = bulkBusy || wakeTargets === 0;
+
+  const sig = JSON.stringify([
+    uiLanguage(),
+    snap.activeAccountId,
+    density,
+    accountQuery,
+    accountFilter,
+    accountSort,
+    bulkBusy,
+    snap.accounts.map((a) => {
+      const info = agentStatusFor(snap, a);
+      return [
+        a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
+        a.email, isPinned(a), info?.kind ?? "", info?.since ?? 0,
+      ];
+    }),
+  ]);
+  if (sig !== lastHubSig) {
+    lastHubSig = sig;
+    renderAccountWindow();
+  }
+
+  // Decision inbox bell.
+  const decisions = decisionAccounts(snap);
+  const badge = $("bell-badge");
+  badge.textContent = String(decisions.length);
+  badge.classList.toggle("hidden", decisions.length === 0);
+  const bellLabel =
+    decisions.length > 0
+      ? t("decisionBellCount", { n: decisions.length })
+      : t("decisionInbox");
+  $("decision-bell").setAttribute("aria-label", bellLabel);
+  $("decision-bell").title = bellLabel;
+  if (inboxOpen) renderInbox();
+  if (sheetAccountId !== null) renderAccountSheet();
+  renderActivityLog();
+}
+
+/** Render only the visible slice of the filtered list (+ buffer). */
+function renderAccountWindow() {
+  const snap = snapshot;
+  if (!snap) return;
+  const list = filteredAccounts(snap);
+  const viewport = $("account-viewport");
+  const spacer = $("account-spacer");
+  const ul = $("account-list");
+  const rowHeight = rowHeightPx();
+  const totalHeight = list.length * rowHeight;
+  spacer.style.height = `${totalHeight}px`;
+  const maxHeight = Math.min(
+    density === "compact" ? 456 : 432,
+    Math.max(160, Math.floor(window.innerHeight * 0.52)),
+  );
+  viewport.style.height = `${Math.min(totalHeight, maxHeight)}px`;
+  viewport.classList.toggle("hidden", list.length === 0);
+  if (list.length === 0) {
+    ul.innerHTML = "";
+    delete ul.dataset.windowKey;
+    renderAzRail(list);
+    return;
+  }
+  // Clamp after filtering shrank the list under a deep scroll.
+  const maxScroll = Math.max(0, totalHeight - viewport.clientHeight);
+  if (viewport.scrollTop > maxScroll) viewport.scrollTop = maxScroll;
+  const buffer = 6;
+  const visible = Math.ceil(viewport.clientHeight / rowHeight) || 10;
+  const start = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - buffer);
+  const end = Math.min(list.length, start + visible + buffer * 2);
+  const windowKey = `${start}:${end}:${lastHubSig}:${flashAccountId ?? ""}`;
+  if (ul.dataset.windowKey === windowKey) {
+    renderAzRail(list);
+    return;
+  }
+  ul.dataset.windowKey = windowKey;
+  ul.style.transform = `translateY(${start * rowHeight}px)`;
+  ul.innerHTML = "";
+  for (let index = start; index < end; index += 1) {
+    ul.appendChild(buildAccountRow(list[index], index));
+  }
+  renderAzRail(list);
+}
+
+function buildAccountRow(account: Account, index: number): HTMLLIElement {
+  const snap = snapshot as Snapshot;
+  const li = document.createElement("li");
+  const pinned = isPinned(account);
+  const info = agentStatusFor(snap, account);
+  li.className = [
+    account.id === snap.activeAccountId ? "active" : "",
+    account.sleeping ? "sleeping" : "",
+    account.id === flashAccountId ? "flash" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  li.dataset.accountId = account.id;
+  li.dataset.index = String(index);
+  li.tabIndex = 0;
+  li.title = account.name;
+  // Row sub-line is status only (last active lives in the sheet
+  // and the Last-active sort; no "recently used" strip). Sleeping
+  // uses the short chip label so it fits a compact row.
+  const statusText = info
+    ? agentStatusLabel(info.kind)
+    : account.sleeping
+      ? t("chipSleeping")
+      : sessionLabel(account);
+  li.setAttribute("aria-label", `${account.name} — ${statusText}`);
+  const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
+  const on = !account.sleeping;
+  li.innerHTML = `
+    <span class="radar-dot${info ? ` radar-${info.kind}` : " radar-none"}"
+      ${info ? `title="${escapeHtml(statusText)}"` : ""} aria-hidden="true"></span>
+    <span class="avatar">${initial}</span>
+    <span class="account-main">
+      <span class="account-name">${escapeHtml(account.name)}</span>
+      <span class="account-sub">${escapeHtml(statusText)}</span>
+    </span>
+    <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"
+      aria-pressed="${pinned}"
+      aria-label="${escapeHtml(pinned ? t("unpinAccount") : t("pinAccount"))}"
+      title="${escapeHtml(pinned ? t("unpinAccount") : t("pinAccount"))}">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/></svg>
+    </button>
+    <button class="account-switch${on ? " on" : ""}" data-action="sleep" type="button"
+      role="switch" aria-checked="${on}"
+      aria-label="${escapeHtml(on ? t("accountOnHint") : t("accountOffHint"))}"
+      title="${escapeHtml(on ? t("accountOnHint") : t("accountOffHint"))}">
+      <span class="switch-label">${on ? t("accountOn") : t("accountOff")}</span>
+      <span class="switch-track"><span class="switch-thumb"></span></span>
+    </button>
+    <button class="account-menu-btn" data-action="menu" type="button"
+      aria-haspopup="dialog" aria-label="${escapeHtml(t("accountMenu"))}"
+      title="${escapeHtml(t("accountMenu"))}">…</button>`;
+  li.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    void switchToAccount(account);
+  });
+  li.addEventListener("keydown", (event) => {
+    if (event.target !== li) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      void switchToAccount(account);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      focusAccountRow(index + (event.key === "ArrowDown" ? 1 : -1));
+    }
+  });
+  li.querySelector('[data-action="sleep"]')?.addEventListener("click", () => {
+    void toggleAccountSleeping(account);
+  });
+  li.querySelector('[data-action="pin"]')?.addEventListener("click", () => {
+    void setPinned(account, !pinned);
+  });
+  li.querySelector('[data-action="menu"]')?.addEventListener("click", (event) => {
+    showAccountSheet(account, event.currentTarget as HTMLElement);
+  });
+  return li;
+}
+
+/** Keyboard walk through the virtual list: scroll the target into
+ *  the rendered window first, then focus its row. */
+function focusAccountRow(index: number) {
+  const snap = snapshot;
+  if (!snap) return;
+  const list = filteredAccounts(snap);
+  if (index < 0 || index >= list.length) return;
+  const viewport = $("account-viewport");
+  const rowHeight = rowHeightPx();
+  const top = index * rowHeight;
+  if (top < viewport.scrollTop) viewport.scrollTop = top;
+  else if (top + rowHeight > viewport.scrollTop + viewport.clientHeight) {
+    viewport.scrollTop = top + rowHeight - viewport.clientHeight;
+  }
+  renderAccountWindow();
+  $("account-list")
+    .querySelector<HTMLElement>(`li[data-index="${index}"]`)
+    ?.focus();
+}
+
+/** A–Z fast-scroll rail, shown only when the list is long enough
+ *  for it to help. Letters jump to their first account in the
+ *  current filter/sort order. */
+function renderAzRail(list: Account[]) {
+  const rail = $("az-rail");
+  const show = list.length > 18;
+  rail.classList.toggle("hidden", !show);
+  $("account-viewport").classList.toggle("has-az", show);
+  if (!show) {
+    lastAzSig = "";
+    return;
+  }
+  const firstIndex = new Map<string, number>();
+  list.forEach((account, index) => {
+    const letter = account.name.trim().charAt(0).toUpperCase();
+    const key = letter >= "A" && letter <= "Z" ? letter : "#";
+    if (!firstIndex.has(key)) firstIndex.set(key, index);
+  });
+  const sig = [...firstIndex.entries()].map(([k, v]) => `${k}${v}`).join(",");
+  if (sig === lastAzSig) return;
+  lastAzSig = sig;
+  rail.innerHTML = "";
+  // Rail reads A-Z top to bottom even when pinned accounts put
+  // their letters first in the list order.
+  const letters = [...firstIndex.entries()].sort(([a], [b]) =>
+    a === "#" ? 1 : b === "#" ? -1 : a.localeCompare(b),
+  );
+  for (const [letter, index] of letters) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "az-btn";
+    button.textContent = letter;
+    button.setAttribute("aria-label", `${t("azRailLabel")}: ${letter}`);
+    button.addEventListener("click", () => {
+      const viewport = $("account-viewport");
+      viewport.scrollTop = index * rowHeightPx();
+      renderAccountWindow();
+      flashRow(list[index]?.id ?? null);
+    });
+    rail.appendChild(button);
+  }
+}
+
+function flashRow(accountId: string | null) {
+  flashAccountId = accountId;
+  const ul = $("account-list");
+  delete ul.dataset.windowKey;
+  renderAccountWindow();
+  window.setTimeout(() => {
+    if (flashAccountId !== accountId) return;
+    flashAccountId = null;
+    ul.querySelector("li.flash")?.classList.remove("flash");
+  }, 1600);
+}
+
+/** Jump to an account from the decision inbox: reveal it in the
+ *  list (clearing search/filter if they hide it), flash its row,
+ *  and open it. This is navigation only — no approval is executed. */
+function jumpToAccount(accountId: string) {
+  const snap = snapshot;
+  if (!snap) return;
+  let list = filteredAccounts(snap);
+  let index = list.findIndex((a) => a.id === accountId);
+  if (index < 0) {
+    accountQuery = "";
+    $<HTMLInputElement>("account-search").value = "";
+    accountFilter = "all";
+    list = filteredAccounts(snap);
+    index = list.findIndex((a) => a.id === accountId);
+  }
+  renderAccountHub(snap);
+  if (index >= 0) {
+    const viewport = $("account-viewport");
+    viewport.scrollTop = Math.max(0, index * rowHeightPx() - rowHeightPx() * 2);
+    flashRow(accountId);
+  }
+  const account = snap.accounts.find((a) => a.id === accountId);
+  if (account) void switchToAccount(account);
+}
+
+let lastActivitySig = "";
+function renderActivityLog() {
+  const backend = snapshot ? backendActivity(snapshot) : [];
+  // The backend records sleep/wake itself; drop the local copy of
+  // the same event so the panel never shows it twice.
+  const local = activityLog.filter(
+    (entry) =>
+      !(
+        (entry.key === "activitySlept" || entry.key === "activityWoke") &&
+        backend.some(
+          (b) =>
+            b.key === entry.key &&
+            b.vars?.name === entry.vars?.name &&
+            Math.abs(b.at - entry.at) < 15000,
+        )
+      ),
+  );
+  const entries = [...local, ...backend]
+    .sort((a, b) => b.at - a.at)
+    .slice(0, 40);
+  const sig = JSON.stringify([
+    uiLanguage(),
+    entries.map((e) => [e.at, e.key ?? "", e.text ?? "", e.vars ?? null]),
+  ]);
+  if (sig === lastActivitySig) return;
+  lastActivitySig = sig;
+  $("activity-count").textContent = entries.length ? `(${entries.length})` : "";
+  $("activity-empty").classList.toggle("hidden", entries.length > 0);
+  $("activity-list").innerHTML = entries
+    .map((entry) => {
+      const time = new Date(entry.at).toLocaleTimeString(undefined, {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      const text = entry.key
+        ? t(entry.key, entry.vars)
+        : (entry.text ?? "");
+      return `<li><span class="activity-time">${escapeHtml(time)}</span><span>${escapeHtml(text)}</span></li>`;
+    })
+    .join("");
+}
+
+// ------------------------------------------------- decision inbox
+// Lists accounts waiting for approval / possibly stuck. Tapping
+// one opens that account; approvals are NEVER executed here.
+
+let lastInboxSig = "";
+function renderInbox() {
+  const snap = snapshot;
+  if (!snap) return;
+  const decisions = decisionAccounts(snap);
+  const sig = JSON.stringify([
+    uiLanguage(),
+    decisions.map((d) => [d.account.id, d.account.name, d.info.kind, d.info.since]),
+  ]);
+  if (sig === lastInboxSig) return;
+  lastInboxSig = sig;
+  $("inbox-empty").classList.toggle("hidden", decisions.length > 0);
+  const list = $("inbox-list");
+  list.innerHTML = "";
+  for (const { account, info } of decisions) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "inbox-item";
+    const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
+    button.innerHTML = `
+      <span class="radar-dot radar-${info.kind}" aria-hidden="true"></span>
+      <span class="avatar">${initial}</span>
+      <span class="account-main">
+        <span class="account-name">${escapeHtml(account.name)}</span>
+        <span class="account-sub">${escapeHtml(agentStatusLabel(info.kind))}</span>
+      </span>
+      <span class="inbox-chevron" aria-hidden="true">›</span>`;
+    button.addEventListener("click", () => {
+      closeInbox();
+      jumpToAccount(account.id);
+    });
+    list.appendChild(button);
+  }
+}
+
+function openInbox() {
+  inboxOpen = true;
+  inboxReturnFocus = document.activeElement as HTMLElement | null;
+  lastInboxSig = "";
+  renderInbox();
+  $("decision-inbox").classList.remove("hidden");
+  syncNativeViewsHidden();
+  syncOverlayInert();
+  $("inbox-close").focus();
+}
+
+function closeInbox() {
+  if (!inboxOpen) return;
+  inboxOpen = false;
+  $("decision-inbox").classList.add("hidden");
+  syncNativeViewsHidden();
+  syncOverlayInert();
+  if (inboxReturnFocus?.isConnected) inboxReturnFocus.focus();
+  inboxReturnFocus = null;
+}
+
+// ------------------------------------------------- account sheet
+// Full-screen detail/menu for one account (not a partial drawer):
+// every action stays reachable at narrow widths and large text.
+
+let lastSheetSig = "";
+function showAccountSheet(account: Account, anchor: HTMLElement) {
+  sheetAccountId = account.id;
+  sheetReturnFocus = anchor;
+  lastSheetSig = "";
+  renderAccountSheet();
+  $("account-sheet").classList.remove("hidden");
+  syncNativeViewsHidden();
+  syncOverlayInert();
+  $("sheet-close").focus();
+}
+
+function closeAccountSheet() {
+  if (sheetAccountId === null) return;
+  sheetAccountId = null;
+  $("account-sheet").classList.add("hidden");
+  syncNativeViewsHidden();
+  syncOverlayInert();
+  if (sheetReturnFocus?.isConnected) sheetReturnFocus.focus();
+  sheetReturnFocus = null;
+}
+
+function renderAccountSheet() {
+  const snap = snapshot;
+  if (!snap || sheetAccountId === null) return;
+  const account = snap.accounts.find((a) => a.id === sheetAccountId);
+  if (!account) {
+    closeAccountSheet();
+    return;
+  }
+  const info = agentStatusFor(snap, account);
+  const pinned = isPinned(account);
+  const sig = JSON.stringify([
+    uiLanguage(), account.id, account.name, account.sleeping,
+    account.sessionStatus, account.lastActiveAt, account.email,
+    pinned, info?.kind ?? "",
+  ]);
+  if (sig === lastSheetSig) return;
+  lastSheetSig = sig;
+  $("sheet-title").textContent = account.name;
+  const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
+  const lastActive = account.lastActiveAt
+    ? new Date(account.lastActiveAt * 1000).toLocaleString(undefined, {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : t("neverActive");
+  const detailRow = (label: string, value: string) =>
+    `<div class="sheet-row"><span class="sheet-row-label">${escapeHtml(label)}</span><span class="sheet-row-value">${escapeHtml(value)}</span></div>`;
+  const actionRow = (action: string, label: string, cls = "") =>
+    `<button type="button" class="sheet-action ${cls}" data-sheet="${action}">${escapeHtml(label)}</button>`;
+  $("sheet-body").innerHTML = `
+    <div class="sheet-hero">
+      <span class="avatar avatar-large">${initial}</span>
+      <div class="sheet-hero-main">
+        <strong>${escapeHtml(account.name)}</strong>
+        <span class="account-sub">${escapeHtml(info ? agentStatusLabel(info.kind) : sessionLabel(account))}</span>
+      </div>
+      ${info ? `<span class="radar-dot radar-${info.kind}" title="${escapeHtml(agentStatusLabel(info.kind))}" aria-hidden="true"></span>` : ""}
+    </div>
+    <div class="sheet-group">
+      ${detailRow(t("statusLabel"), sessionLabel(account))}
+      ${info ? detailRow(t("agentStatusLabel"), agentStatusLabel(info.kind)) : ""}
+      ${detailRow(t("lastActiveLabel"), lastActive)}
+      ${detailRow(t("accountEmail"), account.email ?? "—")}
+      ${detailRow(t("pinnedLabel"), pinned ? t("filterPinned") : "—")}
+    </div>
+    <div class="sheet-group">
+      ${actionRow("open", t("openAccount"), "sheet-action-primary")}
+      ${actionRow("pin", pinned ? t("unpinAccount") : t("pinAccount"))}
+      ${actionRow("sleep", account.sleeping ? t("wakeAccount") : t("sleepAccount"))}
+    </div>
+    <div class="sheet-group">
+      ${actionRow("email", t("accountEmail"))}
+      ${actionRow("cookie", t("cookieButton"))}
+      ${actionRow("rename", t("rename"))}
+      ${actionRow("clear", t("clearProfileData"))}
+      ${actionRow("delete", t("delete"), "sheet-action-danger")}
+    </div>`;
+  const fresh = () =>
+    snapshot?.accounts.find((a) => a.id === sheetAccountId) ?? account;
+  const on = (action: string, handler: () => void) => {
+    $("sheet-body")
+      .querySelector(`[data-sheet="${action}"]`)
+      ?.addEventListener("click", handler);
+  };
+  on("open", () => {
+    const target = fresh();
+    closeAccountSheet();
+    void switchToAccount(target);
+  });
+  on("pin", () => void setPinned(fresh(), !isPinned(fresh())));
+  on("sleep", () => void toggleAccountSleeping(fresh()));
+  on("email", () => {
+    const target = fresh();
+    closeAccountSheet();
+    showEmailModal(target);
+  });
+  on("cookie", () => {
+    const target = fresh();
+    closeAccountSheet();
+    showCookieModal(target);
+  });
+  on("rename", () => {
+    const target = fresh();
+    closeAccountSheet();
     showModal({
       title: t("renameAccount"),
-      input: { value: account.name, placeholder: t("accountName") },
+      input: { value: target.name, placeholder: t("accountName") },
       okLabel: t("save"),
       onOk: async (value) => {
         if (!value.trim()) throw t("nameRequired");
         await invoke("rename_account", {
-          accountId: account.id,
+          accountId: target.id,
           name: value.trim(),
         });
       },
     });
   });
-  menu.querySelector('[data-menu="delete"]')?.addEventListener("click", () => {
-    close(true);
+  on("clear", () => {
+    const target = fresh();
+    closeAccountSheet();
     showModal({
-      title: t("deleteAccountTitle"),
-      bodyHtml: `<p>${t("deleteAccountBody", { name: escapeHtml(account.name) })}</p>`,
-      okLabel: t("delete"),
+      title: t("clearDataTitle"),
+      bodyHtml: `<p>${t("clearDataBody", { name: escapeHtml(target.name) })}</p>`,
+      okLabel: t("clearProfileData"),
       onOk: async () => {
-        await invoke("delete_account", { accountId: account.id });
+        await invoke("clear_account_data", { accountId: target.id });
+        toast(t("clearDataDone"));
       },
     });
   });
-  // Keyboard users land inside the menu, not on the next account row.
-  menu.querySelector<HTMLButtonElement>("button")?.focus();
+  on("delete", () => {
+    const target = fresh();
+    closeAccountSheet();
+    showModal({
+      title: t("deleteAccountTitle"),
+      bodyHtml: `<p>${t("deleteAccountBody", { name: escapeHtml(target.name) })}</p>`,
+      okLabel: t("delete"),
+      onOk: async () => {
+        await invoke("delete_account", { accountId: target.id });
+      },
+    });
+  });
+}
+
+function wireAccountHub() {
+  document
+    .querySelectorAll<HTMLButtonElement>(".density-seg")
+    .forEach((button) => {
+      button.addEventListener("click", () => {
+        void setDensity(button.dataset.density as Density);
+      });
+    });
+  $<HTMLInputElement>("account-search").addEventListener("input", (event) => {
+    accountQuery = (event.target as HTMLInputElement).value;
+    $("account-viewport").scrollTop = 0;
+    if (snapshot) renderAccountHub(snapshot);
+  });
+  document
+    .querySelectorAll<HTMLButtonElement>(".filter-seg")
+    .forEach((button) => {
+      button.addEventListener("click", () => {
+        accountFilter = button.dataset.filter as AccountFilter;
+        $("account-viewport").scrollTop = 0;
+        if (snapshot) renderAccountHub(snapshot);
+      });
+    });
+  $<HTMLSelectElement>("account-sort").addEventListener("change", (event) => {
+    accountSort = (event.target as HTMLSelectElement).value as AccountSort;
+    $("account-viewport").scrollTop = 0;
+    if (snapshot) renderAccountHub(snapshot);
+  });
+  $("bulk-sleep").addEventListener("click", () => void bulkSetSleeping(true));
+  $("bulk-wake").addEventListener("click", () => void bulkSetSleeping(false));
+
+  // Virtual window follows the viewport scroll (rAF-throttled).
+  let scrollQueued = false;
+  $("account-viewport").addEventListener(
+    "scroll",
+    () => {
+      if (scrollQueued) return;
+      scrollQueued = true;
+      requestAnimationFrame(() => {
+        scrollQueued = false;
+        renderAccountWindow();
+      });
+    },
+    { passive: true },
+  );
+  new ResizeObserver(() => renderAccountWindow()).observe(
+    $("account-viewport"),
+  );
+  window.addEventListener("resize", () => renderAccountWindow());
+
+  $("decision-bell").addEventListener("click", openInbox);
+  $("inbox-close").addEventListener("click", closeInbox);
+  $("sheet-close").addEventListener("click", closeAccountSheet);
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || modalOpen) return;
+    if (sheetAccountId !== null) closeAccountSheet();
+    else if (inboxOpen) closeInbox();
+  });
 }
 
 function showCookieModal(account: Account) {
@@ -1709,10 +2660,6 @@ function wireEvents() {
   updateSshAuthSegments();
 
   $("tidy-accounts").addEventListener("click", showTidyModal);
-  $("sidebar").addEventListener("scroll", () => closeAccountMenu(), {
-    passive: true,
-  });
-  window.addEventListener("resize", () => closeAccountMenu());
 
   $("add-account").addEventListener("click", () => {
     // Smallest unused "Account N": length+1 reissued numbers after a
@@ -2363,11 +3310,14 @@ const TOUR_STEPS: TourStep[] = [
 ];
 
 // Existing users updating see this once (see whatsnew.ts); new
-// users get the regular tour instead. v0.4.0 is a stability and
-// privacy release, so the steps point at what actually changed.
+// users get the regular tour instead. v0.4.0 adds the compact
+// profile hub, agent radar and decision inbox on top of the
+// stability/privacy audit, so the steps point at all of it.
 const WHATS_NEW_STEPS: TourStep[] = [
   { target: null, titleKey: "whatsNewTitle", bodyKey: "whatsNewBody" },
   { target: "#drawer-toggle", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody" },
+  { target: ".accounts", titleKey: "whatsNewHubTitle", bodyKey: "whatsNewHubBody" },
+  { target: "#decision-bell", titleKey: "whatsNewInboxTitle", bodyKey: "whatsNewInboxBody" },
   {
     target: "#privacy-box",
     titleKey: "whatsNewPrivacyTitle",
@@ -2611,6 +3561,7 @@ async function main() {
     }).catch(() => {});
   });
   wireEvents();
+  wireAccountHub();
   wireDrawer();
   wireOnboarding();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));

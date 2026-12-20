@@ -407,8 +407,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   tourAccountsTitle: { en: "Your accounts", id: "Akun-akunmu" },
   tourAccountsBody: {
-    en: "Add as many Muse accounts as you like. Each one keeps its own separate login — click an account to switch. Switching never changes your IP.",
-    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik akun untuk berpindah. Berpindah akun tidak mengubah IP-mu.",
+    en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, switch Comfortable/Compact rows, and use the … button for the full account sheet.",
+    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, ganti baris Nyaman/Ringkas, dan pakai tombol … untuk lembar akun penuh.",
   },
   tourImportTitle: { en: "Import a VPN profile", id: "Impor profil VPN" },
   tourImportBody: {
@@ -661,8 +661,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   whatsNewSkip: { en: "Skip", id: "Lewati" },
   whatsNewTitle: { en: "What's new in v0.4.0", id: "Yang baru di v0.4.0" },
   whatsNewBody: {
-    en: "v0.4.0 is a stability and privacy release: a full audit, dozens of small bugs fixed before they could bite. This takes 30 seconds — skip any time, it will not show again.",
-    id: "v0.4.0 adalah rilis stabilitas dan privasi: audit menyeluruh, puluhan bug kecil diperbaiki sebelum sempat mengganggu. Ini cuma 30 detik — lewati kapan saja, tidak akan tampil lagi.",
+    en: "v0.4.0 brings a compact profile hub with an agent radar and decision inbox, on top of a full stability and privacy audit. This takes 30 seconds — skip any time, it will not show again.",
+    id: "v0.4.0 membawa hub profil ringkas dengan radar agen dan kotak keputusan, di atas audit stabilitas dan privasi menyeluruh. Ini cuma 30 detik — lewati kapan saja, tidak akan tampil lagi.",
   },
   whatsNewPrivacyTitle: { en: "Privacy, tightened", id: "Privasi diperketat" },
   whatsNewPrivacyBody: {
@@ -682,6 +682,127 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   tourOfferToast: {
     en: "New here? Take the tour in App, backup & lock — or set your app language there.",
     id: "Baru di sini? Lihat panduan di Aplikasi, backup & kunci — atau atur bahasa aplikasi di sana.",
+  },
+  // Compact profile hub + agent radar + decision inbox.
+  // No token/quota numbers anywhere: session + agent status only.
+  chipOn: { en: "On", id: "On" },
+  chipSleeping: { en: "Sleeping", id: "Tidur" },
+  chipSignedIn: { en: "Signed in", id: "Sudah login" },
+  densityLabel: { en: "Row density", id: "Kepadatan baris" },
+  densityComfortable: { en: "Comfortable", id: "Nyaman" },
+  densityCompact: { en: "Compact", id: "Ringkas" },
+  searchAccounts: { en: "Search accounts…", id: "Cari akun…" },
+  accountFilterLabel: { en: "Filter accounts", id: "Saring akun" },
+  filterAll: { en: "All", id: "Semua" },
+  filterOn: { en: "On", id: "On" },
+  filterSleeping: { en: "Sleeping", id: "Tidur" },
+  filterPinned: { en: "Pinned", id: "Pin" },
+  sortLabel: { en: "Sort accounts", id: "Urutkan akun" },
+  sortName: { en: "Name", id: "Nama" },
+  sortRecent: { en: "Last active", id: "Terakhir aktif" },
+  sortPinned: { en: "Pinned first", id: "Pin dulu" },
+  bulkSleep: { en: "Sleep shown", id: "Tidurkan tampil" },
+  bulkWake: { en: "Wake shown", id: "Bangunkan tampil" },
+  bulkSleepDone: { en: "{n} account(s) put to sleep.", id: "{n} akun ditidurkan." },
+  bulkWakeDone: { en: "{n} account(s) woken.", id: "{n} akun dibangunkan." },
+  bulkFailed: {
+    en: "{n} account(s) could not be changed.",
+    id: "{n} akun tidak bisa diubah.",
+  },
+  bulkWakeConfirmTitle: { en: "Wake {n} accounts?", id: "Bangunkan {n} akun?" },
+  bulkWakeConfirmBody: {
+    en: "Each awake account keeps its page in memory, so waking many at once can use a lot of RAM and slow the app down. Sleeping accounts keep their login either way.",
+    id: "Tiap akun yang bangun menyimpan halamannya di memori, jadi membangunkan banyak sekaligus bisa memakai banyak RAM dan memperlambat aplikasi. Akun tidur tetap menyimpan login-nya.",
+  },
+  shownCount: { en: "{shown} of {total} shown", id: "Menampilkan {shown} dari {total}" },
+  noAccountsMatch: {
+    en: "No accounts match this search/filter.",
+    id: "Tidak ada akun yang cocok dengan pencarian/saringan ini.",
+  },
+  azRailLabel: { en: "Jump to letter", id: "Lompat ke huruf" },
+  pinAccount: { en: "Pin to top", id: "Pin ke atas" },
+  unpinAccount: { en: "Unpin", id: "Lepas pin" },
+  pinnedLabel: { en: "Pinned", id: "Terpin" },
+  agentWorking: { en: "Working", id: "Sedang bekerja" },
+  agentDone: { en: "Done", id: "Selesai" },
+  // "Stuck" is an inference from page signals, never a certainty —
+  // the label says so in both languages.
+  agentStuck: { en: "Possibly stuck (guess)", id: "Mungkin macet (dugaan)" },
+  agentWaitingApproval: {
+    en: "Waiting for approval",
+    id: "Menunggu persetujuan",
+  },
+  decisionInbox: { en: "Needs your decision", id: "Perlu keputusanmu" },
+  decisionInboxNote: {
+    en: "Approvals are never executed here. Tap an account to open it and decide there.",
+    id: "Persetujuan tidak pernah dieksekusi di sini. Ketuk akun untuk membukanya dan memutuskan di sana.",
+  },
+  decisionInboxEmpty: {
+    en: "Nothing needs your decision right now.",
+    id: "Tidak ada yang perlu keputusanmu saat ini.",
+  },
+  decisionBellCount: {
+    en: "Needs your decision ({n})",
+    id: "Perlu keputusanmu ({n})",
+  },
+  closeLabel: { en: "Close", id: "Tutup" },
+  accountDetails: { en: "Account", id: "Akun" },
+  statusLabel: { en: "Status", id: "Status" },
+  agentStatusLabel: { en: "Agent", id: "Agen" },
+  lastActiveLabel: { en: "Last active", id: "Terakhir aktif" },
+  neverActive: { en: "Never active yet", id: "Belum pernah aktif" },
+  openAccount: { en: "Open account", id: "Buka akun" },
+  sleepAccount: { en: "Sleep (save RAM)", id: "Tidurkan (hemat RAM)" },
+  wakeAccount: { en: "Wake", id: "Bangunkan" },
+  activityLog: { en: "Activity", id: "Aktivitas" },
+  activityEmpty: {
+    en: "Nothing yet this session.",
+    id: "Belum ada aktivitas sesi ini.",
+  },
+  activitySwitched: { en: "Opened {name}", id: "Membuka {name}" },
+  activitySlept: { en: "Put {name} to sleep", id: "Menidurkan {name}" },
+  activityWoke: { en: "Woke {name}", id: "Membangunkan {name}" },
+  activityBulkSlept: {
+    en: "Put {n} shown account(s) to sleep",
+    id: "Menidurkan {n} akun tampil",
+  },
+  activityBulkWoke: {
+    en: "Woke {n} shown account(s)",
+    id: "Membangunkan {n} akun tampil",
+  },
+  activityPinned: { en: "Pinned {name}", id: "Mem-pin {name}" },
+  activityUnpinned: { en: "Unpinned {name}", id: "Melepas pin {name}" },
+  activityAgent: { en: "{name}: {status}", id: "{name}: {status}" },
+  activityAccountAdded: { en: "Added {name}", id: "Menambah {name}" },
+  activityAccountDeleted: { en: "Deleted an account", id: "Menghapus akun" },
+  activityRouteChange: { en: "Route changed ({detail})", id: "Jalur berubah ({detail})" },
+  activityProfileImport: {
+    en: "Imported a route profile ({detail})",
+    id: "Mengimpor profil jalur ({detail})",
+  },
+  activityUpdateFound: {
+    en: "Update found: v{detail}",
+    id: "Pembaruan ditemukan: v{detail}",
+  },
+  activityDownloadDone: {
+    en: "Download finished ({detail})",
+    id: "Unduhan selesai ({detail})",
+  },
+  whatsNewHubTitle: {
+    en: "Compact profile hub",
+    id: "Hub profil ringkas",
+  },
+  whatsNewHubBody: {
+    en: "Accounts now live in a compact hub: search, filter, sort, pin favourites to the top, sleep or wake everything shown at once, and jump A–Z. Switch between Comfortable and Compact rows — even 50+ accounts stay smooth, and sleeping accounts use no page memory.",
+    id: "Akun sekarang tinggal di hub ringkas: cari, saring, urutkan, pin favorit ke atas, tidurkan atau bangunkan semua yang tampil sekaligus, dan lompat A–Z. Ganti baris Nyaman/Ringkas — 50+ akun tetap mulus, dan akun tidur tidak memakai memori halaman.",
+  },
+  whatsNewInboxTitle: {
+    en: "Radar & decision inbox",
+    id: "Radar & kotak keputusan",
+  },
+  whatsNewInboxBody: {
+    en: "A small dot shows each account's agent state — working, done, possibly stuck (a guess), or waiting for approval. The bell in the top bar counts accounts that need you; tapping one opens that account. Approvals are never executed from the inbox.",
+    id: "Titik kecil menunjukkan keadaan agen tiap akun — sedang bekerja, selesai, mungkin macet (dugaan), atau menunggu persetujuan. Lonceng di bar atas menghitung akun yang membutuhkanmu; ketuk satu untuk membuka akun itu. Persetujuan tidak pernah dieksekusi dari kotak keputusan.",
   },
 };
 

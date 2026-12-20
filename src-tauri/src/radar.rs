@@ -1,0 +1,505 @@
+//! Per-account agent-status radar (idle / working / done / stuck /
+//! waiting-approval / unknown).
+//!
+//! Account pages have zero Tauri IPC, so the status signal rides the
+//! same channel as the account-switch and external-link signals: an
+//! initialization script (installed next to the isolation script on
+//! account webviews only, never on sign-in popups) classifies the
+//! page and navigates to `/__muse-deck-agent/<token>`, which the
+//! Rust navigation handler intercepts and denies — nothing loads.
+//!
+//! The signal carries only a whitelisted status token, never an
+//! account id: Rust binds it to the account whose webview closure
+//! received it, so a page cannot forge another account's status.
+//! Signals are additionally accepted only from muse.ai hosts
+//! (or the loopback smoke-test home) and only for an account that
+//! still exists and is awake.
+//!
+//! Detection is heuristic — muse.ai exposes no status API — so
+//! the shell labels it as an estimate. "Stuck" is derived in Rust:
+//! working with no page change for over 10 minutes. The script
+//! heartbeats once a minute while working, reporting whether the
+//! DOM changed since the previous heartbeat.
+
+use serde::Serialize;
+use std::collections::HashMap;
+use tauri::Url;
+
+/// Path prefix the init script navigates to; intercepted in
+/// `on_navigation` and never actually loaded.
+pub const SIGNAL_PREFIX: &str = "/__muse-deck-agent/";
+
+/// Working with no page change for longer than this is "stuck".
+pub const STUCK_AFTER_SECS: u64 = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentStatus {
+    Idle,
+    Working,
+    Done,
+    Stuck,
+    WaitingApproval,
+    Unknown,
+}
+
+/// One whitelisted token from the page script. `WorkingQuiet` is
+/// the working heartbeat that saw no DOM change; it never moves
+/// the last-change clock, which is what lets stuck be derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSignal {
+    Idle,
+    Working,
+    WorkingQuiet,
+    WaitingApproval,
+    Done,
+}
+
+pub fn is_signal(url: &Url) -> bool {
+    url.path().starts_with(SIGNAL_PREFIX)
+}
+
+/// Parse the signal navigation. Exact token match only: extra path
+/// segments or unknown tokens are refused (the navigation is still
+/// denied by the caller).
+pub fn parse_signal(url: &Url) -> Option<PageSignal> {
+    match url.path().strip_prefix(SIGNAL_PREFIX)? {
+        "idle" => Some(PageSignal::Idle),
+        "working" => Some(PageSignal::Working),
+        "working-quiet" => Some(PageSignal::WorkingQuiet),
+        "waiting-approval" => Some(PageSignal::WaitingApproval),
+        "done" => Some(PageSignal::Done),
+        _ => None,
+    }
+}
+
+/// Only a muse.ai page (or the loopback smoke-test home) may
+/// report status. An identity-provider page inside the account
+/// webview must not be able to fake even its own account's status.
+pub fn signal_host_allowed(url: &Url, test_home_active: bool) -> bool {
+    match url.host_str() {
+        Some(host) if url.scheme() == "https" => host == "muse.ai" || host.ends_with(".muse.ai"),
+        Some("127.0.0.1" | "localhost") => test_home_active && url.scheme() == "http",
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    /// Base status from the page; never Stuck (derived) or Unknown
+    /// (absence of an entry).
+    status: AgentStatus,
+    status_since: u64,
+    /// Last time the page reported change (any signal except a
+    /// quiet heartbeat). The stuck clock runs from here.
+    last_change_at: u64,
+    /// The derived stuck state was already pushed to the shell, so
+    /// the monitor loop does not re-emit every tick.
+    stuck_reported: bool,
+}
+
+impl Entry {
+    fn view(&self, now: u64) -> (AgentStatus, Option<u64>) {
+        if self.status == AgentStatus::Working
+            && now.saturating_sub(self.last_change_at) > STUCK_AFTER_SECS
+        {
+            (
+                AgentStatus::Stuck,
+                Some(self.last_change_at + STUCK_AFTER_SECS),
+            )
+        } else {
+            (self.status, Some(self.status_since))
+        }
+    }
+}
+
+/// Live radar state, memory only: after a restart every account is
+/// unknown until its page reports again, which is the honest state.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    entries: HashMap<String, Entry>,
+}
+
+impl Tracker {
+    /// Apply one page signal for an account Rust already validated.
+    /// Returns true when the shell-visible status changed and a
+    /// fresh snapshot should be emitted.
+    pub fn apply(&mut self, account_id: &str, signal: PageSignal, now: u64) -> bool {
+        let before = self.view(account_id, now);
+        let entry = self.entries.entry(account_id.to_string()).or_insert(Entry {
+            status: AgentStatus::Unknown,
+            status_since: now,
+            last_change_at: now,
+            stuck_reported: false,
+        });
+        let next = match signal {
+            PageSignal::Idle => AgentStatus::Idle,
+            PageSignal::Working | PageSignal::WorkingQuiet => AgentStatus::Working,
+            PageSignal::WaitingApproval => AgentStatus::WaitingApproval,
+            PageSignal::Done => AgentStatus::Done,
+        };
+        if entry.status != next {
+            entry.status = next;
+            entry.status_since = now;
+            entry.last_change_at = now;
+            entry.stuck_reported = false;
+        } else if signal != PageSignal::WorkingQuiet {
+            // Same status, but the page is visibly changing
+            // (streaming heartbeat): the stuck clock restarts and
+            // the working-since time is preserved.
+            entry.last_change_at = now;
+            entry.stuck_reported = false;
+        }
+        self.view(account_id, now) != before
+    }
+
+    /// Shell-visible status for one account at `now`.
+    pub fn view(&self, account_id: &str, now: u64) -> (AgentStatus, Option<u64>) {
+        match self.entries.get(account_id) {
+            Some(entry) => entry.view(now),
+            None => (AgentStatus::Unknown, None),
+        }
+    }
+
+    /// The user opened the account: a "done" badge has been seen,
+    /// so it settles back to idle. Other statuses are untouched.
+    pub fn mark_viewed(&mut self, account_id: &str, now: u64) {
+        if let Some(entry) = self.entries.get_mut(account_id) {
+            if entry.status == AgentStatus::Done {
+                entry.status = AgentStatus::Idle;
+                entry.status_since = now;
+                entry.last_change_at = now;
+            }
+        }
+    }
+
+    /// Forget an account (slept, deleted, reset, backup import):
+    /// a stale working entry must not resurrect as stuck on wake.
+    pub fn forget(&mut self, account_id: &str) {
+        self.entries.remove(account_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// True once per account when it newly crosses into derived
+    /// stuck, so the monitor loop can push a snapshot at that
+    /// moment instead of waiting for an unrelated event.
+    pub fn take_newly_stuck(&mut self, now: u64) -> bool {
+        let mut any = false;
+        for entry in self.entries.values_mut() {
+            if entry.view(now).0 == AgentStatus::Stuck && !entry.stuck_reported {
+                entry.stuck_reported = true;
+                any = true;
+            }
+        }
+        any
+    }
+}
+
+/// Init script for account webviews. Classifies the page every two
+/// seconds:
+/// - waiting-approval: an approve/allow + deny/reject button pair
+///   (English or Indonesian), or an explicit approval phrase in a
+///   dialog/alert region. A lone word in chat history is not
+///   enough — the pair/phrase requirement keeps false positives
+///   down.
+/// - working: a visible Stop button, aria-busy, a progress bar, a
+///   typing/streaming indicator, or a status region announcing
+///   thinking/working. Required on two consecutive scans so a
+///   page-load spinner never reads as agent work.
+/// - done: busy was reported and then vanished on two consecutive
+///   scans (one-scan flicker between tool calls is ignored).
+/// - idle: none of the above and nothing was running.
+///
+/// While working, a heartbeat fires once a minute: `working` when
+/// the DOM mutated since the previous heartbeat, `working-quiet`
+/// when it did not. Only muse.ai pages (or the loopback smoke
+/// home) run the script at all; Rust re-checks the host anyway.
+pub fn init_script() -> &'static str {
+    r#"(function () {
+  var host = location.hostname.toLowerCase();
+  var onMuse = host === 'muse.ai' || host.endsWith('.muse.ai');
+  var onLoopback = host === '127.0.0.1' || host === 'localhost';
+  if (!onMuse && !onLoopback) return;
+  if (window.__museDeckAgentRadar) return;
+  window.__museDeckAgentRadar = true;
+
+  var APPROVE = /^(approve|allow|accept|setujui|izinkan|terima)\b/;
+  var DENY = /^(deny|reject|decline|tolak|batalkan)\b/;
+  var STOP = /^(stop|stop generating|berhenti|hentikan)\b/;
+  var APPROVAL_PHRASE = /(waiting for (your )?approval|needs? your approval|approval required|menunggu persetujuan|perlu persetujuan|membutuhkan persetujuan)/;
+  var BUSY_PHRASE = /^(thinking|working|generating|berpikir|bekerja)\b/;
+
+  var lastSent = null;
+  var wasBusy = false;
+  var pendingWorking = 0;
+  var pendingNone = 0;
+  var lastMutation = Date.now();
+  var lastHeartbeat = 0;
+  var mutationAtHeartbeat = 0;
+
+  try {
+    new MutationObserver(function () { lastMutation = Date.now(); })
+      .observe(document.documentElement, {
+        subtree: true, childList: true, characterData: true
+      });
+  } catch (e) {}
+
+  function visible(el) {
+    if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+    var style = getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' &&
+      Number(style.opacity) !== 0;
+  }
+
+  function label(el) {
+    var raw = (el.getAttribute && (el.getAttribute('aria-label') ||
+      el.getAttribute('title'))) || el.innerText || el.textContent || '';
+    return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  function classify() {
+    var approve = false, deny = false, stop = false;
+    var buttons = document.querySelectorAll('button, [role="button"]');
+    for (var i = 0; i < buttons.length && i < 400; i++) {
+      if (!visible(buttons[i])) continue;
+      var text = label(buttons[i]);
+      if (!text || text.length > 40) continue;
+      if (APPROVE.test(text)) approve = true;
+      if (DENY.test(text)) deny = true;
+      if (STOP.test(text)) stop = true;
+    }
+    if (approve && deny) return 'waiting-approval';
+    var dialogs = document.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"], [role="alert"]');
+    for (var d = 0; d < dialogs.length && d < 20; d++) {
+      if (!visible(dialogs[d])) continue;
+      var body = (dialogs[d].innerText || '').slice(0, 2000).toLowerCase();
+      if (APPROVAL_PHRASE.test(body)) return 'waiting-approval';
+    }
+    if (stop) return 'working';
+    var busy = document.querySelectorAll(
+      '[aria-busy="true"], [role="progressbar"], [data-streaming="true"], ' +
+      '[class*="typing-indicator"], [class*="streaming-indicator"]');
+    for (var b = 0; b < busy.length && b < 50; b++) {
+      if (visible(busy[b])) return 'working';
+    }
+    var statuses = document.querySelectorAll('[role="status"]');
+    for (var s = 0; s < statuses.length && s < 20; s++) {
+      if (visible(statuses[s]) && BUSY_PHRASE.test(label(statuses[s]))) {
+        return 'working';
+      }
+    }
+    return null;
+  }
+
+  function send(token) {
+    if (token === lastSent) return;
+    lastSent = token;
+    if (token === 'working') {
+      lastHeartbeat = Date.now();
+      mutationAtHeartbeat = lastMutation;
+    }
+    location.assign('/__muse-deck-agent/' + token);
+  }
+
+  function scan() {
+    if (document.readyState !== 'complete') return;
+    var raw = null;
+    try { raw = classify(); } catch (e) { return; }
+    if (raw === 'waiting-approval') {
+      pendingWorking = 0; pendingNone = 0; wasBusy = true;
+      send('waiting-approval');
+      return;
+    }
+    if (raw === 'working') {
+      pendingNone = 0;
+      pendingWorking += 1;
+      if (pendingWorking >= 2) {
+        wasBusy = true;
+        send('working');
+        var now = Date.now();
+        if (now - lastHeartbeat >= 60000) {
+          lastHeartbeat = now;
+          var changed = lastMutation > mutationAtHeartbeat;
+          mutationAtHeartbeat = lastMutation;
+          location.assign('/__muse-deck-agent/' +
+            (changed ? 'working' : 'working-quiet'));
+        }
+      }
+      return;
+    }
+    pendingWorking = 0;
+    if (wasBusy) {
+      pendingNone += 1;
+      if (pendingNone >= 2) {
+        wasBusy = false;
+        pendingNone = 0;
+        send('done');
+      }
+      return;
+    }
+    // Nothing running. Stay on 'done' until the next busy period
+    // so the badge survives; Rust clears it when the account is
+    // opened. The first scan reports idle so a fresh page is not
+    // stuck on unknown.
+    if (lastSent === null) send('idle');
+    else if (lastSent !== 'done' && lastSent !== 'idle') send('idle');
+  }
+
+  setInterval(scan, 2000);
+})();"#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn signal_tokens_are_whitelisted() {
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/working")),
+            Some(PageSignal::Working)
+        );
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/working-quiet")),
+            Some(PageSignal::WorkingQuiet)
+        );
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/waiting-approval")),
+            Some(PageSignal::WaitingApproval)
+        );
+        // No account id, no extra segments, no invented tokens: a
+        // page can only ever report its own account's status.
+        for raw in [
+            "https://muse.ai/__muse-deck-agent/working/other-account",
+            "https://muse.ai/__muse-deck-agent/stuck",
+            "https://muse.ai/__muse-deck-agent/",
+            "https://muse.ai/chat/123",
+        ] {
+            assert_eq!(parse_signal(&url(raw)), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn only_muse_hosts_may_report() {
+        assert!(signal_host_allowed(
+            &url("https://muse.ai/__muse-deck-agent/idle"),
+            false
+        ));
+        assert!(signal_host_allowed(
+            &url("https://www.muse.ai/__muse-deck-agent/idle"),
+            false
+        ));
+        for raw in [
+            "https://accounts.google.com/__muse-deck-agent/working",
+            "https://muse.ai.evil.example/__muse-deck-agent/working",
+            "http://muse.ai/__muse-deck-agent/working",
+            "http://127.0.0.1:8080/__muse-deck-agent/working",
+        ] {
+            assert!(!signal_host_allowed(&url(raw), false), "{raw}");
+        }
+        // Loopback only under the smoke-test home.
+        assert!(signal_host_allowed(
+            &url("http://127.0.0.1:8080/__muse-deck-agent/working"),
+            true
+        ));
+    }
+
+    #[test]
+    fn status_transitions_and_since() {
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.view("a1", 100), (AgentStatus::Unknown, None));
+        assert!(tracker.apply("a1", PageSignal::Idle, 100));
+        assert_eq!(tracker.view("a1", 100), (AgentStatus::Idle, Some(100)));
+        // Same status again: no shell-visible change, since kept.
+        assert!(!tracker.apply("a1", PageSignal::Idle, 140));
+        assert_eq!(tracker.view("a1", 140), (AgentStatus::Idle, Some(100)));
+
+        assert!(tracker.apply("a1", PageSignal::Working, 200));
+        assert_eq!(tracker.view("a1", 200), (AgentStatus::Working, Some(200)));
+        // Streaming heartbeat: still working since 200, no emit.
+        assert!(!tracker.apply("a1", PageSignal::Working, 260));
+        assert_eq!(tracker.view("a1", 260), (AgentStatus::Working, Some(200)));
+
+        assert!(tracker.apply("a1", PageSignal::WaitingApproval, 300));
+        assert_eq!(
+            tracker.view("a1", 300),
+            (AgentStatus::WaitingApproval, Some(300))
+        );
+        assert!(tracker.apply("a1", PageSignal::Done, 400));
+        assert_eq!(tracker.view("a1", 400), (AgentStatus::Done, Some(400)));
+        // Opening the account clears the done badge to idle.
+        tracker.mark_viewed("a1", 450);
+        assert_eq!(tracker.view("a1", 450), (AgentStatus::Idle, Some(450)));
+        // Accounts are independent.
+        assert_eq!(tracker.view("a2", 450), (AgentStatus::Unknown, None));
+    }
+
+    #[test]
+    fn stuck_after_ten_quiet_minutes() {
+        let mut tracker = Tracker::default();
+        tracker.apply("a1", PageSignal::Working, 1_000);
+        // Quiet heartbeats do not move the last-change clock.
+        tracker.apply("a1", PageSignal::WorkingQuiet, 1_300);
+        tracker.apply("a1", PageSignal::WorkingQuiet, 1_590);
+        assert_eq!(
+            tracker.view("a1", 1_600).0,
+            AgentStatus::Working,
+            "exactly 10 minutes is not stuck yet"
+        );
+        assert_eq!(tracker.view("a1", 1_601), (AgentStatus::Stuck, Some(1_600)));
+        // The monitor pushes once at the crossing, not every tick.
+        assert!(tracker.take_newly_stuck(1_601));
+        assert!(!tracker.take_newly_stuck(1_700));
+        // Page changes again: back to working, since preserved.
+        assert!(tracker.apply("a1", PageSignal::Working, 1_800));
+        assert_eq!(
+            tracker.view("a1", 1_800),
+            (AgentStatus::Working, Some(1_000))
+        );
+        // A long streaming run with regular change never goes stuck.
+        for t in (2_400..=20_000).step_by(600) {
+            tracker.apply("a1", PageSignal::Working, t);
+            assert_eq!(tracker.view("a1", t + 599).0, AgentStatus::Working);
+        }
+    }
+
+    #[test]
+    fn forget_returns_to_unknown() {
+        let mut tracker = Tracker::default();
+        tracker.apply("a1", PageSignal::Working, 100);
+        tracker.forget("a1");
+        assert_eq!(tracker.view("a1", 100_000), (AgentStatus::Unknown, None));
+    }
+
+    #[test]
+    fn status_serializes_to_contract_strings() {
+        for (status, want) in [
+            (AgentStatus::Idle, "idle"),
+            (AgentStatus::Working, "working"),
+            (AgentStatus::Done, "done"),
+            (AgentStatus::Stuck, "stuck"),
+            (AgentStatus::WaitingApproval, "waiting-approval"),
+            (AgentStatus::Unknown, "unknown"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn script_carries_detection_and_signal() {
+        let script = init_script();
+        assert!(script.contains("/__muse-deck-agent/"));
+        assert!(script.contains("waiting-approval"));
+        assert!(script.contains("working-quiet"));
+        // Host gate inside the script too: auth pages stay silent.
+        assert!(script.contains("muse.ai"));
+    }
+}

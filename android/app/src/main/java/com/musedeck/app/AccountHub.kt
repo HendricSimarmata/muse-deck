@@ -1,0 +1,420 @@
+package com.musedeck.app
+
+/**
+ * Hub akun ultra-compact + radar status agent + decision inbox.
+ *
+ * Modul murni (tanpa Android) supaya semua aturan bisa di-unit-test:
+ * cari/filter/urut daftar akun, ringkasan chip, indeks fast-scroll
+ * A-Z, klasifikasi status agent dari sinyal halaman, dan log
+ * aktivitas ringkas.
+ *
+ * Kejujuran status: radar hanya membaca sinyal boolean dari halaman
+ * akun itu sendiri (tombol Stop tampil, pasangan tombol
+ * Allow/Deny tampil, kotak chat tampil) + panjang teks halaman
+ * sebagai angka (bukan isinya) untuk mendeteksi kemajuan. Tidak
+ * ada isi chat, token, atau kuota yang dibaca/ditampilkan —
+ * tidak ada jalur resmi untuk angka kuota, dan mengarangnya
+ * adalah kebohongan UI. "Diduga macet" memang dugaan: agent
+ * bekerja lama tanpa perubahan halaman sama sekali.
+ *
+ * Persetujuan (approval) TIDAK PERNAH bisa diklik dari hub/inbox:
+ * inbox hanya melompat ke akunnya, keputusan tetap diklik pengguna
+ * sendiri di halaman Muse akun itu.
+ */
+
+/** Kepadatan baris hub: Nyaman (lega) atau Ringkas (padat). */
+enum class HubDensity { COMFORTABLE, COMPACT }
+
+/**
+ * Bawaan hub ultra-compact: Ringkas. Pilihan Nyaman yang sudah
+ * tersimpan eksplisit tetap menang; hanya nilai kosong/rusak
+ * yang jatuh ke bawaan.
+ */
+fun parseHubDensity(raw: String?): HubDensity =
+    HubDensity.entries.firstOrNull { it.name == raw }
+        ?: HubDensity.COMPACT
+
+/** Filter chip hub. NEEDS_DECISION = isi decision inbox. */
+enum class HubFilter {
+    ALL, AWAKE, SLEEPING, PINNED, WORKING, NEEDS_DECISION
+}
+
+/**
+ * Urutan daftar. Akun Pin SELALU di atas pada semua urutan;
+ * urutan terpilih berlaku di dalam kelompok pin dan non-pin.
+ * MANUAL = urutan susunan pengguna (Pindah lebih awal/akhir).
+ */
+enum class HubSort { MANUAL, NAME_ASC, RECENT, STATUS }
+
+fun parseHubSort(raw: String?): HubSort =
+    HubSort.entries.firstOrNull { it.name == raw } ?: HubSort.MANUAL
+
+/** Status agent satu akun, dari sinyal halamannya sendiri. */
+enum class AgentStatus {
+    /** Belum ada bukti halaman (belum dibuka / halaman login). */
+    UNKNOWN,
+
+    /** Kotak chat tampil, agent tidak sedang bekerja. */
+    IDLE,
+
+    /** Tombol Stop tampil: agent sedang bekerja. */
+    WORKING,
+
+    /** Baru selesai dan belum dilihat pengguna. */
+    DONE,
+
+    /** Bekerja lama tanpa perubahan halaman: dugaan, bukan vonis. */
+    STUCK_SUSPECTED,
+
+    /** Halaman menunggu persetujuan pengguna. */
+    WAITING_APPROVAL,
+
+    /** Akun tidur: WebView mati, tidak ada yang dirender. */
+    SLEEPING
+}
+
+/** Butuh keputusan pengguna sekarang (isi decision inbox). */
+fun AgentStatus.needsDecision(): Boolean =
+    this == AgentStatus.WAITING_APPROVAL ||
+        this == AgentStatus.STUCK_SUSPECTED
+
+/** Potret ringan satu akun untuk hub (tanpa WebView, tanpa rahasia). */
+data class HubAccount(
+    val id: String,
+    val name: String,
+    val email: String,
+    val pinned: Boolean,
+    val sleeping: Boolean,
+    val lastActiveMs: Long,
+    val sessionStatus: SessionStatus,
+    val agentStatus: AgentStatus,
+    /** Posisi susunan manual pengguna (indeks di daftar akun). */
+    val manualIndex: Int
+)
+
+/** Angka chip ringkasan hub. Semua dihitung, tidak ada yang dikarang. */
+data class HubSummary(
+    val total: Int,
+    val awake: Int,
+    val sleeping: Int,
+    val pinned: Int,
+    val working: Int,
+    val needsDecision: Int
+)
+
+fun hubSummary(accounts: List<HubAccount>): HubSummary = HubSummary(
+    total = accounts.size,
+    awake = accounts.count { !it.sleeping },
+    sleeping = accounts.count { it.sleeping },
+    pinned = accounts.count { it.pinned },
+    working = accounts.count {
+        it.agentStatus == AgentStatus.WORKING ||
+            it.agentStatus == AgentStatus.STUCK_SUSPECTED
+    },
+    needsDecision = accounts.count { it.agentStatus.needsDecision() }
+)
+
+/** Peringkat urutan STATUS: yang butuh manusia paling atas. */
+private fun statusRank(status: AgentStatus): Int = when (status) {
+    AgentStatus.WAITING_APPROVAL -> 0
+    AgentStatus.STUCK_SUSPECTED -> 1
+    AgentStatus.WORKING -> 2
+    AgentStatus.DONE -> 3
+    AgentStatus.IDLE -> 4
+    AgentStatus.UNKNOWN -> 5
+    AgentStatus.SLEEPING -> 6
+}
+
+/**
+ * Cari (nama/email, tidak peka huruf) + filter chip + urut.
+ * Pin selalu di atas. Hasil stabil: seri dipecah urutan manual
+ * supaya baris tidak melompat-lompat antar render.
+ */
+fun filterHubAccounts(
+    accounts: List<HubAccount>,
+    query: String,
+    filter: HubFilter,
+    sort: HubSort
+): List<HubAccount> {
+    val q = query.trim().lowercase()
+    val visible = accounts.filter { account ->
+        val matchesQuery = q.isEmpty() ||
+            account.name.lowercase().contains(q) ||
+            account.email.lowercase().contains(q)
+        val matchesFilter = when (filter) {
+            HubFilter.ALL -> true
+            HubFilter.AWAKE -> !account.sleeping
+            HubFilter.SLEEPING -> account.sleeping
+            HubFilter.PINNED -> account.pinned
+            HubFilter.WORKING ->
+                account.agentStatus == AgentStatus.WORKING ||
+                    account.agentStatus ==
+                    AgentStatus.STUCK_SUSPECTED
+            HubFilter.NEEDS_DECISION ->
+                account.agentStatus.needsDecision()
+        }
+        matchesQuery && matchesFilter
+    }
+    val withinGroup: Comparator<HubAccount> = when (sort) {
+        HubSort.MANUAL -> compareBy { it.manualIndex }
+        HubSort.NAME_ASC ->
+            compareBy<HubAccount> { it.name.lowercase() }
+                .thenBy { it.manualIndex }
+        HubSort.RECENT ->
+            compareByDescending<HubAccount> { it.lastActiveMs }
+                .thenBy { it.manualIndex }
+        HubSort.STATUS ->
+            compareBy<HubAccount> { statusRank(it.agentStatus) }
+                .thenByDescending { it.lastActiveMs }
+                .thenBy { it.manualIndex }
+    }
+    return visible.sortedWith(
+        compareByDescending<HubAccount> { it.pinned }
+            .then(withinGroup)
+    )
+}
+
+/**
+ * Indeks fast-scroll A-Z untuk daftar yang sedang tampil
+ * (urutan Nama A-Z): pasangan label bagian -> indeks baris
+ * pertama bagian itu. Blok Pin di atas jadi bagian "★" sendiri
+ * supaya huruf sesudahnya tetap urut. Nama non-huruf masuk "#".
+ */
+fun fastScrollSections(
+    visible: List<HubAccount>
+): List<Pair<String, Int>> {
+    val sections = mutableListOf<Pair<String, Int>>()
+    visible.forEachIndexed { index, account ->
+        val label = if (account.pinned) {
+            "★"
+        } else {
+            val first = account.name.trim().firstOrNull()
+                ?.uppercaseChar()
+            if (first != null && first.isLetter()) {
+                first.toString()
+            } else {
+                "#"
+            }
+        }
+        if (sections.none { it.first == label }) {
+            sections.add(label to index)
+        }
+    }
+    return sections
+}
+
+/**
+ * Sinyal halaman akun untuk radar: boolean saja + panjang teks
+ * halaman (angka, bukan isi) sebagai bukti kemajuan/macet.
+ */
+data class AgentSignals(
+    /** Tombol Stop tampil: generasi/agent sedang jalan. */
+    val hasStopButton: Boolean,
+    /** Pasangan Allow/Deny (atau teks menunggu persetujuan). */
+    val hasApprovalPrompt: Boolean,
+    /** Kotak chat tampil: sudah masuk halaman chat. */
+    val hasComposer: Boolean,
+    /** Panjang teks halaman; hanya dibandingkan berubah/tidak. */
+    val pageTextLength: Int
+)
+
+/** Peristiwa transisi status yang layak masuk log + notifikasi. */
+enum class AgentEvent { DONE, WAITING_APPROVAL, STUCK_SUSPECTED }
+
+/** Bekerja tanpa perubahan halaman selama ini = diduga macet. */
+const val STUCK_AFTER_MS = 10L * 60L * 1000L
+
+/**
+ * Mesin status radar per akun. Status DONE bertahan sampai
+ * pengguna membuka akunnya (acknowledgeDone) atau agent bekerja
+ * lagi. Tidur menghapus status: WebView mati tidak boleh
+ * mengklaim agent selesai/macet.
+ */
+class AgentTracker {
+    private class State {
+        var status: AgentStatus = AgentStatus.UNKNOWN
+        var workingSinceMs: Long = 0L
+        var lastProgressMs: Long = 0L
+        var lastTextLength: Int = -1
+        var wasWorkingBeforeWaiting: Boolean = false
+        var stuckReported: Boolean = false
+    }
+
+    private val states = mutableMapOf<String, State>()
+
+    fun statusFor(accountId: String, sleeping: Boolean): AgentStatus =
+        if (sleeping) {
+            AgentStatus.SLEEPING
+        } else {
+            states[accountId]?.status ?: AgentStatus.UNKNOWN
+        }
+
+    /** Akun yang butuh keputusan (decision inbox), urut id stabil. */
+    fun decisionAccountIds(): List<String> =
+        states.entries
+            .filter { it.value.status.needsDecision() }
+            .map { it.key }
+            .sorted()
+
+    /** Pengguna membuka akun: tanda Selesai dianggap sudah dilihat. */
+    fun acknowledgeDone(accountId: String) {
+        val state = states[accountId] ?: return
+        if (state.status == AgentStatus.DONE) {
+            state.status = AgentStatus.IDLE
+        }
+    }
+
+    /** Akun tidur/dihapus: status lama tidak boleh hidup lagi. */
+    fun forget(accountId: String) {
+        states.remove(accountId)
+    }
+
+    /**
+     * Satu probe halaman. Mengembalikan peristiwa transisi bila
+     * status baru layak dicatat/dinotifikasi, selain itu null.
+     * Probe berulang dengan sinyal sama tidak mengulang peristiwa.
+     */
+    fun onProbe(
+        accountId: String,
+        signals: AgentSignals,
+        nowMs: Long
+    ): AgentEvent? {
+        val state = states.getOrPut(accountId) { State() }
+        val previous = state.status
+        return when {
+            signals.hasApprovalPrompt -> {
+                if (previous == AgentStatus.WORKING ||
+                    previous == AgentStatus.STUCK_SUSPECTED
+                ) {
+                    state.wasWorkingBeforeWaiting = true
+                }
+                state.status = AgentStatus.WAITING_APPROVAL
+                if (previous != AgentStatus.WAITING_APPROVAL) {
+                    AgentEvent.WAITING_APPROVAL
+                } else {
+                    null
+                }
+            }
+            signals.hasStopButton -> {
+                val continuing = previous == AgentStatus.WORKING ||
+                    previous == AgentStatus.STUCK_SUSPECTED ||
+                    previous == AgentStatus.WAITING_APPROVAL
+                if (previous == AgentStatus.WAITING_APPROVAL) {
+                    // Baru disetujui pengguna: waktu menunggu
+                    // bukan bukti macet, hitung progres dari sini.
+                    state.lastProgressMs = nowMs
+                    state.lastTextLength = signals.pageTextLength
+                    state.stuckReported = false
+                } else if (!continuing) {
+                    state.workingSinceMs = nowMs
+                    state.lastProgressMs = nowMs
+                    state.lastTextLength = signals.pageTextLength
+                    state.stuckReported = false
+                } else if (signals.pageTextLength !=
+                    state.lastTextLength
+                ) {
+                    // Halaman berubah = ada kemajuan, bukan macet.
+                    state.lastProgressMs = nowMs
+                    state.lastTextLength = signals.pageTextLength
+                    state.stuckReported = false
+                }
+                val stuck = nowMs - state.workingSinceMs >=
+                    STUCK_AFTER_MS &&
+                    nowMs - state.lastProgressMs >= STUCK_AFTER_MS
+                state.status = if (stuck) {
+                    AgentStatus.STUCK_SUSPECTED
+                } else {
+                    AgentStatus.WORKING
+                }
+                if (stuck && !state.stuckReported) {
+                    state.stuckReported = true
+                    AgentEvent.STUCK_SUSPECTED
+                } else {
+                    null
+                }
+            }
+            else -> {
+                val finishedWork = previous == AgentStatus.WORKING ||
+                    previous == AgentStatus.STUCK_SUSPECTED ||
+                    (previous == AgentStatus.WAITING_APPROVAL &&
+                        state.wasWorkingBeforeWaiting)
+                state.wasWorkingBeforeWaiting = false
+                when {
+                    finishedWork && signals.hasComposer -> {
+                        state.status = AgentStatus.DONE
+                        AgentEvent.DONE
+                    }
+                    finishedWork -> {
+                        // Berhenti bekerja tapi kotak chat hilang
+                        // (mis. sesi berakhir): jangan klaim
+                        // selesai, status jujurnya belum diketahui.
+                        state.status = AgentStatus.UNKNOWN
+                        null
+                    }
+                    previous == AgentStatus.DONE -> null
+                    signals.hasComposer -> {
+                        state.status = AgentStatus.IDLE
+                        null
+                    }
+                    else -> {
+                        state.status = AgentStatus.UNKNOWN
+                        null
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Jenis baris log aktivitas hub (tanpa isi chat, tanpa rahasia). */
+enum class ActivityKind {
+    DONE, WAITING_APPROVAL, STUCK_SUSPECTED,
+    SLEPT, WOKEN, BULK_SLEPT, BULK_WOKEN
+}
+
+data class ActivityEntry(
+    val atMs: Long,
+    val accountId: String,
+    /** Nama saat peristiwa terjadi (akun bisa diganti nama). */
+    val accountName: String,
+    val kind: ActivityKind,
+    /** Jumlah akun untuk peristiwa massal; 1 untuk tunggal. */
+    val count: Int = 1
+)
+
+/** Log aktivitas dibatasi: yang lama gugur, bukan menumpuk. */
+const val ACTIVITY_LOG_CAP = 60
+
+fun appendActivity(
+    log: List<ActivityEntry>,
+    entry: ActivityEntry,
+    cap: Int = ACTIVITY_LOG_CAP
+): List<ActivityEntry> = (listOf(entry) + log).take(cap)
+
+/**
+ * Rencana tidur massal: akun yang agent-nya bekerja / menunggu
+ * persetujuan TIDAK ikut ditidurkan (pekerjaan + keputusan
+ * pending tidak boleh dibunuh tombol massal); mereka dilaporkan
+ * sebagai dilewati supaya pengguna tahu persis.
+ */
+data class BulkSleepPlan(
+    val sleepableIds: List<String>,
+    val skippedBusyIds: List<String>
+)
+
+fun bulkSleepPlan(visible: List<HubAccount>): BulkSleepPlan {
+    val awake = visible.filter { !it.sleeping }
+    val busy = awake.filter {
+        it.agentStatus == AgentStatus.WORKING ||
+            it.agentStatus == AgentStatus.STUCK_SUSPECTED ||
+            it.agentStatus == AgentStatus.WAITING_APPROVAL
+    }
+    return BulkSleepPlan(
+        sleepableIds = awake.filter { it !in busy }.map { it.id },
+        skippedBusyIds = busy.map { it.id }
+    )
+}
+
+/** Rencana bangun massal: hanya akun tidur yang sedang tampil. */
+fun bulkWakeIds(visible: List<HubAccount>): List<String> =
+    visible.filter { it.sleeping }.map { it.id }

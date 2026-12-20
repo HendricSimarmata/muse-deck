@@ -1,6 +1,8 @@
 package com.musedeck.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UiLanguageTest {
@@ -130,5 +132,28 @@ class UiLanguageTest {
             "Alasan tidak dikenal.",
             localizeErrorMessage("", UiLanguage.INDONESIAN)
         )
+    }
+
+    @Test
+    fun `yang baru sekali untuk pengguna lama saja`() {
+        // Pengguna lama hasil update, belum pernah melihat.
+        assertTrue(
+            shouldShowWhatsNew(
+                hasExistingData = true,
+                onboardingPending = false,
+                seenVersion = null
+            )
+        )
+        // Sudah dilihat versi ini / lebih baru: tidak lagi.
+        assertFalse(
+            shouldShowWhatsNew(true, false, WHATS_NEW_VERSION)
+        )
+        assertFalse(shouldShowWhatsNew(true, false, "9.9.9"))
+        // Versi lama tersimpan: tampil versi baru.
+        assertTrue(shouldShowWhatsNew(true, false, "0.3.7"))
+        // Pengguna baru: tour pertama saja, bukan yang baru.
+        assertFalse(shouldShowWhatsNew(false, false, null))
+        // Onboarding belum beres: jangan tumpuk tour.
+        assertFalse(shouldShowWhatsNew(true, true, null))
     }
 }

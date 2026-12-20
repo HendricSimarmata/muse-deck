@@ -12,6 +12,7 @@ mod leak;
 mod lock;
 mod media;
 mod memory;
+mod radar;
 mod route;
 mod sshroute;
 mod store;
@@ -148,6 +149,13 @@ struct AppState {
     /// Last prompt emission per (account, host, kind), so a page
     /// retrying in a loop cannot stack permission dialogs.
     media_prompted: Mutex<std::collections::HashMap<(String, String, String), std::time::Instant>>,
+    /// Live per-account agent status from page signals (memory
+    /// only; unknown after restart until pages report again).
+    agent_radar: Mutex<radar::Tracker>,
+    /// Kind of the last route that actually applied, so the
+    /// activity log records route *changes* — not the startup
+    /// restore or same-kind auto-reconnects.
+    last_applied_route_kind: Mutex<Option<&'static str>>,
     /// Identical Windows browser args for every webview, built once
     /// at startup (includes --accept-lang from isolation settings).
     #[cfg(target_os = "windows")]
@@ -174,6 +182,15 @@ struct AccountSnapshot {
     /// the last page seen. Honest session signal; no quota numbers
     /// exist to show (no stable supported source).
     session_status: String,
+    /// Heuristic agent status from page signals: "idle" |
+    /// "working" | "done" | "stuck" | "waiting-approval" |
+    /// "unknown" (sleeping or not yet reported). Stuck is a
+    /// derivation (working, no page change > 10 min), so the
+    /// shell labels the radar as an estimate.
+    agent_status: radar::AgentStatus,
+    /// Unix seconds when the current agent status began; null
+    /// while unknown.
+    status_since: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -216,6 +233,11 @@ struct Snapshot {
     notifications_enabled: bool,
     notification_sound: bool,
     sidebar_open: bool,
+    /// "comfortable" | "compact"
+    density: String,
+    /// Recent app events, oldest first, capped at 200. Machine
+    /// labels only in detail — never names/e-mails/paths/hosts.
+    activity: Vec<store::ActivityEntry>,
 }
 
 /// Effective isolation for the current store state (route + selected
@@ -268,6 +290,10 @@ fn sanitize_loaded_state(state: &mut store::State) {
     if !matches!(state.theme.as_str(), "auto" | "light" | "dark") {
         state.theme = "auto".to_string();
     }
+    if !store::valid_density(&state.density) {
+        state.density = store::default_density();
+    }
+    state.sanitize_activity();
     if !matches!(
         state.hotkey.as_str(),
         "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off"
@@ -333,6 +359,55 @@ fn current_effective_for(store: &Store, account_id: &str) -> isolation::Effectiv
     eff
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Append one activity-log entry and persist it. Best effort: the
+/// in-memory entry still reaches the next snapshot/save if this
+/// write fails. Callers pass machine labels only as detail —
+/// never account names, e-mails, file names/paths, hosts, or IPs.
+fn record_activity(app: &AppHandle, kind: &str, account_id: Option<&str>, detail: &str) {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    if store
+        .state
+        .record_activity(kind, account_id, detail, now_secs())
+    {
+        let _ = store.save_state();
+    }
+}
+
+/// Apply one agent-status signal from an account page. The account
+/// id comes from the webview's own Rust closure — the signal
+/// itself carries no id, so a page cannot report for another
+/// account. Unknown/deleted/sleeping accounts are ignored.
+fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSignal) {
+    let state = app.state::<AppState>();
+    let known_awake = {
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .accounts
+            .iter()
+            .any(|a| a.id == account_id && !a.sleeping)
+    };
+    if !known_awake {
+        return;
+    }
+    let changed = state
+        .agent_radar
+        .lock()
+        .unwrap()
+        .apply(account_id, signal, now_secs());
+    if changed {
+        emit_state(app);
+    }
+}
+
 fn snapshot(app: &AppHandle) -> Snapshot {
     let state = app.state::<AppState>();
     let phase = state.machine.lock().unwrap().phase;
@@ -340,21 +415,34 @@ fn snapshot(app: &AppHandle) -> Snapshot {
     let direct_ip = state.direct_ip.lock().unwrap().clone();
     let message = state.message.lock().unwrap().clone();
     let locked = *state.locked.lock().unwrap();
+    let radar = state.agent_radar.lock().unwrap();
+    let now = now_secs();
     let store = state.store.lock().unwrap();
     Snapshot {
         accounts: store
             .state
             .accounts
             .iter()
-            .map(|account| AccountSnapshot {
-                has_stored_cookie: store.vault_entry_status(&cookie::vault_key(&account.id))
-                    == store::VaultEntryStatus::Ok,
-                session_status: match &account.last_url {
-                    None => "never-opened".to_string(),
-                    Some(url) if looks_like_sign_in_url(url) => "may-need-sign-in".to_string(),
-                    Some(_) => "active".to_string(),
-                },
-                account: account.clone(),
+            .map(|account| {
+                // Sleeping accounts have no page to report: unknown,
+                // whatever the tracker last heard before the sleep.
+                let (agent_status, status_since) = if account.sleeping {
+                    (radar::AgentStatus::Unknown, None)
+                } else {
+                    radar.view(&account.id, now)
+                };
+                AccountSnapshot {
+                    has_stored_cookie: store.vault_entry_status(&cookie::vault_key(&account.id))
+                        == store::VaultEntryStatus::Ok,
+                    session_status: match &account.last_url {
+                        None => "never-opened".to_string(),
+                        Some(url) if looks_like_sign_in_url(url) => "may-need-sign-in".to_string(),
+                        Some(_) => "active".to_string(),
+                    },
+                    agent_status,
+                    status_since,
+                    account: account.clone(),
+                }
             })
             .collect(),
         active_account_id: store.state.active_account_id.clone(),
@@ -401,6 +489,8 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         notifications_enabled: store.state.notifications_enabled,
         notification_sound: store.state.notification_sound,
         sidebar_open: store.state.sidebar_open,
+        density: store.state.density.clone(),
+        activity: store.state.activity.clone(),
     }
 }
 
@@ -712,7 +802,11 @@ fn handle_permission_request(
 /// segment — Muse's CDN URLs end in `/download`, which used to turn
 /// every image and video into `download.bin`. On finish, the file is
 /// renamed to match its actual contents (see `download::finalize`).
-fn handle_download_event(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
+fn handle_download_event(
+    app: &AppHandle,
+    event: DownloadEvent<'_>,
+    account_id: Option<&str>,
+) -> bool {
     match event {
         DownloadEvent::Requested { url, destination } => {
             let custom = {
@@ -751,6 +845,19 @@ fn handle_download_event(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
             match (success, path) {
                 (true, Some(path)) => {
                     let final_path = download::finalize(&path);
+                    // Activity detail is the extension only: file
+                    // names can carry chat titles and stay out.
+                    let extension = final_path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .filter(|e| {
+                            !e.is_empty()
+                                && e.len() <= 10
+                                && e.chars().all(|c| c.is_ascii_alphanumeric())
+                        })
+                        .unwrap_or_default();
+                    record_activity(app, "download-done", account_id, &extension);
+                    emit_state(app);
                     toast(app, &format!("Downloaded to {}", final_path.display()));
                     notify(
                         app,
@@ -800,6 +907,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .unwrap_or_else(|| Url::parse(&home_url()).unwrap());
 
     let account_id = account.id.clone();
+    let nav_account_id = account.id.clone();
     let app_nav = app.clone();
     let app_popup = app.clone();
     let app_download = app.clone();
@@ -810,14 +918,15 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         let store = state.store.lock().unwrap();
         (
             format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 isolation::init_script(&current_effective_for(&store, &account.id)),
                 autofill::init_script(
                     account.email.as_deref(),
                     account.email_autofill,
                     test_home_active(),
                 ),
-                extlink::init_script()
+                extlink::init_script(),
+                radar::init_script()
             ),
             store.state.zoom,
         )
@@ -827,6 +936,20 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .initialization_script(init_script)
         .zoom_hotkeys_enabled(true)
         .on_navigation(move |url| {
+            // Agent-status signal from the radar init script. The
+            // token is whitelisted and the account id comes from
+            // this closure, never from the page, so one account's
+            // page cannot forge another account's status. Only
+            // muse.ai hosts may report; the navigation is always
+            // denied and nothing loads.
+            if radar::is_signal(url) {
+                if radar::signal_host_allowed(url, test_home_active()) {
+                    if let Some(signal) = radar::parse_signal(url) {
+                        apply_agent_signal(&app_nav, &nav_account_id, signal);
+                    }
+                }
+                return false;
+            }
             // External-link signal from the init script: open in the
             // system browser, never navigate the account page away.
             if extlink::is_signal(url) {
@@ -946,6 +1069,9 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             .initialization_script(popup_init)
             .window_features(features)
             .on_navigation(move |url| {
+                if radar::is_signal(url) {
+                    return false;
+                }
                 if extlink::is_signal(url) {
                     if let Some(target) = extlink::parse_signal(url) {
                         if let Ok(parsed) = Url::parse(&target) {
@@ -999,8 +1125,9 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             // Downloads from the popup follow the same naming policy
             // as account views instead of the engine default.
             let app_popup_download = app_popup.clone();
+            let popup_download_account = popup_account.id.clone();
             window_builder = window_builder.on_download(move |_webview, event| {
-                handle_download_event(&app_popup_download, event)
+                handle_download_event(&app_popup_download, event, Some(&popup_download_account))
             });
             let app_popup_permission = app_popup.clone();
             let popup_permission_account = popup_account.id.clone();
@@ -1021,7 +1148,12 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 Err(_) => NewWindowResponse::Deny,
             }
         })
-        .on_download(move |_webview, event| handle_download_event(&app_download, event))
+        .on_download({
+            let download_account = account.id.clone();
+            move |_webview, event| {
+                handle_download_event(&app_download, event, Some(&download_account))
+            }
+        })
         .on_permission_request({
             let app_permission = app.clone();
             let account_permission = account.id.clone();
@@ -1768,6 +1900,20 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
             }
             match ensure_account_webviews(app) {
                 Ok(existing_labels) => {
+                    // Activity: a route change that actually
+                    // applied. The startup restore (no previous
+                    // kind) and same-kind reconnects are not
+                    // changes; detail is the kind label only.
+                    {
+                        let kind = pref.kind_label();
+                        let mut last = state.last_applied_route_kind.lock().unwrap();
+                        let changed = last.is_some_and(|prev| prev != kind);
+                        *last = Some(kind);
+                        drop(last);
+                        if changed {
+                            record_activity(app, "route-change", None, kind);
+                        }
+                    }
                     show_active_account_webview(app);
                     // The selected profile decides what Auto isolation
                     // presents (e.g. Asia/Tokyo on a Tokyo VPN). Push
@@ -1948,6 +2094,7 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
             email_autofill: true,
             last_active_at: None,
             sleeping: false,
+            pinned: false,
         };
         store.state.accounts.push(account.clone());
         store.state.active_account_id = Some(account.id.clone());
@@ -1980,6 +2127,7 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
             &format!("Account added, but its page could not open yet: {e}"),
         ),
     }
+    record_activity(&app, "account-added", Some(&account.id), "");
     emit_state(&app);
     Ok(snapshot(&app))
 }
@@ -1989,12 +2137,19 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
     if *app.state::<AppState>().locked.lock().unwrap() {
         return Err("Muse Deck is locked.".to_string());
     }
-    let accounts = {
+    let (accounts, was_sleeping) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if !store.state.accounts.iter().any(|a| a.id == account_id) {
             return Err("That account no longer exists.".to_string());
         }
+        let was_sleeping = store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.sleeping)
+            .unwrap_or(false);
         store.state.active_account_id = Some(account_id.clone());
         if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
             account.sleeping = false; // switching to it wakes it
@@ -2006,12 +2161,26 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             );
         }
         store.save_state()?;
-        store.state.accounts.clone()
+        (store.state.accounts.clone(), was_sleeping)
     };
     // The permanent webview should already exist; create it if an
     // earlier attempt failed, so switching doubles as a retry.
     if let Some(account) = accounts.iter().find(|a| a.id == account_id) {
         create_account_webview(&app, account)?;
+    }
+    {
+        // Opening the account clears its done badge; waking starts
+        // from unknown until the fresh page reports.
+        let state = app.state::<AppState>();
+        let mut radar = state.agent_radar.lock().unwrap();
+        if was_sleeping {
+            radar.forget(&account_id);
+        } else {
+            radar.mark_viewed(&account_id, now_secs());
+        }
+    }
+    if was_sleeping {
+        record_activity(&app, "account-wake", Some(&account_id), "");
     }
     show_active_account_webview(&app);
     emit_state(&app);
@@ -2051,6 +2220,12 @@ async fn set_account_sleeping(
         (account, next_active)
     };
     if sleeping {
+        app.state::<AppState>()
+            .agent_radar
+            .lock()
+            .unwrap()
+            .forget(&account_id);
+        record_activity(&app, "account-sleep", Some(&account_id), "");
         if let Some(webview) = app.get_webview(&account_label(&account_id)) {
             let _ = webview.close();
         }
@@ -2118,6 +2293,12 @@ async fn clean_up(app: AppHandle) -> Result<CleanupReport, String> {
         slept
     };
     for id in &slept_ids {
+        app.state::<AppState>()
+            .agent_radar
+            .lock()
+            .unwrap()
+            .forget(id);
+        record_activity(&app, "account-sleep", Some(id), "");
         if let Some(webview) = app.get_webview(&account_label(id)) {
             let _ = webview.close();
         }
@@ -2216,6 +2397,12 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         let _ = std::fs::remove_dir_all(dir);
     }
     close_auth_popups(&app);
+    app.state::<AppState>()
+        .agent_radar
+        .lock()
+        .unwrap()
+        .forget(&account_id);
+    record_activity(&app, "account-deleted", Some(&account_id), "");
     if let Some(next) = next_active {
         let sleeping = {
             let state = app.state::<AppState>();
@@ -2351,6 +2538,7 @@ fn import_profile_inner(
         store.state.selected_profile_id = Some(profile_id);
         store.save_state()?;
     }
+    record_activity(app, "profile-import", None, "wireguard");
     if !summary.full_tunnel {
         toast(
             app,
@@ -2578,6 +2766,7 @@ async fn import_alt_link(app: AppHandle, name: String, link: String) -> Result<S
         });
         store.save_state()?;
     }
+    record_activity(&app, "profile-import", None, &parsed.protocol);
     emit_state(&app);
     Ok(snapshot(&app))
 }
@@ -2675,6 +2864,7 @@ async fn save_ssh_profile(app: AppHandle, input: SshProfileInput) -> Result<Snap
         });
         store.save_state()?;
     }
+    record_activity(&app, "profile-import", None, "ssh");
     emit_state(&app);
     Ok(snapshot(&app))
 }
@@ -3169,6 +3359,35 @@ async fn set_sidebar_open(app: AppHandle, open: bool) -> Result<Snapshot, String
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     store.state.sidebar_open = open;
+    store.save_state()?;
+    drop(store);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Pin/unpin one account (pinned accounts sort first in the
+/// shell; stored order is untouched).
+#[tauri::command]
+async fn set_account_pinned(
+    app: AppHandle,
+    account_id: String,
+    pinned: bool,
+) -> Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    store.state.set_account_pinned(&account_id, pinned)?;
+    store.save_state()?;
+    drop(store);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Shell layout density: "comfortable" | "compact" only.
+#[tauri::command]
+async fn set_density(app: AppHandle, density: String) -> Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    store.state.set_density(&density)?;
     store.save_state()?;
     drop(store);
     emit_state(&app);
@@ -3744,12 +3963,14 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
             email_autofill: true,
             last_active_at: None,
             sleeping: false,
+            pinned: false,
         };
         store.state.active_account_id = Some(account.id.clone());
         store.state.accounts.push(account);
         store.save_state()?;
     }
     *app.state::<AppState>().locked.lock().unwrap() = false;
+    app.state::<AppState>().agent_radar.lock().unwrap().clear();
     close_auth_popups(&app);
     // Reset state carries the default hotkey; re-register so the
     // pre-reset shortcut does not keep working until restart.
@@ -3827,6 +4048,24 @@ async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::Upd
             if let Some(info) = &info {
                 if !update::should_offer(&info.latest_version, skipped.as_deref(), manual) {
                     return Ok(None);
+                }
+                // Log each found version once, not on every
+                // startup check. Detail is the version only.
+                let already_logged = {
+                    let state = app.state::<AppState>();
+                    let store = state.store.lock().unwrap();
+                    store
+                        .state
+                        .activity
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.kind == "update-found")
+                        .map(|entry| entry.detail == info.latest_version)
+                        .unwrap_or(false)
+                };
+                if !already_logged {
+                    record_activity(&app, "update-found", None, &info.latest_version);
+                    emit_state(&app);
                 }
             }
             Ok(info)
@@ -4085,6 +4324,7 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
                 email_autofill: true,
                 last_active_at: None,
                 sleeping: false,
+                pinned: false,
             };
             store.state.active_account_id = Some(account.id.clone());
             store.state.accounts.push(account);
@@ -4095,6 +4335,7 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
         store.replace_vault_entries(&payload.vault_entries)?;
         store.save_state()?;
     }
+    app.state::<AppState>().agent_radar.lock().unwrap().clear();
     // Close webviews of accounts that no longer exist, create the rest.
     let new_ids: Vec<String> = {
         let state = app.state::<AppState>();
@@ -4285,6 +4526,17 @@ fn monitor_loop(app: AppHandle) {
                 clear_page_caches(&app);
             }
             let state = app.state::<AppState>();
+            // Radar: derived stuck appears with time alone, so push
+            // a snapshot at the crossing instead of waiting for an
+            // unrelated event.
+            if state
+                .agent_radar
+                .lock()
+                .unwrap()
+                .take_newly_stuck(now_secs())
+            {
+                emit_state(&app);
+            }
             // Auto-lock after idle minutes (shell activity, account
             // page traffic through the forwarder, or URL changes all
             // count as activity via last_activity/forwarder stamps).
@@ -4614,6 +4866,7 @@ pub fn run() {
                     email_autofill: true,
                     last_active_at: None,
                     sleeping: false,
+                    pinned: false,
                 };
                 store.state.active_account_id = Some(account.id.clone());
                 store.state.accounts.push(account);
@@ -4672,6 +4925,8 @@ pub fn run() {
                 last_activity: Mutex::new(std::time::Instant::now()),
                 media_once: Mutex::new(std::collections::HashMap::new()),
                 media_prompted: Mutex::new(std::collections::HashMap::new()),
+                agent_radar: Mutex::new(radar::Tracker::default()),
+                last_applied_route_kind: Mutex::new(None),
                 #[cfg(target_os = "windows")]
                 browser_args: browser_args.clone(),
             });
@@ -4861,6 +5116,8 @@ pub fn run() {
             set_theme,
             set_ui_language,
             set_sidebar_open,
+            set_account_pinned,
+            set_density,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,

@@ -61,6 +61,11 @@ pub struct Account {
     /// Persisted so a restart does not wake everything at once.
     #[serde(default)]
     pub sleeping: bool,
+    /// Pinned accounts stay at the top of the sidebar (the shell
+    /// orders pinned first; the stored order itself is untouched).
+    /// Absent in older state files: unpinned.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Metadata for an optional alternative-route profile (VLESS/VMess
@@ -193,6 +198,119 @@ pub struct State {
     /// preference is what a wide window returns to.
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
+    /// Shell layout density: "comfortable" | "compact". Absent in
+    /// older state files: compact (the ultra-compact hub default).
+    /// An explicitly saved choice is never overwritten.
+    #[serde(default = "default_density")]
+    pub density: String,
+    /// Recent app events, oldest first, capped at ACTIVITY_CAP.
+    /// Details are machine labels only (route kind, profile kind,
+    /// update version, file extension) — never account names,
+    /// e-mails, file names/paths, hosts, IPs, or chat content.
+    #[serde(default)]
+    pub activity: Vec<ActivityEntry>,
+}
+
+/// One activity-log entry. `ts` is unix seconds; `account_id` is
+/// the account the event belongs to (kept after deletion so the
+/// log stays truthful) or None for app-wide events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityEntry {
+    pub ts: u64,
+    pub kind: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+pub const ACTIVITY_CAP: usize = 200;
+
+/// The only activity kinds that may be recorded or loaded. A
+/// whitelist keeps hand-edited/backup state from smuggling
+/// arbitrary strings into the shell's activity view.
+pub const ACTIVITY_KINDS: &[&str] = &[
+    "account-added",
+    "account-deleted",
+    "account-sleep",
+    "account-wake",
+    "route-change",
+    "profile-import",
+    "update-found",
+    "download-done",
+];
+
+pub fn valid_density(value: &str) -> bool {
+    matches!(value, "comfortable" | "compact")
+}
+
+impl State {
+    pub fn set_density(&mut self, density: &str) -> Result<(), String> {
+        if !valid_density(density) {
+            return Err("Density must be \"comfortable\" or \"compact\".".to_string());
+        }
+        self.density = density.to_string();
+        Ok(())
+    }
+
+    pub fn set_account_pinned(&mut self, account_id: &str, pinned: bool) -> Result<(), String> {
+        let Some(account) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return Err("That account no longer exists.".to_string());
+        };
+        account.pinned = pinned;
+        Ok(())
+    }
+
+    /// Append one event, dropping the oldest beyond the cap.
+    /// Returns false (and records nothing) for a kind outside the
+    /// whitelist. Detail is truncated and stripped of control
+    /// characters as a backstop; callers only pass machine labels.
+    pub fn record_activity(
+        &mut self,
+        kind: &str,
+        account_id: Option<&str>,
+        detail: &str,
+        ts: u64,
+    ) -> bool {
+        if !ACTIVITY_KINDS.contains(&kind) {
+            return false;
+        }
+        self.activity.push(ActivityEntry {
+            ts,
+            kind: kind.to_string(),
+            account_id: account_id.map(str::to_string),
+            detail: sanitize_activity_detail(detail),
+        });
+        self.trim_activity();
+        true
+    }
+
+    /// Repair activity loaded from disk or a backup: known kinds
+    /// only, clean details, newest ACTIVITY_CAP entries kept.
+    pub fn sanitize_activity(&mut self) {
+        self.activity
+            .retain(|entry| ACTIVITY_KINDS.contains(&entry.kind.as_str()));
+        for entry in &mut self.activity {
+            entry.detail = sanitize_activity_detail(&entry.detail);
+        }
+        self.trim_activity();
+    }
+
+    fn trim_activity(&mut self) {
+        if self.activity.len() > ACTIVITY_CAP {
+            let excess = self.activity.len() - ACTIVITY_CAP;
+            self.activity.drain(..excess);
+        }
+    }
+}
+
+fn sanitize_activity_detail(detail: &str) -> String {
+    detail
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect()
 }
 
 fn default_true() -> bool {
@@ -205,6 +323,14 @@ fn default_hotkey() -> String {
 
 fn default_zoom() -> f64 {
     1.0
+}
+
+/// The one density default (compact hub). Repair paths in lib.rs
+/// and backup.rs call this instead of hard-coding a value, so the
+/// default cannot drift between fresh state, damaged state, and
+/// imported backups.
+pub fn default_density() -> String {
+    "compact".to_string()
 }
 
 impl Default for State {
@@ -235,6 +361,8 @@ impl Default for State {
             notifications_enabled: true,
             notification_sound: true,
             sidebar_open: true,
+            density: default_density(),
+            activity: Vec::new(),
         }
     }
 }
@@ -1094,12 +1222,108 @@ mod tests {
             email_autofill: true,
             last_active_at: None,
             sleeping: false,
+            pinned: false,
         });
         state.route = RoutePref::Vpn;
         let text = serde_json::to_string(&state).unwrap();
         let back: State = serde_json::from_str(&text).unwrap();
         assert_eq!(back.accounts[0].name, "Work");
         assert_eq!(back.route, RoutePref::Vpn);
+    }
+
+    fn account(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            name: id.into(),
+            profile_id: uuid::Uuid::new_v4().to_string(),
+            last_url: None,
+            email: None,
+            email_autofill: true,
+            last_active_at: None,
+            sleeping: false,
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn pin_and_density_defaults_and_validation() {
+        // State written before pinned/density/activity existed.
+        let mut state: State = serde_json::from_str(
+            r#"{"accounts":[{"id":"a1","name":"Work","profileId":"11111111-1111-4111-8111-111111111111","lastUrl":null}]}"#,
+        )
+        .unwrap();
+        assert!(!state.accounts[0].pinned);
+        // No saved choice yet: the ultra-compact hub is the default.
+        assert_eq!(state.density, "compact");
+        assert_eq!(State::default().density, "compact");
+        assert!(state.activity.is_empty());
+
+        // An explicitly saved Comfortable choice is never
+        // overwritten by the compact default.
+        let saved: State =
+            serde_json::from_str(r#"{"accounts":[],"density":"comfortable"}"#).unwrap();
+        assert_eq!(saved.density, "comfortable");
+
+        state.set_account_pinned("a1", true).unwrap();
+        assert!(state.accounts[0].pinned);
+        state.set_account_pinned("a1", false).unwrap();
+        assert!(!state.accounts[0].pinned);
+        assert!(state.set_account_pinned("missing", true).is_err());
+
+        state.set_density("compact").unwrap();
+        assert_eq!(state.density, "compact");
+        state.set_density("comfortable").unwrap();
+        assert!(state.set_density("roomy").is_err());
+        assert_eq!(state.density, "comfortable", "rejected value not stored");
+
+        // Both survive a serialize roundtrip (restart persistence).
+        state.set_account_pinned("a1", true).unwrap();
+        state.set_density("compact").unwrap();
+        let back: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(back.accounts[0].pinned);
+        assert_eq!(back.density, "compact");
+    }
+
+    #[test]
+    fn activity_cap_whitelist_and_sanitize() {
+        let mut state = State::default();
+        state.accounts.push(account("a1"));
+        assert!(state.record_activity("account-added", Some("a1"), "", 100));
+        // Unknown kinds record nothing.
+        assert!(!state.record_activity("chat-message", Some("a1"), "secret text", 101));
+        assert_eq!(state.activity.len(), 1);
+        assert_eq!(state.activity[0].kind, "account-added");
+        assert_eq!(state.activity[0].account_id.as_deref(), Some("a1"));
+        assert_eq!(state.activity[0].ts, 100);
+        // Snapshot contract keys are camelCase like the rest.
+        let json = serde_json::to_value(&state.activity[0]).unwrap();
+        assert_eq!(json["accountId"], "a1");
+        assert_eq!(json["kind"], "account-added");
+        assert!(json.get("account_id").is_none());
+
+        // Cap: oldest dropped, newest kept, order chronological.
+        for ts in 0..(ACTIVITY_CAP as u64 + 50) {
+            assert!(state.record_activity("route-change", None, "vpn", ts));
+        }
+        assert_eq!(state.activity.len(), ACTIVITY_CAP);
+        assert_eq!(state.activity.first().unwrap().ts, 50);
+        assert_eq!(state.activity.last().unwrap().ts, ACTIVITY_CAP as u64 + 49);
+
+        // Loaded/backup activity is repaired: unknown kinds out,
+        // control characters stripped, detail truncated, capped.
+        let mut loaded: State = serde_json::from_str(
+            r#"{"activity":[
+                {"ts":1,"kind":"evil","accountId":null,"detail":"x"},
+                {"ts":2,"kind":"download-done","accountId":"gone","detail":"png"}
+            ]}"#,
+        )
+        .unwrap();
+        loaded.activity[1].detail = format!("a\u{7}{}", "b".repeat(300));
+        loaded.sanitize_activity();
+        assert_eq!(loaded.activity.len(), 1);
+        assert_eq!(loaded.activity[0].kind, "download-done");
+        assert_eq!(loaded.activity[0].detail.len(), 120);
+        assert!(!loaded.activity[0].detail.contains('\u{7}'));
     }
 
     #[test]

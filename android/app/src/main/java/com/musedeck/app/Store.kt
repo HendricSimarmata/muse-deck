@@ -24,7 +24,9 @@ data class Account(
     var lastActiveMs: Long = 0L,
     var sessionStatus: SessionStatus = SessionStatus.NOT_OPENED,
     /** WebView dimatikan hemat RAM; sesi profil tetap tersimpan. */
-    var sleeping: Boolean = false
+    var sleeping: Boolean = false,
+    /** Pin: selalu di atas daftar hub akun. */
+    var pinned: Boolean = false
 )
 
 /** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
@@ -68,7 +70,9 @@ class Store(context: Context) {
                         SessionStatus.entries.firstOrNull {
                             it.name == o.optString("sessionStatus", "")
                         } ?: SessionStatus.NOT_OPENED,
-                        o.optBoolean("sleeping", false)
+                        o.optBoolean("sleeping", false),
+                        // Data lama tanpa field pin = belum di-pin.
+                        o.optBoolean("pinned", false)
                     )
                 )
             }
@@ -90,6 +94,7 @@ class Store(context: Context) {
                     .put("lastActiveMs", a.lastActiveMs)
                     .put("sessionStatus", a.sessionStatus.name)
                     .put("sleeping", a.sleeping)
+                    .put("pinned", a.pinned)
             )
         }
         prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
@@ -425,6 +430,78 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY_SOUND, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_SOUND, value).apply()
 
+    /**
+     * Notifikasi radar agent: selesai / diduga macet / menunggu
+     * persetujuan. Bawaan menyala (tetap butuh izin notifikasi
+     * Android); ketuk notifikasi hanya membuka akunnya —
+     * persetujuan tidak pernah bisa diklik dari notifikasi.
+     */
+    var notifyAgentEvents: Boolean
+        get() = prefs.getBoolean(KEY_NOTIFY_AGENT, true)
+        set(value) = prefs.edit().putBoolean(KEY_NOTIFY_AGENT, value).apply()
+
+    // ---------- hub akun + tour "Yang baru" ----------
+    /** Kepadatan baris hub (Nyaman/Ringkas), awet restart. */
+    var hubDensityRaw: String?
+        get() = prefs.getString(KEY_HUB_DENSITY, null)
+        set(value) = prefs.edit().putString(KEY_HUB_DENSITY, value).apply()
+
+    /** Urutan daftar hub terpilih, awet restart. */
+    var hubSortRaw: String?
+        get() = prefs.getString(KEY_HUB_SORT, null)
+        set(value) = prefs.edit().putString(KEY_HUB_SORT, value).apply()
+
+    /** Versi tour "Yang baru" yang sudah dilihat/dilewati. */
+    var whatsNewSeenVersion: String?
+        get() = prefs.getString(KEY_WHATS_NEW_SEEN, null)
+        set(value) {
+            prefs.edit().putString(KEY_WHATS_NEW_SEEN, value).commit()
+        }
+
+    /**
+     * Log aktivitas hub (maks [ACTIVITY_LOG_CAP]): nama akun +
+     * jenis peristiwa + waktu saja. Tanpa isi chat/URL/rahasia.
+     */
+    fun activityLog(): List<ActivityEntry> {
+        val raw = prefs.getString(KEY_ACTIVITY_LOG, null)
+            ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val kind = ActivityKind.entries.firstOrNull {
+                    it.name == o.optString("kind", "")
+                } ?: return@mapNotNull null
+                val name = o.optString("name")
+                if (name.isEmpty()) return@mapNotNull null
+                ActivityEntry(
+                    atMs = o.optLong("at"),
+                    accountId = o.optString("id"),
+                    accountName = name,
+                    kind = kind,
+                    count = o.optInt("count", 1).coerceAtLeast(1)
+                )
+            }.take(ACTIVITY_LOG_CAP)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveActivityLog(log: List<ActivityEntry>) {
+        val arr = JSONArray()
+        for (entry in log.take(ACTIVITY_LOG_CAP)) {
+            arr.put(
+                JSONObject()
+                    .put("at", entry.atMs)
+                    .put("id", entry.accountId)
+                    .put("name", entry.accountName)
+                    .put("kind", entry.kind.name)
+                    .put("count", entry.count)
+            )
+        }
+        prefs.edit().putString(KEY_ACTIVITY_LOG, arr.toString()).apply()
+    }
+
     // ---------- keadaan VPN terakhir (untuk startup fail-closed) ----------
     var vpnDesiredOn: Boolean
         get() = prefs.getBoolean(KEY_VPN_DESIRED, false)
@@ -475,6 +552,11 @@ class Store(context: Context) {
         private const val KEY_NOTIFY_VPN = "notifyVpnEvents"
         private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
         private const val KEY_NOTIFY_SOUND = "notifySound"
+        private const val KEY_NOTIFY_AGENT = "notifyAgentEvents"
+        private const val KEY_HUB_DENSITY = "hubDensity"
+        private const val KEY_HUB_SORT = "hubSort"
+        private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
+        private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
     }
 }

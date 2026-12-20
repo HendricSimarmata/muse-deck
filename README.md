@@ -101,28 +101,50 @@ appear. What you *can* do is verify you got the real file:
    loading on your real IP — the app reconnects by itself or
    tells you plainly what happened.
 
-Each account row is small on purpose: avatar, name, a status
-line (**Signed in / Not signed in**), a green **On/Off** switch
-(**On** = awake, **Off** = sleeping to save RAM, login kept),
-and a **…** menu (E-mail autofill, Cookie, Rename, Delete).
+Accounts live in an ultra-compact hub: search, filter chips
+(All / Awake / Sleeping / Pinned / Working / Needs decision),
+sort, pin favourites to the top, and sleep/wake everything
+shown at once. Each row is small on purpose: a radar dot,
+avatar, name, a status line (**Signed in / Not signed in**), a
+green **On/Off** switch (**On** = awake, **Off** = sleeping to
+save RAM, login kept), and a **…** menu (pin, e-mail autofill,
+cookie, rename, delete). Rows are **Compact by default**; the
+**Comfortable/Compact** toggle is remembered, and a saved
+choice is never overwritten. The radar dot is the agent state
+from that account's own page — working, done and unseen,
+waiting for your approval, or *possibly stuck* (a suspicion
+after long work with no page change, not a verdict). The 🔔
+decision inbox collects accounts that need you and jumps to
+them; approvals are never executed from the inbox, only on
+the Muse account page itself. No token/quota numbers are
+shown — there is no official source for them.
 
 On **Android** the main screen is deliberately clean: a slim
-top bar (the **☰** menu button, the active account's name, and
-a short VPN status), the Muse page filling the rest, and a
-small bottom bar (back / forward / Reload / Home). Tap **☰**
-(or swipe from the left edge) to open the side menu: the
-account list with **+ Add account**, **Internet route**
-(status, IP, the VPN switch, import .conf, VPN profiles), and
-**Settings** (privacy, leak test, language, updates,
-diagnostics, downloads, notifications, replay the tour)
-as full-text rows that never get cut off. Tap outside the menu
-or press Back to close it. The first-run tour points at these
-real buttons step by step.
+top bar (the **☰** menu button, the active account's name, the
+🔔 decision bell, and a short VPN status), the Muse page
+filling the rest, and a small bottom bar (back / forward /
+Reload / Home). The account hub is its own full screen — tap
+the active account name, the bell, or **Accounts (n) ›** in
+the ☰ menu. The ☰ menu itself (or swipe from the left edge)
+stays slim: that hub door plus **+ Add account**, **Internet
+route** (status, IP, the VPN switch, import .conf, VPN
+profiles), and **Settings** (privacy, leak test, language,
+updates, diagnostics, downloads, notifications, replay the
+tour) as full-text rows that never get cut off. Tap outside
+the menu or press Back to close it. The first-run tour points
+at these real buttons step by step.
 
 ## Features
 
 - **Multi-account, truly isolated** — cookies and storage never
   mix between accounts; switching is instant.
+- **Ultra-compact account hub + agent radar** — search, filter,
+  sort, pin, bulk sleep/wake; Compact rows by default with a
+  remembered Comfortable toggle. Radar dots and the 🔔 decision
+  inbox surface accounts that need you ("possibly stuck" is a
+  suspicion, not a verdict); approvals happen only on the
+  account page, never from the inbox, and no quota/token
+  numbers are invented.
 - **One-click built-in VPN** (WireGuard, the standard modern VPN
   protocol) — one switch for the whole app, every account shares
   the same exit IP. Configs are stored encrypted in your OS
@@ -316,9 +338,11 @@ Jangan pasang — itu pilihan yang wajar.
 aksesibilitas, atau admin perangkat; mikrofon/kamera hanya
 saat halaman Muse memintanya dan kamu menyetujui per akun.
 Di Android, layar utama bersih: bar atas tipis (tombol menu
-**☰**, nama akun aktif, status VPN ringkas), halaman Muse
-besar di tengah, bar bawah kecil. Semua menu ada di balik
-**☰** (atau geser dari tepi kiri): daftar akun + **+ Tambah
+**☰**, nama akun aktif, lonceng keputusan 🔔, status VPN
+ringkas), halaman Muse besar di tengah, bar bawah kecil.
+Hub akun adalah layar penuh sendiri — ketuk nama akun aktif,
+lonceng, atau **Akun (n) ›** di menu **☰**. Menu **☰** (atau
+geser dari tepi kiri) tetap ramping: pintu hub + **+ Tambah
 akun**, **Jalur internet** (status, IP, switch VPN, impor
 .conf, profil VPN), dan **Pengaturan** (privasi, tes
 kebocoran, bahasa, pembaruan, diagnostik, folder unduhan,
@@ -334,10 +358,23 @@ bisa. 4) Nyalakan saklar VPN, tunggu **VPN terhubung** dengan IP
 lama → IP baru. 5) Selesai — kalau VPN putus, halaman diblokir
 (bukan bocor ke IP asli) dan aplikasi menyambung lagi sendiri.
 
-Tiap baris akun kecil: avatar, nama, status (**Sudah login /
-Belum login**), switch hijau **On/Off** (On = bangun, Off =
-tidur hemat RAM, login tetap tersimpan), dan menu **…** (Email,
-Cookie, Ganti nama, Hapus). Panduan lain:
+Akun tinggal di hub ultra-compact: cari, saring lewat chip
+(Semua / Bangun / Tidur / Pin / Bekerja / Perlu keputusan),
+urutkan, pin favorit ke atas, tidurkan/bangunkan semua yang
+tampil sekaligus. Tiap baris kecil: titik radar, avatar, nama,
+status (**Sudah login / Belum login**), switch hijau **On/Off**
+(On = bangun, Off = tidur hemat RAM, login tetap tersimpan),
+dan menu **…** (pin, email, cookie, ganti nama, hapus). Baris
+**Ringkas secara bawaan**; toggle **Nyaman/Ringkas** diingat
+dan pilihan tersimpan tidak ditimpa. Titik radar adalah status
+agent dari halaman akun itu sendiri — bekerja, selesai belum
+dilihat, menunggu persetujuanmu, atau *diduga macet* (dugaan
+sesudah bekerja lama tanpa perubahan halaman, bukan vonis).
+Lonceng 🔔 kotak keputusan mengumpulkan akun yang butuh kamu
+dan melompat ke akunnya; persetujuan tidak pernah diklik dari
+kotak keputusan, hanya di halaman Muse akun itu sendiri.
+Angka token/kuota tidak ditampilkan — tidak ada jalur resmi
+untuk membacanya, jadi tidak dikarang. Panduan lain:
 [relay di VPS sendiri](docs/relay-vps.md),
 [relay di container agent](docs/relay-container.md),
 riwayat rilis di [CHANGELOG](CHANGELOG.md).

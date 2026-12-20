@@ -239,6 +239,14 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     if !matches!(state.theme.as_str(), "auto" | "light" | "dark") {
         state.theme = "auto".to_string();
     }
+    if !crate::store::valid_density(&state.density) {
+        state.density = crate::store::default_density();
+    }
+    // Activity entries: known kinds and clean machine-label
+    // details only, capped — a backup must not smuggle arbitrary
+    // strings into the shell. Account ids may legitimately point
+    // at accounts deleted before the backup was made.
+    state.sanitize_activity();
     if !matches!(
         state.hotkey.as_str(),
         "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off"
@@ -322,6 +330,7 @@ mod tests {
             email_autofill: true,
             last_active_at: None,
             sleeping: false,
+            pinned: false,
         });
         state.profiles.push(VpnProfileMeta {
             id: "p1".into(),

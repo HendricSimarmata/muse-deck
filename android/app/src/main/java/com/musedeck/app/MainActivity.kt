@@ -9,6 +9,9 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.text.Editable
+import android.text.TextWatcher
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -39,12 +42,16 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SectionIndexer
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.net.toUri
@@ -193,6 +200,39 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsSection: LinearLayout
     private lateinit var manageProfilesButton: Button
     private var addAccountBtn: Button? = null
+    private var drawerHubButton: Button? = null
+    private var bellBadge: TextView? = null
+
+    // ---- Hub akun full-screen + radar + decision inbox ----
+    // Daftar akun tinggal di sheet full-screen (bukan drawer):
+    // puluhan-ratusan akun butuh list recycle + cari/filter,
+    // drawer tetap ramping untuk VPN + Pengaturan.
+    private var hubSheet: FrameLayout? = null
+    private var hubAdapter: HubAdapter? = null
+    private var hubListView: ListView? = null
+    private var hubChipsRow: LinearLayout? = null
+    private var hubTitleText: TextView? = null
+    private var hubEmptyText: TextView? = null
+    private var hubInboxNote: TextView? = null
+    private var hubBulkSleepButton: Button? = null
+    private var hubBulkWakeButton: Button? = null
+    private var hubSortButton: Button? = null
+    private var hubDensityButtons: Pair<Button, Button>? = null
+    private var hubActivityFooter: LinearLayout? = null
+    private var hubQuery: String = ""
+    private var hubFilter: HubFilter = HubFilter.ALL
+    private var hubSort: HubSort = HubSort.MANUAL
+    // Bawaan Ringkas; di onCreate ditimpa pilihan tersimpan
+    // pengguna (parseHubDensity) bila ada.
+    private var hubDensity: HubDensity = HubDensity.COMPACT
+    private val agentTracker = AgentTracker()
+    private var activityLog: List<ActivityEntry> = emptyList()
+    private var activityResumed: Boolean = false
+    private var agentProbeCursor: Int = 0
+    private var tourMode: TourMode = TourMode.FIRST_RUN
+    private var pendingWhatsNew: Boolean = false
+
+    private enum class TourMode { FIRST_RUN, REPLAY, WHATS_NEW }
     private var rootFrame: FrameLayout? = null
     private var tourOverlay: FrameLayout? = null
     private var tourStepIndex = 0
@@ -202,7 +242,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ipText: TextView
     private lateinit var vpnSwitch: SwitchCompat
     private lateinit var retryButton: Button
-    private lateinit var accountArea: FrameLayout
     private lateinit var webContainer: FrameLayout
     private lateinit var blockedOverlay: ScrollView
     private var sleepingPlaceholder: ScrollView? = null
@@ -491,6 +530,9 @@ class MainActivity : AppCompatActivity() {
         }
         store = Store(this)
         tunnelManager = TunnelManager(this)
+        hubDensity = parseHubDensity(store.hubDensityRaw)
+        hubSort = parseHubSort(store.hubSortRaw)
+        activityLog = store.activityLog()
         // Cek data lama SEBELUM akun bawaan dibuat: pengguna baru harus
         // ketemu layar pilih bahasa + tour, pengguna lama hasil update
         // tidak boleh dipaksa onboarding.
@@ -540,6 +582,17 @@ class MainActivity : AppCompatActivity() {
                 // Pengguna lama: tandai selesai supaya memilih bahasa
                 // nanti di menu tidak memicu tour paksa.
                 if (!store.onboardingTourDone) store.onboardingTourDone = true
+                // "Yang baru" sekali untuk pengguna lama hasil
+                // update; pengguna baru tidak pernah melihatnya
+                // (tour pertama sudah memuat fitur yang sama).
+                pendingWhatsNew = shouldShowWhatsNew(
+                    hasExistingData = hasExistingData,
+                    onboardingPending = false,
+                    seenVersion = store.whatsNewSeenVersion
+                )
+                if (!hasExistingData) {
+                    store.whatsNewSeenVersion = WHATS_NEW_VERSION
+                }
                 startMainUi()
             }
         }
@@ -595,6 +648,10 @@ class MainActivity : AppCompatActivity() {
                 if (tourOverlay != null) {
                     if (tourStepIndex > 0) showTourStep(tourStepIndex - 1)
                     else finishTour()
+                    return
+                }
+                if (hubSheet != null) {
+                    closeHub()
                     return
                 }
                 if (::drawerLayout.isInitialized &&
@@ -687,6 +744,44 @@ class MainActivity : AppCompatActivity() {
         }
         if (store.updateNotifyEnabled) UpdateWorker.schedule(this)
         if (tourOnDone == null) maybeAutoUpdateCheck()
+        // Radar status agent: probe berkala halaman akun bangun.
+        mainHandler.postDelayed(agentProbeRunnable, AGENT_PROBE_MS)
+        // Ketuk notifikasi radar: lompat ke akun itu (keputusan
+        // tetap diklik di halamannya sendiri, bukan dari sini).
+        intent?.getStringExtra(
+            EventNotifications.EXTRA_OPEN_ACCOUNT_ID
+        )?.let { accountId ->
+            if (accounts.any { it.id == accountId }) {
+                switchAccount(accountId)
+            }
+        }
+        if (pendingWhatsNew && tourOnDone == null) {
+            pendingWhatsNew = false
+            mainHandler.postDelayed({ showWhatsNew() }, 1_200)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!mainUiStarted) return
+        intent.getStringExtra(
+            EventNotifications.EXTRA_OPEN_ACCOUNT_ID
+        )?.let { accountId ->
+            if (accounts.any { it.id == accountId }) {
+                switchAccount(accountId)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
     }
 
     /**
@@ -833,8 +928,60 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             ).apply { marginStart = dp(4) }
+            // Ketuk nama akun aktif = buka hub akun full-screen.
+            isClickable = true
+            isFocusable = true
+            minHeight = dp(44)
+            gravity = Gravity.CENTER_VERTICAL
+            contentDescription = s(
+                "Akun aktif. Ketuk untuk membuka daftar semua akun.",
+                "Active account. Tap to open the full account list."
+            )
+            setOnClickListener { openHub() }
         }
         topBar.addView(activeAccountLabel)
+        // Lonceng decision inbox: angka = akun yang menunggu
+        // keputusanmu (persetujuan / diduga macet). Ketuk membuka
+        // inbox; keputusan tetap diklik di halaman akun itu.
+        val bellFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        }
+        val bellButton = smallButton("🔔") {
+            openHub(HubFilter.NEEDS_DECISION)
+        }.apply {
+            textSize = 18f
+            background = roundedBg(Color.TRANSPARENT, 12)
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            minHeight = dp(48)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            contentDescription = s(
+                "Kotak keputusan: akun yang menunggu persetujuan " +
+                    "atau diduga macet.",
+                "Decision inbox: accounts waiting for approval " +
+                    "or possibly stuck."
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        bellFrame.addView(bellButton)
+        bellBadge = label("", 11f, bold = true, color = Color.WHITE)
+            .apply {
+                gravity = Gravity.CENTER
+                background = roundedBg(danger, 10)
+                setPadding(dp(5), dp(1), dp(5), dp(1))
+                minWidth = dp(20)
+                visibility = View.GONE
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                )
+            }
+        bellFrame.addView(bellBadge)
+        topBar.addView(bellFrame)
         topVpnText = label(s("VPN mati", "VPN off"), 13f, bold = true).apply {
             isSingleLine = false
             maxLines = 2
@@ -1017,13 +1164,17 @@ class MainActivity : AppCompatActivity() {
             visibility = if (multiProfileSupported) View.GONE else View.VISIBLE
         }
         accountSection.addView(multiProfileNote)
-        accountArea = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+        // Daftar akun pindah ke hub full-screen: drawer cukup
+        // jadi pintu masuknya supaya tetap ramping walau akun
+        // puluhan-ratusan. Teks "Akun (n)" diperbarui
+        // renderAccounts().
+        drawerHubButton = drawerRow("") {
+            closeDrawer()
+            openHub()
         }
-        accountSection.addView(accountArea)
+        accountSection.addView(drawerHubButton)
+        val drawerAdd = addAccountButton()
+        accountSection.addView(drawerAdd)
         drawerContent.addView(accountSection)
 
         vpnSection = LinearLayout(this).apply {
@@ -1216,41 +1367,20 @@ class MainActivity : AppCompatActivity() {
     private fun activeWebView(): WebView? = activeAccountId?.let { webViews[it] }
 
     /**
-     * Daftar akun ringkas di drawer: avatar, nama + status jujur,
-     * switch hijau On/Off (On = bangun, Off = tidur hemat RAM),
-     * menu "…" (email/cookie/ganti nama/hapus), lalu tombol
-     * + Tambah akun selebar drawer. Drawer sendiri yang scroll.
+     * Perbarui semua permukaan daftar akun: pintu hub di drawer,
+     * nama akun aktif, badge lonceng, dan sheet hub bila terbuka.
+     * Baris akun TIDAK dibangun di sini — ListView hub me-recycle
+     * baris yang terlihat saja, akun tidur tidak punya WebView
+     * dan tidak dirender di luar layar.
      */
     private fun renderAccounts() {
-        if (!::accountArea.isInitialized) return
-        accountArea.removeAllViews()
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        container.addView(
-            label(
-                s("Akun (${accounts.size})", "Accounts (${accounts.size})"),
-                13f, bold = true, color = inkSecondary
-            ).apply { setPadding(dp(4), 0, dp(4), dp(4)) }
+        drawerHubButton?.text = s(
+            "Akun (${accounts.size}) ›",
+            "Accounts (${accounts.size}) ›"
         )
-        for (account in accounts) {
-            container.addView(accountRow(account))
-        }
-        val add = addAccountButton()
-        addAccountBtn = add
-        container.addView(add)
-        accountArea.addView(container)
         updateActiveAccountLabel()
-        // Baris akun dibangun ulang (status berubah): tombol
-        // "+ Tambah akun" yang sedang disorot tour ikut terganti,
-        // sorotan lama menunjuk view yang sudah lepas.
-        if (tourOverlay != null &&
-            tourHighlighted?.first?.isAttachedToWindow == false
-        ) {
-            accountArea.post {
-                if (tourOverlay != null) showTourStep(tourStepIndex)
-            }
-        }
+        updateBellBadge()
+        refreshHub()
     }
 
     private fun addAccountButton(): Button {
@@ -1270,125 +1400,1221 @@ class MainActivity : AppCompatActivity() {
         return add
     }
 
-    private fun accountRow(account: Account): View {
-        val selected = account.id == activeAccountId
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(
-                if (selected) Color.argb(31, 0, 113, 227) else Color.TRANSPARENT, 14
+    // ---------------- Hub akun full-screen ----------------
+
+    private fun hubAccounts(): List<HubAccount> =
+        accounts.mapIndexed { index, account ->
+            HubAccount(
+                id = account.id,
+                name = account.name,
+                email = account.email,
+                pinned = account.pinned,
+                sleeping = account.sleeping,
+                lastActiveMs = account.lastActiveMs,
+                sessionStatus = account.sessionStatus,
+                agentStatus = agentTracker.statusFor(
+                    account.id, account.sleeping
+                ),
+                manualIndex = index
             )
-            setPadding(dp(8), dp(4), dp(4), dp(4))
-            minimumHeight = dp(56)
+        }
+
+    private fun visibleHubAccounts(): List<HubAccount> =
+        filterHubAccounts(hubAccounts(), hubQuery, hubFilter, hubSort)
+
+    private fun updateBellBadge() {
+        val badge = bellBadge ?: return
+        val count = accounts.count { account ->
+            !account.sleeping &&
+                agentTracker.statusFor(account.id, false)
+                    .needsDecision()
+        }
+        badge.text = if (count > 99) "99+" else count.toString()
+        badge.visibility = if (count > 0) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * Buka hub akun sebagai sheet full-screen di atas layar
+     * utama. [filter] terisi saat dibuka dari lonceng
+     * (decision inbox). Tanpa strip "Terakhir dipakai":
+     * urutan Terakhir aktif + Pin sudah mencakupnya tanpa
+     * memakan ruang.
+     */
+    private fun openHub(filter: HubFilter? = null) {
+        if (filter != null) hubFilter = filter
+        closeDrawer()
+        if (hubSheet != null) {
+            refreshHub()
+            return
+        }
+        val frame = rootFrame ?: return
+        val sheet = buildHubSheet()
+        hubSheet = sheet
+        frame.addView(
+            sheet,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        // Tour yang sedang jalan tetap di atas sheet.
+        tourOverlay?.bringToFront()
+        refreshHub()
+    }
+
+    private fun closeHub() {
+        hubSheet?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        hubSheet = null
+        hubAdapter = null
+        hubListView = null
+        hubChipsRow = null
+        hubTitleText = null
+        hubEmptyText = null
+        hubInboxNote = null
+        hubBulkSleepButton = null
+        hubBulkWakeButton = null
+        hubSortButton = null
+        hubDensityButtons = null
+        hubActivityFooter = null
+        addAccountBtn = null
+    }
+
+    private fun hubChip(
+        text: String,
+        filter: HubFilter,
+        count: Int
+    ): Button = smallButton("$text $count") {
+        hubFilter = filter
+        refreshHub()
+    }.apply {
+        textSize = 13f
+        minHeight = dp(44)
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = dp(6) }
+        contentDescription = s(
+            "Saring: $text, $count akun",
+            "Filter: $text, $count accounts"
+        )
+    }
+
+    private fun buildHubSheet(): FrameLayout {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(canvas)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             isClickable = true
             isFocusable = true
+        }
+        // Judul + tutup.
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hubTitleText = label("", 22f, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            isSingleLine = false
+            ellipsize = null
+        }
+        titleRow.addView(hubTitleText)
+        titleRow.addView(smallButton("✕") { closeHub() }.apply {
+            textSize = 18f
+            setTextColor(ink)
+            background = roundedBg(fillControl, 12)
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            minHeight = dp(48)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            contentDescription = s(
+                "Tutup daftar akun", "Close the account list"
+            )
+        })
+        content.addView(titleRow)
+        if (!multiProfileSupported) {
+            content.addView(
+                label(
+                    s(
+                        "WebView di HP ini tidak mendukung profil " +
+                            "terpisah, jadi hanya satu akun yang " +
+                            "bisa dipakai dengan aman di sini.",
+                        "This phone's WebView does not support " +
+                            "separate profiles, so only one " +
+                            "account can be used safely here."
+                    ),
+                    13f, color = warning
+                ).apply { setPadding(0, dp(4), 0, dp(4)) }
+            )
+        }
+        // Cari nama/email.
+        val search = EditText(this).apply {
+            hint = s("Cari nama atau email akun", "Search account name or email")
+            setText(hubQuery)
+            setSelection(text.length)
+            isSingleLine = true
+            textSize = 15f
+            setTextColor(ink)
+            setHintTextColor(inkSecondary)
+            background = roundedBg(fillControl, 10)
+            minHeight = dp(48)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(2) }
-            setOnClickListener { switchAccount(account.id) }
+            ).apply { topMargin = dp(6) }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?, start: Int, count: Int,
+                    after: Int
+                ) = Unit
+
+                override fun onTextChanged(
+                    s: CharSequence?, start: Int, before: Int,
+                    count: Int
+                ) = Unit
+
+                override fun afterTextChanged(s: Editable?) {
+                    hubQuery = s?.toString().orEmpty()
+                    refreshHub()
+                }
+            })
         }
-        // Avatar: inisial nama dalam lingkaran kecil.
-        row.addView(
-            label(
-                account.name.trim().firstOrNull()?.uppercase() ?: "A",
-                14f, bold = true,
-                color = if (selected) Color.WHITE else ink
-            ).apply {
-                gravity = Gravity.CENTER
-                background = roundedBg(if (selected) accent else fillControl, 980)
-                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+        content.addView(search)
+        // Chip ringkasan kecil = sekaligus filter.
+        hubChipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        content.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(hubChipsRow)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        })
+        // Catatan decision inbox: hanya saat filter keputusan.
+        hubInboxNote = label(
+            s(
+                "Kotak keputusan: ketuk akun untuk melompat ke " +
+                    "halamannya. Persetujuan hanya bisa diklik di " +
+                    "halaman Muse akun itu sendiri — tidak pernah " +
+                    "dari sini.",
+                "Decision inbox: tap an account to jump to its " +
+                    "page. Approval can only be tapped on that " +
+                    "Muse account page itself — never from here."
+            ),
+            13f, color = inkSecondary
+        ).apply {
+            background = roundedBg(fillControl, 10)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+            visibility = View.GONE
+        }
+        content.addView(hubInboxNote)
+        // Kepadatan Nyaman/Ringkas (persist) + urutan.
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val segmented = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundedBg(fillControl, 10)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f
+            )
+        }
+        fun densityButton(text: String, density: HubDensity): Button =
+            smallButton(text) {
+                hubDensity = density
+                store.hubDensityRaw = density.name
+                refreshHub()
+            }.apply {
+                textSize = 14f
+                minHeight = dp(44)
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
             }
+        val comfortableBtn = densityButton(
+            s("Nyaman", "Comfortable"), HubDensity.COMFORTABLE
         )
-        val main = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val compactBtn = densityButton(
+            s("Ringkas", "Compact"), HubDensity.COMPACT
+        )
+        hubDensityButtons = comfortableBtn to compactBtn
+        segmented.addView(comfortableBtn)
+        segmented.addView(compactBtn)
+        controlsRow.addView(segmented)
+        hubSortButton = smallButton("") { hubSortDialog() }.apply {
+            textSize = 14f
+            minHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { marginStart = dp(10) }
+            ).apply { marginStart = dp(8) }
         }
-        main.addView(
-            label(account.name, 16f, bold = selected).apply {
-                isSingleLine = false
-                maxLines = 4
-                ellipsize = null
+        controlsRow.addView(hubSortButton)
+        content.addView(controlsRow)
+        // Tidur/bangun massal untuk akun yang sedang tampil.
+        val bulkRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        hubBulkSleepButton = smallButton("") {
+            bulkSleepVisible()
+        }.apply {
+            textSize = 14f
+            minHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginEnd = dp(8) }
+        }
+        hubBulkWakeButton = smallButton("") {
+            bulkWakeVisible()
+        }.apply {
+            textSize = 14f
+            minHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        }
+        bulkRow.addView(hubBulkSleepButton)
+        bulkRow.addView(hubBulkWakeButton)
+        content.addView(bulkRow)
+        // Daftar recycle: hanya baris terlihat yang dirender.
+        // Hairline separator gaya Apple di antara baris.
+        val adapter = HubAdapter()
+        hubAdapter = adapter
+        val list = ListView(this).apply {
+            setBackgroundColor(canvas)
+            divider = ColorDrawable(hairline)
+            dividerHeight = maxOf(1, dp(1) / 2)
+            isFastScrollEnabled = false
+            setFastScrollAlwaysVisible(false)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            // Log aktivitas ringkas sebagai footer daftar.
+            hubActivityFooter = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(4), dp(14), dp(4), dp(10))
             }
+            addFooterView(hubActivityFooter, null, false)
+            this.adapter = adapter
+            setOnItemClickListener { _, _, position, _ ->
+                adapter.itemAt(position)?.let { switchAccount(it.id) }
+            }
+            setOnItemLongClickListener { _, _, position, _ ->
+                val item = adapter.itemAt(position)
+                    ?: return@setOnItemLongClickListener false
+                accounts.firstOrNull { it.id == item.id }?.let {
+                    togglePin(it)
+                }
+                true
+            }
+        }
+        hubListView = list
+        content.addView(list)
+        hubEmptyText = label("", 15f, color = inkSecondary).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            visibility = View.GONE
+        }
+        content.addView(hubEmptyText)
+        val add = addAccountButton()
+        addAccountBtn = add
+        content.addView(add)
+        return FrameLayout(this).apply {
+            setBackgroundColor(canvas)
+            isClickable = true
+            isFocusable = true
+            addView(
+                content,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+    }
+
+    /** Segarkan isi hub tanpa membangun ulang sheet (scroll awet). */
+    private fun refreshHub() {
+        if (hubSheet == null) return
+        val all = hubAccounts()
+        val summary = hubSummary(all)
+        val visible = visibleHubAccounts()
+        hubTitleText?.text = s(
+            "Akun (${summary.total})",
+            "Accounts (${summary.total})"
         )
-        main.addView(
-            label(
-                (if (account.sleeping) {
-                    s("Tidur (hemat RAM)", "Sleeping (saving RAM)")
-                } else {
-                    sessionStatusLabel(account.sessionStatus, uiLang)
-                }) + " · " + relativeTimeShort(
-                    account.lastActiveMs, System.currentTimeMillis(), uiLang
+        hubChipsRow?.let { row ->
+            row.removeAllViews()
+            val chips = listOf(
+                Triple(
+                    s("Semua", "All"), HubFilter.ALL, summary.total
                 ),
-                13f, color = inkSecondary
-            ).apply {
-                isSingleLine = false
-                maxLines = 4
-                ellipsize = null
+                Triple(
+                    s("Bangun", "Awake"), HubFilter.AWAKE,
+                    summary.awake
+                ),
+                Triple(
+                    s("Tidur", "Sleeping"), HubFilter.SLEEPING,
+                    summary.sleeping
+                ),
+                Triple(
+                    s("Pin", "Pinned"), HubFilter.PINNED,
+                    summary.pinned
+                ),
+                Triple(
+                    s("Bekerja", "Working"), HubFilter.WORKING,
+                    summary.working
+                ),
+                Triple(
+                    s("Perlu keputusan", "Needs decision"),
+                    HubFilter.NEEDS_DECISION, summary.needsDecision
+                )
+            )
+            for ((text, filter, count) in chips) {
+                val chip = hubChip(text, filter, count)
+                val selected = hubFilter == filter
+                chip.background = roundedBg(
+                    if (selected) accent else fillControl, 10
+                )
+                chip.setTextColor(
+                    if (selected) Color.WHITE else ink
+                )
+                row.addView(chip)
             }
+        }
+        hubInboxNote?.visibility =
+            if (hubFilter == HubFilter.NEEDS_DECISION) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        hubDensityButtons?.let { (comfortable, compact) ->
+            val comfortableSelected =
+                hubDensity == HubDensity.COMFORTABLE
+            comfortable.background = roundedBg(
+                if (comfortableSelected) card else Color.TRANSPARENT,
+                10
+            )
+            comfortable.setTextColor(
+                if (comfortableSelected) ink else inkSecondary
+            )
+            compact.background = roundedBg(
+                if (!comfortableSelected) card else Color.TRANSPARENT,
+                10
+            )
+            compact.setTextColor(
+                if (!comfortableSelected) ink else inkSecondary
+            )
+        }
+        hubSortButton?.text = s(
+            "Urut: ${hubSortLabel(hubSort)}",
+            "Sort: ${hubSortLabel(hubSort)}"
         )
-        row.addView(main)
-        // Switch On/Off hijau gaya iOS: On = bangun, Off = tidur.
-        val on = !account.sleeping
-        row.addView(
-            label(if (on) "On" else "Off", 12f, bold = true, color = inkSecondary)
-                .apply { setPadding(0, 0, dp(6), 0) }
+        val sleepPlan = bulkSleepPlan(visible)
+        hubBulkSleepButton?.apply {
+            text = s(
+                "Tidurkan tampil (${sleepPlan.sleepableIds.size})",
+                "Sleep shown (${sleepPlan.sleepableIds.size})"
+            )
+            isEnabled = sleepPlan.sleepableIds.isNotEmpty()
+            alpha = if (isEnabled) 1f else 0.4f
+        }
+        val wakeCount = bulkWakeIds(visible).size
+        hubBulkWakeButton?.apply {
+            text = s(
+                "Bangunkan tampil ($wakeCount)",
+                "Wake shown ($wakeCount)"
+            )
+            isEnabled = wakeCount > 0 && multiProfileSupported
+            alpha = if (isEnabled) 1f else 0.4f
+        }
+        hubAdapter?.submit(visible)
+        // Fast-scroll A-Z hanya layak pada urutan nama + daftar
+        // panjang; pada urutan lain hurufnya menyesatkan.
+        hubListView?.isFastScrollEnabled =
+            hubSort == HubSort.NAME_ASC && visible.size >= 15
+        hubEmptyText?.apply {
+            visibility = if (visible.isEmpty()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            text = when {
+                hubFilter == HubFilter.NEEDS_DECISION &&
+                    hubQuery.isBlank() -> s(
+                    "Tidak ada akun yang menunggu keputusan. " +
+                        "Semua aman.",
+                    "No account is waiting for a decision. " +
+                        "All clear."
+                )
+                hubQuery.isNotBlank() -> s(
+                    "Tidak ada akun cocok dengan pencarian ini.",
+                    "No account matches this search."
+                )
+                else -> s(
+                    "Tidak ada akun pada saringan ini.",
+                    "No accounts in this filter."
+                )
+            }
+        }
+        refreshActivityFooter()
+    }
+
+    private fun hubSortLabel(sort: HubSort): String = when (sort) {
+        HubSort.MANUAL -> s("Susunan saya", "My order")
+        HubSort.NAME_ASC -> s("Nama A–Z", "Name A–Z")
+        HubSort.RECENT -> s("Terakhir aktif", "Recently active")
+        HubSort.STATUS -> s("Status", "Status")
+    }
+
+    private fun hubSortDialog() {
+        val sorts = HubSort.entries
+        choiceDialog(
+            title = s("Urutkan akun", "Sort accounts"),
+            message = s(
+                "Akun Pin selalu di atas pada semua urutan.",
+                "Pinned accounts always stay on top."
+            ),
+            choices = sorts.map { sort ->
+                hubSortLabel(sort) +
+                    if (sort == hubSort) " ✓" else ""
+            },
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            hubSort = sorts[which]
+            store.hubSortRaw = hubSort.name
+            refreshHub()
+        }
+    }
+
+    /** Label status agent untuk baris hub; null = tidak ditampilkan. */
+    private fun agentStatusLabel(status: AgentStatus): String? =
+        when (status) {
+            AgentStatus.WORKING -> s("Bekerja…", "Working…")
+            AgentStatus.DONE -> s(
+                "Selesai — belum dilihat", "Done — not seen yet"
+            )
+            AgentStatus.STUCK_SUSPECTED -> s(
+                "Diduga macet", "May be stuck"
+            )
+            AgentStatus.WAITING_APPROVAL -> s(
+                "Menunggu persetujuanmu", "Waiting for your approval"
+            )
+            AgentStatus.IDLE, AgentStatus.UNKNOWN,
+            AgentStatus.SLEEPING -> null
+        }
+
+    private fun radarDotColor(status: AgentStatus): Int =
+        when (status) {
+            AgentStatus.WORKING -> accent
+            AgentStatus.DONE -> success
+            AgentStatus.STUCK_SUSPECTED -> warning
+            AgentStatus.WAITING_APPROVAL -> danger
+            AgentStatus.IDLE, AgentStatus.UNKNOWN ->
+                Color.argb(90, 120, 120, 128)
+            AgentStatus.SLEEPING -> Color.argb(64, 120, 120, 128)
+        }
+
+    /**
+     * Adapter daftar hub dengan recycle baris (ListView +
+     * ViewHolder): 50+ akun hanya merender baris yang terlihat.
+     * Tanpa dependensi baru; fast-scroll A-Z bawaan ListView
+     * lewat SectionIndexer. Baris padat tapi target sentuh
+     * tetap ~44dp (Ringkas) / lebih lega (Nyaman).
+     */
+    private inner class HubAdapter :
+        BaseAdapter(), SectionIndexer {
+        private var items: List<HubAccount> = emptyList()
+        private var sections: List<Pair<String, Int>> = emptyList()
+
+        fun submit(next: List<HubAccount>) {
+            items = next
+            sections = fastScrollSections(next)
+            notifyDataSetChanged()
+        }
+
+        fun itemAt(position: Int): HubAccount? =
+            items.getOrNull(position)
+
+        override fun getCount(): Int = items.size
+
+        override fun getItem(position: Int): HubAccount =
+            items[position]
+
+        override fun getItemId(position: Int): Long =
+            items[position].id.hashCode().toLong()
+
+        override fun hasStableIds(): Boolean = true
+
+        override fun getSections(): Array<String> =
+            sections.map { it.first }.toTypedArray()
+
+        override fun getPositionForSection(section: Int): Int =
+            sections.getOrNull(section)?.second ?: 0
+
+        override fun getSectionForPosition(position: Int): Int {
+            var result = 0
+            sections.forEachIndexed { index, (_, first) ->
+                if (position >= first) result = index
+            }
+            return result
+        }
+
+        private inner class Holder(
+            val inner: LinearLayout,
+            val dot: TextView,
+            val avatar: TextView,
+            val name: TextView,
+            val status: TextView,
+            val onOff: TextView,
+            val switch: SwitchCompat,
+            val menu: Button
         )
-        row.addView(
-            androidx.appcompat.widget.SwitchCompat(this).apply {
-                isChecked = on
-                showText = false
-                minHeight = dp(48)
-                minWidth = dp(52)
-                contentDescription = if (on) {
-                    s(
-                        "Akun bangun. Matikan (Off) untuk menidurkannya " +
-                            "dan hemat RAM; login tetap tersimpan.",
-                        "Account is awake. Turn Off to sleep it and " +
-                            "save RAM; the login stays saved."
+
+        override fun getView(
+            position: Int,
+            convertView: View?,
+            parent: ViewGroup
+        ): View {
+            val holder: Holder
+            val row: FrameLayout
+            if (convertView == null) {
+                val dot = label("", 10f).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        dp(10), dp(10)
+                    ).apply { marginEnd = dp(8) }
+                }
+                val avatar = label("", 14f, bold = true).apply {
+                    gravity = Gravity.CENTER
+                }
+                val name = label("", 16f)
+                val status = label("", 13f, color = inkSecondary)
+                val main = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    ).apply { marginStart = dp(10) }
+                    addView(name)
+                    addView(status)
+                }
+                val onOff = label(
+                    "", 12f, bold = true, color = inkSecondary
+                ).apply { setPadding(0, 0, dp(4), 0) }
+                val switch = SwitchCompat(this@MainActivity).apply {
+                    showText = false
+                    thumbTintList =
+                        android.content.res.ColorStateList
+                            .valueOf(Color.WHITE)
+                    trackTintList =
+                        android.content.res.ColorStateList(
+                            arrayOf(
+                                intArrayOf(
+                                    android.R.attr.state_checked
+                                ),
+                                intArrayOf()
+                            ),
+                            intArrayOf(
+                                Color.parseColor("#34c759"),
+                                Color.argb(82, 120, 120, 128)
+                            )
+                        )
+                }
+                val menu = smallButton("…").apply {
+                    textSize = 20f
+                    background = roundedBg(Color.TRANSPARENT, 10)
+                    setPadding(dp(4), dp(2), dp(4), dp(2))
+                }
+                val inner = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(3), dp(2), dp(3))
+                    addView(dot)
+                    addView(avatar)
+                    addView(main)
+                    addView(onOff)
+                    addView(switch)
+                    addView(menu)
+                }
+                row = FrameLayout(this@MainActivity).apply {
+                    setPadding(dp(2), dp(1), dp(2), dp(1))
+                    addView(
+                        inner,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
                     )
+                }
+                holder = Holder(
+                    inner, dot, avatar, name, status, onOff,
+                    switch, menu
+                )
+                row.tag = holder
+            } else {
+                row = convertView as FrameLayout
+                holder = row.tag as Holder
+            }
+            bindHolder(holder, items[position])
+            return row
+        }
+
+        private fun bindHolder(holder: Holder, item: HubAccount) {
+            val compact = hubDensity == HubDensity.COMPACT
+            val selected = item.id == activeAccountId
+            val account = accounts.firstOrNull { it.id == item.id }
+            holder.inner.background = roundedBg(
+                if (selected) {
+                    Color.argb(31, 0, 113, 227)
                 } else {
-                    s(
-                        "Akun tidur untuk hemat RAM. Nyalakan (On) " +
-                            "untuk membangunkannya; tanpa login ulang.",
-                        "Account is sleeping to save RAM. Turn On to " +
-                            "wake it; no sign-in again."
-                    )
+                    Color.TRANSPARENT
+                },
+                10
+            )
+            // Target sentuh ~44dp walau baris padat.
+            holder.inner.minimumHeight =
+                if (compact) dp(44) else dp(58)
+            holder.dot.background = roundedBg(
+                radarDotColor(item.agentStatus), 980
+            )
+            holder.dot.contentDescription =
+                agentStatusLabel(item.agentStatus)
+            val avatarSize = if (compact) dp(26) else dp(34)
+            holder.avatar.layoutParams =
+                LinearLayout.LayoutParams(avatarSize, avatarSize)
+            holder.avatar.text =
+                item.name.trim().firstOrNull()?.uppercase() ?: "A"
+            holder.avatar.textSize = if (compact) 13f else 15f
+            holder.avatar.setTextColor(
+                if (selected) Color.WHITE else ink
+            )
+            holder.avatar.background = roundedBg(
+                if (selected) accent else fillControl, 980
+            )
+            holder.avatar.alpha = if (item.sleeping) 0.45f else 1f
+            holder.name.text =
+                (if (item.pinned) "★ " else "") + item.name
+            holder.name.textSize = if (compact) 15f else 16f
+            holder.name.setTypeface(
+                holder.name.typeface,
+                if (selected) Typeface.BOLD else Typeface.NORMAL
+            )
+            holder.name.setTextColor(ink)
+            // Ringkas: satu baris (nama penuh ada di Nyaman +
+            // menu akun). Nyaman: teks utuh boleh wrap.
+            holder.name.isSingleLine = compact
+            holder.name.maxLines = if (compact) 1 else 3
+            holder.name.ellipsize = if (compact) {
+                android.text.TextUtils.TruncateAt.END
+            } else {
+                null
+            }
+            val agentLabel = agentStatusLabel(item.agentStatus)
+            holder.status.text = buildString {
+                if (agentLabel != null) {
+                    append(agentLabel)
+                    append(" · ")
                 }
-                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-                trackTintList = android.content.res.ColorStateList(
-                    arrayOf(
-                        intArrayOf(android.R.attr.state_checked),
-                        intArrayOf()
+                append(
+                    if (item.sleeping) {
+                        s("Tidur (hemat RAM)", "Sleeping (saving RAM)")
+                    } else {
+                        sessionStatusLabel(
+                            item.sessionStatus, uiLang
+                        )
+                    }
+                )
+                append(" · ")
+                append(
+                    relativeTimeShort(
+                        item.lastActiveMs,
+                        System.currentTimeMillis(), uiLang
+                    )
+                )
+            }
+            holder.status.textSize = if (compact) 12f else 13f
+            holder.status.isSingleLine = compact
+            holder.status.maxLines = if (compact) 1 else 3
+            holder.status.ellipsize = if (compact) {
+                android.text.TextUtils.TruncateAt.END
+            } else {
+                null
+            }
+            val on = !item.sleeping
+            holder.onOff.text = if (on) "On" else "Off"
+            // Lepas listener sebelum bind: baris recycle tidak
+            // boleh menembakkan tidur/bangun akun sebelumnya.
+            holder.switch.setOnCheckedChangeListener(null)
+            holder.switch.isChecked = on
+            holder.switch.minHeight = dp(44)
+            holder.switch.minWidth = dp(52)
+            holder.switch.contentDescription = if (on) {
+                s(
+                    "Akun bangun. Matikan (Off) untuk " +
+                        "menidurkannya dan hemat RAM; login " +
+                        "tetap tersimpan.",
+                    "Account is awake. Turn Off to sleep it " +
+                        "and save RAM; the login stays saved."
+                )
+            } else {
+                s(
+                    "Akun tidur untuk hemat RAM. Nyalakan " +
+                        "(On) untuk membangunkannya; tanpa " +
+                        "login ulang.",
+                    "Account is sleeping to save RAM. Turn " +
+                        "On to wake it; no sign-in again."
+                )
+            }
+            holder.switch.setOnCheckedChangeListener { _, checked ->
+                val target = accounts.firstOrNull {
+                    it.id == item.id
+                } ?: return@setOnCheckedChangeListener
+                if (checked) wakeAccount(target)
+                else sleepAccount(target)
+            }
+            holder.menu.minWidth = dp(44)
+            holder.menu.minimumWidth = dp(44)
+            holder.menu.minHeight = dp(44)
+            holder.menu.contentDescription = s(
+                "Menu akun ${item.name}",
+                "Account menu for ${item.name}"
+            )
+            holder.menu.setOnClickListener {
+                account?.let { accountMenuDialog(it) }
+            }
+            holder.inner.contentDescription = buildString {
+                append(item.name)
+                if (item.pinned) {
+                    append(s(", di-pin", ", pinned"))
+                }
+                agentLabel?.let { append(", $it") }
+                append(
+                    if (item.sleeping) {
+                        s(", tidur", ", sleeping")
+                    } else {
+                        s(", bangun", ", awake")
+                    }
+                )
+            }
+        }
+    }
+
+    /** Pin/unpin: pin selalu di atas daftar hub. */
+    private fun togglePin(account: Account) {
+        account.pinned = !account.pinned
+        saveAccounts()
+        renderAccounts()
+        toast(
+            if (account.pinned) {
+                s(
+                    "Akun ${account.name} di-pin di atas.",
+                    "Account ${account.name} pinned on top."
+                )
+            } else {
+                s(
+                    "Pin akun ${account.name} dilepas.",
+                    "Account ${account.name} unpinned."
+                )
+            }
+        )
+    }
+
+    private fun recordActivity(
+        kind: ActivityKind,
+        account: Account,
+        count: Int = 1
+    ) {
+        activityLog = appendActivity(
+            activityLog,
+            ActivityEntry(
+                atMs = System.currentTimeMillis(),
+                accountId = account.id,
+                accountName = account.name,
+                kind = kind,
+                count = count
+            )
+        )
+        store.saveActivityLog(activityLog)
+        refreshActivityFooter()
+    }
+
+    private fun activityKindLabel(entry: ActivityEntry): String =
+        when (entry.kind) {
+            ActivityKind.DONE -> s("selesai", "finished")
+            ActivityKind.WAITING_APPROVAL -> s(
+                "menunggu persetujuan", "waiting for approval"
+            )
+            ActivityKind.STUCK_SUSPECTED -> s(
+                "diduga macet", "may be stuck"
+            )
+            ActivityKind.SLEPT -> s("ditidurkan", "slept")
+            ActivityKind.WOKEN -> s("dibangunkan", "woken")
+            ActivityKind.BULK_SLEPT -> s(
+                "${entry.count} akun ditidurkan",
+                "${entry.count} accounts slept"
+            )
+            ActivityKind.BULK_WOKEN -> s(
+                "${entry.count} akun dibangunkan",
+                "${entry.count} accounts woken"
+            )
+        }
+
+    /** Log aktivitas ringkas di kaki daftar hub (maks 8 baris). */
+    private fun refreshActivityFooter() {
+        val footer = hubActivityFooter ?: return
+        footer.removeAllViews()
+        if (activityLog.isEmpty()) return
+        footer.addView(
+            label(
+                s("Aktivitas terakhir", "Recent activity"),
+                13f, bold = true, color = inkSecondary
+            ).apply { setPadding(0, 0, 0, dp(4)) }
+        )
+        val now = System.currentTimeMillis()
+        for (entry in activityLog.take(8)) {
+            val bulk = entry.kind == ActivityKind.BULK_SLEPT ||
+                entry.kind == ActivityKind.BULK_WOKEN
+            footer.addView(
+                label(
+                    (if (bulk) {
+                        activityKindLabel(entry)
+                    } else {
+                        "${entry.accountName} — " +
+                            activityKindLabel(entry)
+                    }) + " · " + relativeTimeShort(
+                        entry.atMs, now, uiLang
                     ),
-                    intArrayOf(
-                        Color.parseColor("#34c759"),
-                        Color.argb(82, 120, 120, 128)
+                    13f, color = inkSecondary
+                ).apply {
+                    setPadding(0, dp(2), 0, dp(2))
+                    isSingleLine = false
+                    ellipsize = null
+                }
+            )
+        }
+    }
+
+    /**
+     * Tidur massal akun yang tampil. Akun yang agent-nya
+     * bekerja / menunggu persetujuan dilewati dan dilaporkan —
+     * tombol massal tidak boleh membunuh pekerjaan/keputusan.
+     */
+    private fun bulkSleepVisible() {
+        val plan = bulkSleepPlan(visibleHubAccounts())
+        if (plan.sleepableIds.isEmpty()) return
+        val skipped = plan.skippedBusyIds.size
+        AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Tidurkan ${plan.sleepableIds.size} akun?",
+                    "Sleep ${plan.sleepableIds.size} accounts?"
+                )
+            )
+            .setMessage(
+                s(
+                    "WebView akun-akun yang tampil dimatikan " +
+                        "hemat RAM; sesi login tetap tersimpan." +
+                        if (skipped > 0) {
+                            " $skipped akun yang sedang bekerja / " +
+                                "menunggu persetujuan dilewati."
+                        } else {
+                            ""
+                        },
+                    "The shown accounts' WebViews turn off to " +
+                        "save RAM; logins stay saved." +
+                        if (skipped > 0) {
+                            " $skipped working / waiting accounts " +
+                                "are skipped."
+                        } else {
+                            ""
+                        }
+                )
+            )
+            .setPositiveButton(s("Tidurkan", "Sleep")) { _, _ ->
+                var slept = 0
+                for (id in plan.sleepableIds) {
+                    val account = accounts.firstOrNull {
+                        it.id == id
+                    } ?: continue
+                    if (sleepAccountInternal(account)) slept++
+                }
+                accounts.firstOrNull {
+                    it.id == activeAccountId
+                }?.let { active ->
+                    if (active.sleeping) {
+                        val next = accounts.firstOrNull {
+                            !it.sleeping
+                        }
+                        if (next != null) {
+                            activeAccountId = next.id
+                            store.activeAccountId = next.id
+                            touchAccount(next.id, null)
+                            showAccount(
+                                next.id, loadHome = !vpnState.blocked
+                            )
+                        } else {
+                            showAccount(active.id, loadHome = false)
+                        }
+                    }
+                }
+                if (slept > 0) {
+                    accounts.firstOrNull()?.let {
+                        recordActivity(
+                            ActivityKind.BULK_SLEPT, it, slept
+                        )
+                    }
+                }
+                renderAccounts()
+                toast(
+                    s(
+                        "$slept akun ditidurkan." +
+                            if (skipped > 0) {
+                                " $skipped dilewati (sedang " +
+                                    "bekerja/menunggu)."
+                            } else {
+                                ""
+                            },
+                        "$slept accounts slept." +
+                            if (skipped > 0) {
+                                " $skipped skipped (working/" +
+                                    "waiting)."
+                            } else {
+                                ""
+                            }
                     )
                 )
-                setOnCheckedChangeListener { _, checked ->
-                    if (checked) wakeAccount(account) else sleepAccount(account)
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
+    /**
+     * Bangun massal akun tidur yang tampil. Konfirmasi selalu:
+     * tiap akun bangun = satu WebView hidup (RAM). Tidak
+     * berpindah akun aktif.
+     */
+    private fun bulkWakeVisible() {
+        val ids = bulkWakeIds(visibleHubAccounts())
+        if (ids.isEmpty() || !multiProfileSupported) return
+        AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Bangunkan ${ids.size} akun?",
+                    "Wake ${ids.size} accounts?"
+                )
+            )
+            .setMessage(
+                s(
+                    "Tiap akun bangun memakai RAM untuk WebView-" +
+                        "nya. Membangunkan banyak akun sekaligus " +
+                        "bisa membuat HP lambat. Akun aktif tidak " +
+                        "berpindah.",
+                    "Each awake account uses RAM for its WebView. " +
+                        "Waking many at once can slow the phone. " +
+                        "The active account does not change."
+                )
+            )
+            .setPositiveButton(s("Bangunkan", "Wake")) { _, _ ->
+                var woken = 0
+                for (id in ids) {
+                    val account = accounts.firstOrNull {
+                        it.id == id
+                    } ?: continue
+                    if (wakeAccountInternal(account)) woken++
+                }
+                val active = accounts.firstOrNull {
+                    it.id == activeAccountId
+                }
+                if (active != null && !active.sleeping &&
+                    webViews[active.id]?.parent == null &&
+                    sleepingPlaceholder != null
+                ) {
+                    showAccount(
+                        active.id, loadHome = !vpnState.blocked
+                    )
+                }
+                if (woken > 0) {
+                    accounts.firstOrNull()?.let {
+                        recordActivity(
+                            ActivityKind.BULK_WOKEN, it, woken
+                        )
+                    }
+                }
+                renderAccounts()
+                toast(
+                    s(
+                        "$woken akun dibangunkan.",
+                        "$woken accounts woken."
+                    )
+                )
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
+    // ---------------- Radar status agent ----------------
+
+    /**
+     * Probe berkala halaman akun bangun (round-robin maks 8 per
+     * putaran supaya 50 akun bangun tidak menembak JS serentak).
+     * Hanya saat aplikasi di depan + tidak fail-closed: halaman
+     * yang diblokir VPN tidak boleh dibaca/diklaim apa-apa.
+     */
+    private val agentProbeRunnable = object : Runnable {
+        override fun run() {
+            if (!mainUiStarted) return
+            if (activityResumed && !vpnState.blocked) {
+                val awake = accounts.filter {
+                    !it.sleeping && webViews[it.id] != null
+                }
+                if (awake.isNotEmpty()) {
+                    val batch = minOf(8, awake.size)
+                    repeat(batch) {
+                        val account = awake[
+                            agentProbeCursor % awake.size
+                        ]
+                        agentProbeCursor++
+                        webViews[account.id]?.let { web ->
+                            probeAgentStatus(web, account.id)
+                        }
+                    }
                 }
             }
-        )
-        row.addView(
-            smallButton("…") { accountMenuDialog(account) }.apply {
-                contentDescription = s(
-                    "Menu akun ${account.name}", "Account menu for ${account.name}"
-                )
-                textSize = 20f
-                minWidth = dp(48)
-                minimumWidth = dp(48)
-                setPadding(dp(6), dp(4), dp(6), dp(4))
+            mainHandler.postDelayed(this, AGENT_PROBE_MS)
+        }
+    }
+
+    /**
+     * Baca sinyal agent dari halaman akun itu sendiri: boolean
+     * tombol Stop, pasangan Allow/Deny, kotak chat, + panjang
+     * teks halaman sebagai angka kemajuan. Isi chat tidak
+     * pernah keluar dari halaman.
+     */
+    private fun probeAgentStatus(web: WebView, accountId: String) {
+        if (vpnState.blocked) return
+        val host = web.url?.let { Uri.parse(it).host } ?: return
+        if (!isInAppHost(host)) return
+        val script = """
+            (function(){try{
+              var stop=false,allow=false,deny=false,waiting=false;
+              var els=document.querySelectorAll(
+                'button,[role="button"]');
+              for(var i=0;i<els.length&&i<300;i++){
+                var el=els[i];
+                if(el.offsetParent===null&&
+                   el.getClientRects().length===0)continue;
+                var tx=((el.innerText||el.textContent||'')+' '+
+                  (el.getAttribute('aria-label')||''))
+                  .trim().toLowerCase();
+                if(tx==='stop'||tx==='stop generating'||
+                   tx==='berhenti'||tx==='hentikan'||
+                   tx.indexOf('stop generating')>=0||
+                   tx.indexOf('stop response')>=0)stop=true;
+                if(tx==='allow'||tx==='allow once'||
+                   tx==='always allow'||tx==='approve'||
+                   tx==='izinkan'||tx==='setujui')allow=true;
+                if(tx==='deny'||tx==='reject'||tx==='tolak'||
+                   tx==='decline')deny=true;
+              }
+              if(!allow||!deny){
+                var body=(document.body&&
+                  document.body.innerText||'')
+                  .slice(0,6000).toLowerCase();
+                waiting=body.indexOf('waiting for approval')>=0||
+                  body.indexOf('menunggu persetujuan')>=0;
+              }
+              var composer=!!document.querySelector(
+                'textarea,[contenteditable="true"]');
+              var len=document.body?
+                (document.body.innerText||'').length:0;
+              return [stop?1:0,((allow&&deny)||waiting)?1:0,
+                composer?1:0,len].join(',');
+            }catch(e){return ''}})()
+        """.trimIndent()
+        web.evaluateJavascript(script) { raw ->
+            val parts = raw?.trim('"')?.split(",")
+                ?: return@evaluateJavascript
+            if (parts.size != 4) return@evaluateJavascript
+            val account = accounts.firstOrNull { it.id == accountId }
+                ?: return@evaluateJavascript
+            if (account.sleeping) return@evaluateJavascript
+            val statusBefore = agentTracker.statusFor(
+                accountId, false
+            )
+            val event = agentTracker.onProbe(
+                accountId,
+                AgentSignals(
+                    hasStopButton = parts[0] == "1",
+                    hasApprovalPrompt = parts[1] == "1",
+                    hasComposer = parts[2] == "1",
+                    pageTextLength = parts[3].toIntOrNull() ?: 0
+                ),
+                System.currentTimeMillis()
+            )
+            if (event != null) handleAgentEvent(account, event)
+            updateBellBadge()
+            // Refresh hub hanya bila status benar-benar berubah:
+            // probe 15 detik tidak boleh membangun ulang chip/
+            // baris di bawah jari pengguna tanpa sebab.
+            if (hubSheet != null &&
+                (event != null ||
+                    agentTracker.statusFor(accountId, false) !=
+                    statusBefore)
+            ) {
+                refreshHub()
             }
+        }
+    }
+
+    private fun handleAgentEvent(
+        account: Account,
+        event: AgentEvent
+    ) {
+        // Sedang menatap akun itu sendiri: selesai = sudah
+        // dilihat, tanpa notifikasi/log berisik.
+        val watching = account.id == activeAccountId &&
+            activityResumed && hubSheet == null
+        if (event == AgentEvent.DONE && watching) {
+            agentTracker.acknowledgeDone(account.id)
+            return
+        }
+        recordActivity(
+            when (event) {
+                AgentEvent.DONE -> ActivityKind.DONE
+                AgentEvent.WAITING_APPROVAL ->
+                    ActivityKind.WAITING_APPROVAL
+                AgentEvent.STUCK_SUSPECTED ->
+                    ActivityKind.STUCK_SUSPECTED
+            },
+            account
         )
-        return row
+        if (!watching) {
+            EventNotifications.notifyAgentEvent(
+                this, store, account.id, account.name, event
+            )
+        }
     }
 
     private fun switchAccount(id: String) {
         closeDrawer()
+        closeHub()
+        // Membuka akun = tanda Selesai radar sudah dilihat.
+        agentTracker.acknowledgeDone(id)
         if (!multiProfileSupported &&
             accounts.firstOrNull()?.id != id
         ) {
@@ -1460,10 +2686,16 @@ class MainActivity : AppCompatActivity() {
      * tetap tersimpan sehingga bangun tidak perlu login ulang selama
      * sesi server masih valid. VPN global + isolasi tidak berubah.
      */
-    private fun sleepAccount(account: Account) {
-        if (account.sleeping) return
+    /**
+     * Inti tidur tanpa toast/render/pindah akun (dipakai tidur
+     * massal). Status radar dihapus: WebView mati tidak boleh
+     * mengklaim agent selesai/macet/menunggu.
+     */
+    private fun sleepAccountInternal(account: Account): Boolean {
+        if (account.sleeping) return false
         account.sleeping = true
         saveAccounts()
+        agentTracker.forget(account.id)
         webViews.remove(account.id)?.let { web ->
             (web.parent as? ViewGroup)?.removeView(web)
             web.stopLoading()
@@ -1476,6 +2708,12 @@ class MainActivity : AppCompatActivity() {
         }
         cancelMediaForAccount(account.id)
         AppLog.log("account_slept")
+        return true
+    }
+
+    private fun sleepAccount(account: Account) {
+        if (!sleepAccountInternal(account)) return
+        recordActivity(ActivityKind.SLEPT, account)
         toast(
             s(
                 "Akun ${account.name} ditidurkan. WebView dimatikan " +
@@ -1501,6 +2739,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Inti bangun tanpa pindah akun aktif (dipakai bangun
+     * massal): WebView dibuat + beranda dimuat bila tidak
+     * fail-closed, supaya radar/sesi bisa terbaca. Saat VPN
+     * memblokir, halaman tidak dimuat sama sekali.
+     */
+    private fun wakeAccountInternal(account: Account): Boolean {
+        if (!account.sleeping) return false
+        if (!multiProfileSupported &&
+            accounts.firstOrNull()?.id != account.id
+        ) {
+            return false
+        }
+        account.sleeping = false
+        saveAccounts()
+        AppLog.log("account_woken")
+        val web = webViews.getOrPut(account.id) {
+            createWebView(account.id)
+        }
+        if (!vpnState.blocked && !testNoHome && web.url == null) {
+            web.loadUrl(HOME_URL)
+        }
+        return true
+    }
+
     /** Bangunkan akun tidur: WebView dibuat lagi, sesi profil dipakai. */
     private fun wakeAccount(account: Account) {
         if (!account.sleeping) return
@@ -1518,9 +2781,8 @@ class MainActivity : AppCompatActivity() {
             renderAccounts()
             return
         }
-        account.sleeping = false
-        saveAccounts()
-        AppLog.log("account_woken")
+        if (!wakeAccountInternal(account)) return
+        recordActivity(ActivityKind.WOKEN, account)
         activeAccountId = account.id
         store.activeAccountId = account.id
         touchAccount(account.id, null)
@@ -1710,10 +2972,8 @@ class MainActivity : AppCompatActivity() {
         }
         if (changed) {
             saveAccounts()
-            // Status kecil di baris akun harus ikut berubah.
-            if (::accountArea.isInitialized) {
-                renderAccounts()
-            }
+            // Status kecil di baris hub harus ikut berubah.
+            renderAccounts()
         }
     }
 
@@ -1783,7 +3043,7 @@ class MainActivity : AppCompatActivity() {
             if (account.sessionStatus != status) {
                 account.sessionStatus = status
                 saveAccounts()
-                if (::accountArea.isInitialized) renderAccounts()
+                renderAccounts()
             }
         }
     }
@@ -2429,6 +3689,8 @@ class MainActivity : AppCompatActivity() {
         val tourWasShowing = tourOverlay != null
         val tourStep = tourStepIndex
         val tourDoneCallback = tourOnDone
+        val tourModeWas = tourMode
+        closeHub()
         closePopup()
         clearTourHighlight()
         tourOverlay = null
@@ -2443,6 +3705,7 @@ class MainActivity : AppCompatActivity() {
         renderState()
         if (tourWasShowing) {
             tourOnDone = tourDoneCallback
+            tourMode = tourModeWas
             showTourOverlay()
             showTourStep(tourStep)
         }
@@ -2617,6 +3880,7 @@ class MainActivity : AppCompatActivity() {
      * mengikuti langkah. Lewati selalu ada.
      */
     private fun showTourFirstRun() {
+        tourMode = TourMode.FIRST_RUN
         tourOnDone = {
             store.onboardingTourDone = true
         }
@@ -2627,97 +3891,237 @@ class MainActivity : AppCompatActivity() {
     /** Tour dari menu ☰ → Pengaturan → Ulangi tour. */
     private fun showTourReplay() {
         if (!mainUiStarted) return
+        tourMode = TourMode.REPLAY
         tourOnDone = {}
         closeDrawer()
         // Tunggu drawer menutup supaya langkah 1 (☰) terlihat bersih.
         mainHandler.postDelayed({ showTourOverlay() }, 350)
     }
 
+    /**
+     * Tour "Yang baru" sekali tampil (pengguna lama hasil
+     * update). Dilewati = tetap ditandai sudah dilihat, tidak
+     * pernah dipaksa lagi.
+     */
+    private fun showWhatsNew() {
+        if (!mainUiStarted || tourOverlay != null) return
+        tourMode = TourMode.WHATS_NEW
+        tourOnDone = {
+            store.whatsNewSeenVersion = WHATS_NEW_VERSION
+        }
+        showTourOverlay()
+    }
+
     private data class TourStep(val title: String, val body: String)
 
-    private fun tourSteps(): List<TourStep> = listOf(
+    private fun tourSteps(): List<TourStep> =
+        if (tourMode == TourMode.WHATS_NEW) {
+            whatsNewSteps()
+        } else {
+            firstRunTourSteps()
+        }
+
+    /** Tour "Yang baru" sekali tampil untuk pengguna lama. */
+    private fun whatsNewSteps(): List<TourStep> = listOf(
         TourStep(
-            s("1. Tombol menu ☰", "1. The ☰ menu button"),
             s(
-                "Selamat datang! Layar utama sengaja bersih: halaman " +
-                    "Muse besar di tengah. Semua menu ada di balik tombol " +
-                    "garis tiga ☰ di kiri atas — yang sedang dilingkari " +
-                    "biru itu. Ketuk tombol itu kapan saja untuk membuka " +
-                    "menu, ketuk di luar menu untuk menutupnya.",
-                "Welcome! The main screen is clean on purpose: the Muse " +
-                    "page is big in the middle. Every menu lives behind " +
-                    "the three-line ☰ button at the top left — the one " +
-                    "circled in blue. Tap it anytime to open the menu, " +
-                    "tap outside the menu to close it."
+                "Yang baru: hub akun full-screen",
+                "What's new: full-screen account hub"
+            ),
+            s(
+                "Daftar akun sekarang layar penuh sendiri — yang " +
+                    "sedang terbuka ini. Cari nama/email, saring " +
+                    "lewat chip (Semua, Bangun, Tidur, Pin, " +
+                    "Bekerja, Perlu keputusan), urutkan, dan " +
+                    "tidurkan/bangunkan akun yang tampil sekaligus. " +
+                    "Toggle Nyaman/Ringkas mengatur kepadatan baris " +
+                    "dan diingat. Pin akun penting supaya selalu " +
+                    "di atas (tekan lama barisnya). Daftar tetap " +
+                    "ringan walau akunmu puluhan.",
+                "The account list is now its own full screen — " +
+                    "the one open now. Search by name/e-mail, " +
+                    "filter with the chips (All, Awake, Sleeping, " +
+                    "Pinned, Working, Needs decision), sort, and " +
+                    "sleep/wake the shown accounts in bulk. The " +
+                    "Comfortable/Compact toggle sets row density " +
+                    "and is remembered. Pin important accounts " +
+                    "to keep them on top (long-press a row). The " +
+                    "list stays light even with dozens of accounts."
             )
         ),
         TourStep(
-            s("2. Daftar akunmu", "2. Your account list"),
             s(
-                "Menu sudah terbuka. Di bagian Akun ada daftar akunmu. " +
-                    "Tiap akun login sendiri dan tidak tercampur. Status " +
-                    "di bawah nama jujur: \"Sudah login\" atau \"Belum " +
-                    "login\". Ketuk nama akun untuk berpindah — menu " +
-                    "langsung menutup. Switch hijau On/Off: On = bangun, " +
-                    "Off = tidur hemat RAM (login tetap tersimpan). " +
-                    "Tombol \"…\" membuka menu akun: email, cookie, ganti " +
-                    "nama, hapus.",
-                "The menu is open now. Under Accounts is your account " +
-                    "list. Each account signs in separately and they " +
-                    "never mix. The status under the name is honest: " +
-                    "\"Signed in\" or \"Not signed in\". Tap an account " +
-                    "name to switch — the menu closes right away. The " +
-                    "green On/Off switch: On = awake, Off = sleeping to " +
-                    "save RAM (the login stays saved). The \"…\" button " +
-                    "opens the account menu: e-mail, cookie, rename, delete."
+                "Titik radar + lonceng keputusan",
+                "Radar dots + decision bell"
+            ),
+            s(
+                "Titik warna di tiap baris adalah status agent " +
+                    "dari halamannya sendiri: biru bekerja, hijau " +
+                    "selesai belum dilihat, oranye diduga macet, " +
+                    "merah menunggu persetujuanmu. Lonceng 🔔 di " +
+                    "bar atas menghitung akun yang butuh " +
+                    "keputusanmu; ketuk untuk melompat ke akunnya. " +
+                    "Persetujuan tetap hanya bisa diklik di " +
+                    "halaman Muse akun itu — tidak pernah dari " +
+                    "daftar ini. Angka token/kuota tidak " +
+                    "ditampilkan karena tidak ada jalur resmi " +
+                    "untuk membacanya.",
+                "The colored dot on each row is the agent status " +
+                    "from its own page: blue working, green done " +
+                    "and unseen, orange possibly stuck, red " +
+                    "waiting for your approval. The 🔔 bell in " +
+                    "the top bar counts accounts that need your " +
+                    "decision; tap it to jump to the account. " +
+                    "Approval can still only be tapped on that " +
+                    "Muse account page — never from this list. " +
+                    "Token/quota numbers are not shown because " +
+                    "there is no official way to read them."
+            )
+        ),
+        TourStep(
+            s("Itu saja", "That's it"),
+            s(
+                "Menu ☰ sekarang ramping: pintu daftar akun, " +
+                    "Jalur internet, dan Pengaturan. Ketuk nama " +
+                    "akun aktif di bar atas juga membuka daftar " +
+                    "akun. Tour ini tidak tampil lagi; ulangi tour " +
+                    "lengkap kapan saja di ☰, Pengaturan, Ulangi " +
+                    "tour.",
+                "The ☰ menu is slim now: the account list door, " +
+                    "Internet route, and Settings. Tapping the " +
+                    "active account name in the top bar also " +
+                    "opens the account list. This tour will not " +
+                    "show again; replay the full tour anytime in " +
+                    "☰, Settings, Replay the tour."
+            )
+        )
+    )
+
+    private fun firstRunTourSteps(): List<TourStep> = listOf(
+        TourStep(
+            s("1. Tombol menu ☰ + lonceng 🔔", "1. The ☰ menu + 🔔 bell"),
+            s(
+                "Selamat datang! Layar utama sengaja bersih: " +
+                    "halaman Muse besar di tengah. Tombol garis " +
+                    "tiga ☰ di kiri atas — yang dilingkari biru — " +
+                    "membuka menu (daftar akun, Jalur internet, " +
+                    "Pengaturan). Lonceng 🔔 di bar atas menghitung " +
+                    "akun yang menunggu keputusanmu. Ketuk nama " +
+                    "akun aktif untuk membuka daftar akun.",
+                "Welcome! The main screen is clean on purpose: " +
+                    "the Muse page is big in the middle. The " +
+                    "three-line ☰ button at the top left — circled " +
+                    "in blue — opens the menu (account list, " +
+                    "Internet route, Settings). The 🔔 bell in " +
+                    "the top bar counts accounts waiting for your " +
+                    "decision. Tap the active account name to " +
+                    "open the account list."
+            )
+        ),
+        TourStep(
+            s("2. Hub akun full-screen", "2. Full-screen account hub"),
+            s(
+                "Ini daftar akunmu, layar penuh. Tiap akun login " +
+                    "sendiri dan tidak tercampur; status di bawah " +
+                    "nama jujur: \"Sudah login\" atau \"Belum " +
+                    "login\". Ketuk baris untuk berpindah. Switch " +
+                    "hijau On/Off: On = bangun, Off = tidur hemat " +
+                    "RAM (login tetap tersimpan). Cari, saring " +
+                    "lewat chip, urutkan, pin akun penting (tekan " +
+                    "lama), dan atur kepadatan Nyaman/Ringkas — " +
+                    "daftar tetap ringan walau akun puluhan.",
+                "This is your account list, full-screen. Each " +
+                    "account signs in separately and they never " +
+                    "mix; the status under the name is honest: " +
+                    "\"Signed in\" or \"Not signed in\". Tap a row " +
+                    "to switch. The green On/Off switch: On = " +
+                    "awake, Off = sleeping to save RAM (the login " +
+                    "stays saved). Search, filter with chips, " +
+                    "sort, pin important accounts (long-press), " +
+                    "and set Comfortable/Compact density — the " +
+                    "list stays light even with dozens of accounts."
             )
         ),
         TourStep(
             s("3. Tambah akun", "3. Add an account"),
             s(
-                "Mau akun kedua? Ketuk tombol \"+ Tambah akun\" yang " +
-                    "dilingkari biru, beri nama, lalu login di halaman " +
-                    "Muse seperti biasa. Ulangi untuk akun berikutnya — " +
-                    "semuanya tetap terpisah.",
+                "Mau akun kedua? Ketuk tombol \"+ Tambah akun\" " +
+                    "yang dilingkari biru, beri nama, lalu login " +
+                    "di halaman Muse seperti biasa. Ulangi untuk " +
+                    "akun berikutnya — semuanya tetap terpisah. " +
+                    "Tombol \"…\" di tiap baris membuka menu akun: " +
+                    "pin, email, cookie, ganti nama, hapus.",
                 "Want a second account? Tap the blue-circled " +
-                    "\"+ Add account\" button, give it a name, then sign " +
-                    "in on the Muse page as usual. Repeat for the next " +
-                    "account — they all stay separate."
+                    "\"+ Add account\" button, give it a name, " +
+                    "then sign in on the Muse page as usual. " +
+                    "Repeat for the next account — they all stay " +
+                    "separate. The \"…\" button on each row opens " +
+                    "the account menu: pin, e-mail, cookies, " +
+                    "rename, delete."
             )
         ),
         TourStep(
-            s("4. Switch VPN (boleh dilewati)", "4. The VPN switch (optional)"),
             s(
-                "Di bagian Jalur internet ada status, IP kamu, dan " +
-                    "switch VPN yang dilingkari biru. VPN tidak wajib. " +
-                    "Kalau mau memakai: ketuk \"Impor file .conf\", pilih " +
-                    "file .conf dari penyedia VPN-mu, lalu nyalakan " +
-                    "switch VPN. Selama VPN menyambung atau gagal, " +
-                    "halaman diblokir supaya IP aslimu tidak bocor. " +
-                    "Android hanya mengizinkan satu VPN aktif.",
-                "Under Internet route you see the status, your IP, and " +
-                    "the blue-circled VPN switch. The VPN is optional. " +
-                    "To use it: tap \"Import .conf file\", pick the " +
-                    ".conf file from your VPN provider, then turn the " +
-                    "VPN switch on. While the VPN is connecting or has " +
-                    "failed, pages are blocked so your real IP cannot " +
-                    "leak. Android allows only one active VPN."
+                "4. Titik radar + kotak keputusan",
+                "4. Radar dots + decision inbox"
+            ),
+            s(
+                "Titik warna di tiap baris: biru agent bekerja, " +
+                    "hijau selesai belum dilihat, oranye diduga " +
+                    "macet, merah menunggu persetujuanmu. Chip " +
+                    "\"Perlu keputusan\" dan lonceng 🔔 mengumpulkan " +
+                    "akun yang butuh kamu; ketuk akun untuk " +
+                    "melompat ke halamannya. Persetujuan hanya " +
+                    "bisa diklik di halaman Muse akun itu — " +
+                    "tidak pernah dari daftar ini.",
+                "The colored dot on each row: blue agent " +
+                    "working, green done and unseen, orange " +
+                    "possibly stuck, red waiting for your " +
+                    "approval. The \"Needs decision\" chip and " +
+                    "the 🔔 bell collect accounts that need you; " +
+                    "tap an account to jump to its page. Approval " +
+                    "can only be tapped on that Muse account " +
+                    "page — never from this list."
             )
         ),
         TourStep(
-            s("5. Pengaturan, lalu selesai", "5. Settings, then done"),
+            s("5. Switch VPN (boleh dilewati)", "5. The VPN switch (optional)"),
+            s(
+                "Di menu ☰ bagian Jalur internet ada status, IP " +
+                    "kamu, dan switch VPN yang dilingkari biru. " +
+                    "VPN tidak wajib. Kalau mau memakai: ketuk " +
+                    "\"Impor file .conf\", pilih file .conf dari " +
+                    "penyedia VPN-mu, lalu nyalakan switch VPN. " +
+                    "Selama VPN menyambung atau gagal, halaman " +
+                    "diblokir supaya IP aslimu tidak bocor. " +
+                    "Android hanya mengizinkan satu VPN aktif.",
+                "In the ☰ menu under Internet route you see the " +
+                    "status, your IP, and the blue-circled VPN " +
+                    "switch. The VPN is optional. To use it: tap " +
+                    "\"Import .conf file\", pick the .conf file " +
+                    "from your VPN provider, then turn the VPN " +
+                    "switch on. While the VPN is connecting or " +
+                    "has failed, pages are blocked so your real " +
+                    "IP cannot leak. Android allows only one " +
+                    "active VPN."
+            )
+        ),
+        TourStep(
+            s("6. Pengaturan, lalu selesai", "6. Settings, then done"),
             s(
                 "Di bagian Pengaturan ada semuanya: Privasi, Tes " +
-                    "kebocoran, Bahasa, Pembaruan, Diagnostik, Folder " +
-                    "unduhan, Notifikasi, dan Ulangi tour kalau mau " +
-                    "melihat tour ini lagi. Di bawah halaman Muse ada " +
-                    "tombol kembali, maju, Muat ulang, dan Beranda. " +
-                    "Selesai — selamat memakai Muse Deck!",
-                "Under Settings is everything else: Privacy, Leak test, " +
-                    "Language, Updates, Diagnostics, Download folder, " +
-                    "Notifications, and Replay the tour if you want to " +
-                    "see this tour again. Below the Muse page are back, " +
-                    "forward, Reload, and Home. Done — enjoy Muse Deck!"
+                    "kebocoran, Bahasa, Pembaruan, Diagnostik, " +
+                    "Unduhan, Notifikasi, dan Ulangi tour kalau " +
+                    "mau melihat tour ini lagi. Di bawah halaman " +
+                    "Muse ada tombol kembali, maju, Muat ulang, " +
+                    "dan Beranda. Selesai — selamat memakai " +
+                    "Muse Deck!",
+                "Under Settings is everything else: Privacy, " +
+                    "Leak test, Language, Updates, Diagnostics, " +
+                    "Downloads, Notifications, and Replay the " +
+                    "tour if you want to see this tour again. " +
+                    "Below the Muse page are back, forward, " +
+                    "Reload, and Home. Done — enjoy Muse Deck!"
             )
         )
     )
@@ -2884,35 +4288,56 @@ class MainActivity : AppCompatActivity() {
         } else {
             s("Lanjut", "Next")
         }
-        // Tunjuk elemen nyata: langkah 1 drawer tertutup (☰ terlihat),
-        // langkah lain drawer terbuka + scroll ke bagian terkait.
+        // Tunjuk elemen nyata: langkah hub membuka sheet akun,
+        // langkah VPN/Pengaturan membuka drawer, sisanya layar
+        // utama bersih. Kartu tour selalu di atas sheet.
         clearTourHighlight()
-        when (tourStepIndex) {
-            0 -> {
-                closeDrawer()
-                highlightTourTarget(menuButton)
+        if (tourMode == TourMode.WHATS_NEW) {
+            when (tourStepIndex) {
+                0, 1 -> {
+                    openHub(HubFilter.ALL)
+                    hubChipsRow?.let { highlightTourTarget(it) }
+                }
+                else -> {
+                    closeHub()
+                    closeDrawer()
+                    highlightTourTarget(menuButton)
+                }
             }
-            1 -> {
-                openDrawer()
-                drawerScroll.post { drawerScroll.smoothScrollTo(0, 0) }
-                highlightTourTarget(accountSection)
-            }
-            2 -> {
-                openDrawer()
-                drawerScroll.post { drawerScroll.smoothScrollTo(0, 0) }
-                addAccountBtn?.let { highlightTourTarget(it) }
-            }
-            3 -> {
-                openDrawer()
-                scrollDrawerTo(vpnSection)
-                highlightTourTarget(vpnSwitch)
-            }
-            else -> {
-                openDrawer()
-                scrollDrawerTo(settingsSection)
-                highlightTourTarget(settingsSection)
+        } else {
+            when (tourStepIndex) {
+                0 -> {
+                    closeHub()
+                    closeDrawer()
+                    highlightTourTarget(menuButton)
+                }
+                1 -> {
+                    openHub(HubFilter.ALL)
+                    hubListView?.let { highlightTourTarget(it) }
+                }
+                2 -> {
+                    openHub(HubFilter.ALL)
+                    addAccountBtn?.let { highlightTourTarget(it) }
+                }
+                3 -> {
+                    openHub(HubFilter.ALL)
+                    hubChipsRow?.let { highlightTourTarget(it) }
+                }
+                4 -> {
+                    closeHub()
+                    openDrawer()
+                    scrollDrawerTo(vpnSection)
+                    highlightTourTarget(vpnSwitch)
+                }
+                else -> {
+                    closeHub()
+                    openDrawer()
+                    scrollDrawerTo(settingsSection)
+                    highlightTourTarget(settingsSection)
+                }
             }
         }
+        tourOverlay?.bringToFront()
     }
 
     private fun scrollDrawerTo(section: View) {
@@ -2947,7 +4372,13 @@ class MainActivity : AppCompatActivity() {
         clearTourHighlight()
         tourOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
         tourOverlay = null
+        closeHub()
         closeDrawer()
+        if (tourMode == TourMode.FIRST_RUN) {
+            // Pengguna baru sudah dapat fitur yang sama di tour
+            // pertama: "Yang baru" tidak perlu tampil sesudahnya.
+            store.whatsNewSeenVersion = WHATS_NEW_VERSION
+        }
         val done = tourOnDone
         tourOnDone = null
         done?.invoke()
@@ -3070,9 +4501,19 @@ class MainActivity : AppCompatActivity() {
                 // Status login dari bukti halaman; SPA Muse
                 // merender form/chat belakangan, probe diulang.
                 probeSessionStatus(view, accountId)
+                if (!isPopup) probeAgentStatus(view, accountId)
                 for (delayMs in longArrayOf(2_500L, 6_000L)) {
                     mainHandler.postDelayed(
-                        { if (view.isAttachedToWindow) probeSessionStatus(view, accountId) },
+                        {
+                            if (view.isAttachedToWindow) {
+                                probeSessionStatus(view, accountId)
+                            }
+                            if (!isPopup &&
+                                webViews[accountId] === view
+                            ) {
+                                probeAgentStatus(view, accountId)
+                            }
+                        },
                         delayMs
                     )
                 }
@@ -4019,6 +5460,11 @@ class MainActivity : AppCompatActivity() {
         val index = accounts.indexOfFirst { it.id == account.id }
         val items = mutableListOf(
             s("Info akun", "Account info"),
+            if (account.pinned) {
+                s("Lepas pin", "Unpin")
+            } else {
+                s("Pin di atas", "Pin on top")
+            },
             s("Ganti nama akun", "Rename account"),
             s("Email login", "Login email"),
             s("Cookie sesi", "Session cookies"),
@@ -4052,6 +5498,8 @@ class MainActivity : AppCompatActivity() {
                             renderAccounts()
                         }
                     s("Info akun", "Account info") -> accountInfoDialog(account)
+                    s("Pin di atas", "Pin on top"),
+                    s("Lepas pin", "Unpin") -> togglePin(account)
                     s("Email login", "Login email") -> emailDialog(account)
                     s("Cookie sesi", "Session cookies") -> cookieDialog(account)
                     s("Tidurkan akun (hemat RAM)", "Sleep account (save RAM)") ->
@@ -4469,6 +5917,11 @@ class MainActivity : AppCompatActivity() {
         }
         store.clearMediaDecisionsForAccount(account.id)
         store.deleteAccountCookies(account.id)
+        agentTracker.forget(account.id)
+        activityLog = activityLog.filter {
+            it.accountId != account.id
+        }
+        store.saveActivityLog(activityLog)
         forcedSleepingOriginal.remove(account.id)
         accounts.removeAll { it.id == account.id }
         if (accounts.isEmpty()) {
@@ -5074,6 +6527,24 @@ class MainActivity : AppCompatActivity() {
                     s("bangun", "awake")
                 }
             )
+            appendLine(
+                s("Status agent: ", "Agent status: ") +
+                    (agentStatusLabel(
+                        agentTracker.statusFor(
+                            account.id, account.sleeping
+                        )
+                    ) ?: if (account.sleeping) {
+                        s("tidur", "sleeping")
+                    } else {
+                        s(
+                            "tidak sedang bekerja / belum diketahui",
+                            "not working / not known yet"
+                        )
+                    })
+            )
+            if (account.pinned) {
+                appendLine(s("Pin: di atas daftar", "Pinned on top"))
+            }
             appendLine(
                 relativeTimeLabel(
                     account.lastActiveMs, System.currentTimeMillis(), uiLang
@@ -5742,6 +7213,10 @@ class MainActivity : AppCompatActivity() {
                 ) + mark(store.notifyVpnEvents),
                 s("Download selesai", "Download finished") +
                     mark(store.notifyDownloads),
+                s(
+                    "Agent selesai / menunggu persetujuan",
+                    "Agent done / waiting for approval"
+                ) + mark(store.notifyAgentEvents),
                 s("Suara notifikasi", "Notification sound") +
                     mark(store.notifySound)
             ),
@@ -5758,6 +7233,11 @@ class MainActivity : AppCompatActivity() {
                         EventNotifications.cancelDownloadProgress(this)
                     }
                     store.notifyDownloads
+                }
+                2 -> {
+                    store.notifyAgentEvents =
+                        !store.notifyAgentEvents
+                    store.notifyAgentEvents
                 }
                 else -> {
                     store.notifySound = !store.notifySound
@@ -6498,6 +7978,9 @@ class MainActivity : AppCompatActivity() {
         """
 
         private const val HOME_URL = "https://muse.ai"
+
+        /** Jeda probe radar status agent (round-robin). */
+        private const val AGENT_PROBE_MS = 15_000L
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val MONITOR_INTERVAL_MS = 20_000L
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000

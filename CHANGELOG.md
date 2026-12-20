@@ -5,6 +5,31 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Ultra-compact account hub + agent radar + decision inbox
+  (desktop and Android, unreleased).** Accounts now live in a
+  compact hub — search, filter chips (All / Awake / Sleeping /
+  Pinned / Working / Needs decision), sort, pin favourites to
+  the top, sleep/wake everything shown at once, and a short
+  recent-activity list. Rows are **Compact by default** on both
+  platforms; the **Comfortable** toggle stays, is remembered,
+  and an explicitly saved choice is never overwritten by the
+  new default. On Android the hub is its own full screen (tap
+  the active account name, the bell, or **Accounts (n) ›** in
+  the now-slim ☰ menu, which keeps only Internet route and
+  Settings); on desktop it is the sidebar hub plus a
+  full-screen account sheet. A coloured radar dot per account
+  shows the agent state read from that account's own page —
+  working, done and unseen, waiting for your approval, or
+  *possibly stuck*, which is a suspicion (working for a long
+  time with no page change), not a verdict. The 🔔 decision
+  inbox only collects and jumps to accounts that need you:
+  approvals are never executed from the inbox, only on the
+  Muse account page itself. No token/quota numbers are shown —
+  there is no official source for them, so none are invented.
+  The first-run tour is now 6 steps over the real UI, and
+  existing users updating get a one-time 3-step "What's new"
+  tour (skippable, never shown again).
+
 - **Drawer sidebar + phone-like windows (desktop, unreleased).**
   The ☰ button hides/shows the sidebar (remembered across
   restarts); drag the window as narrow as a phone (380px) and the
