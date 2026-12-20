@@ -743,9 +743,10 @@ def main():
              contains="Fail-closed (selalu nyala)")
     wait_for("privasi: ringkasan akun", contains="Akun aktif")
     wait_for("privasi: RAM", contains="RAM aplikasi")
-    wait_for("privasi: unduhan terakhir",
-             contains="Belum ada unduhan")
-    wait_for("privasi: impor .conf", text="Impor file .conf")
+    scroll_page_until(contains="Belum ada unduhan")
+    print("[ok] privasi: unduhan terakhir", flush=True)
+    scroll_page_until(text="Impor file .conf")
+    print("[ok] privasi: impor .conf", flush=True)
     screenshot("privacy-open")
     print("[ok] layar Privasi tampil", flush=True)
 
