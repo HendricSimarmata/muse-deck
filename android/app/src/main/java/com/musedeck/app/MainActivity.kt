@@ -1723,8 +1723,8 @@ class MainActivity : AppCompatActivity() {
                 )
             state.status == VpnStatus.CONNECTING ->
                 Color.argb(38, 255, 149, 0) to s(
-                    "VPN menyambung… (fail-closed)",
-                    "VPN connecting… (fail-closed)"
+                    "Menyambung VPN… (fail-closed)",
+                    "Connecting VPN… (fail-closed)"
                 )
             state.status == VpnStatus.FAILED ->
                 Color.argb(38, 255, 59, 48) to s(
