@@ -919,6 +919,9 @@ def main():
         print("[ok] consent VpnService disetujui", flush=True)
     else:
         print("[info] dialog consent tidak tampil (mungkin sudah pernah disetujui)", flush=True)
+    # Status menyambung paling jujur terlihat di overlay Chat
+    # (kartu Privasi bisa sedang ter-scroll ke bawah).
+    open_chat()
     wait_for("status Menyambung VPN", contains="Menyambung VPN", timeout=20)
     screenshot("vpn-connecting")
     # Endpoint dummy tidak akan pernah menjawab: harus berakhir FAILED
