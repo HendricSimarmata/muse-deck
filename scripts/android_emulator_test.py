@@ -353,6 +353,12 @@ def tap_account_row(name):
     # aktif juga tampil di bar atas (di belakang hub); baris hub
     # adalah node berteks sama jauh di bawah bar atas.
     open_hub()
+    height = screen_height()
+    for _ in range(6):
+        adb("shell", "input", "swipe", str(screen_width() // 2),
+            str(int(height * 0.45)), str(screen_width() // 2),
+            str(int(height * 0.72)), "250")
+    time.sleep(0.8)
     for _ in range(22):
         matches = [n for n in find_all(dump_ui(), text=name)
                    if bounds_center(n)[1] > 250]
