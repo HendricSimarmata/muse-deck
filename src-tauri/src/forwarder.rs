@@ -514,7 +514,9 @@ fn dial_http(
         .nth(1)
         .and_then(|code| code.parse().ok())
         .unwrap_or(0);
-    if status != 200 {
+    // CONNECT success is any 2xx, not only 200; some proxies answer
+    // 204/201 and the route was refused despite working.
+    if !(200..300).contains(&status) {
         return Err(invalid("upstream HTTP proxy refused CONNECT"));
     }
     Ok(stream)

@@ -161,30 +161,105 @@ fun isolationScript(effective: EffectiveIsolation): String {
     var LANG = $lang;
     if (ZONE) {
       var OrigDTF = Intl.DateTimeFormat;
-      var offsetMinutes = null;
-      try {
-        var parts = new OrigDTF('en-US', { timeZone: ZONE, timeZoneName: 'longOffset' })
-          .formatToParts(new Date());
-        for (var i = 0; i < parts.length; i++) {
-          if (parts[i].type === 'timeZoneName') {
-            var m = /GMT([+-])(\d{1,2})(?::(\d{2}))?/.exec(parts[i].value);
-            if (m) {
-              var sign = m[1] === '-' ? 1 : -1;
-              offsetMinutes = sign * (parseInt(m[2], 10) * 60 + parseInt(m[3] || '0', 10));
-            } else if (parts[i].value === 'GMT') { offsetMinutes = 0; }
+      // Offset dihitung PER TANGGAL, bukan sekali saat halaman
+      // dimuat: zona ber-DST punya offset berbeda di musim lain,
+      // dan halaman yang hidup melewati pergantian DST tidak boleh
+      // melaporkan offset basi (atau offset sistem).
+      var offsetFor = function (date) {
+        try {
+          var parts = new OrigDTF('en-US', { timeZone: ZONE, timeZoneName: 'longOffset' })
+            .formatToParts(date);
+          for (var i = 0; i < parts.length; i++) {
+            if (parts[i].type === 'timeZoneName') {
+              var m = /GMT([+-])(\d{1,2})(?::(\d{2}))?/.exec(parts[i].value);
+              if (m) {
+                var sign = m[1] === '-' ? 1 : -1;
+                return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3] || '0', 10));
+              } else if (parts[i].value === 'GMT') { return 0; }
+            }
           }
-        }
-      } catch (e) {}
+        } catch (e) {}
+        return null;
+      };
       var PatchedDTF = function (locales, options) {
         options = Object.assign({}, options || {});
         if (!options.timeZone) options.timeZone = ZONE;
+        if (locales === undefined && LANG) locales = LANG;
         return new OrigDTF(locales, options);
       };
       PatchedDTF.prototype = OrigDTF.prototype;
       PatchedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
       Intl.DateTimeFormat = PatchedDTF;
-      if (offsetMinutes !== null) {
-        Date.prototype.getTimezoneOffset = function () { return offsetMinutes; };
+      if (offsetFor(new Date()) !== null) {
+        Date.prototype.getTimezoneOffset = function () {
+          var v = offsetFor(this);
+          return v === null ? 0 : v;
+        };
+        // Date.toString()/toTimeString() bawaan memuat offset +
+        // nama zona SISTEM ("GMT+07:00 (Waktu Indonesia Barat)"):
+        // itu membocorkan zona asli walau Intl sudah dispoof.
+        var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+        var zonedParts = function (date) {
+          var fmt = new OrigDTF('en-US', {
+            timeZone: ZONE, weekday: 'short', year: 'numeric',
+            month: 'short', day: '2-digit', hour: '2-digit',
+            minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+          });
+          var out = {};
+          var parts = fmt.formatToParts(date);
+          for (var i = 0; i < parts.length; i++) {
+            out[parts[i].type] = parts[i].value;
+          }
+          return out;
+        };
+        var gmtLabel = function (date) {
+          var off = -offsetFor(date);
+          var sign = off < 0 ? '-' : '+';
+          var abs = Math.abs(off);
+          return 'GMT' + sign + pad(Math.floor(abs / 60)) + pad(abs % 60);
+        };
+        Date.prototype.toString = function () {
+          if (isNaN(this.getTime())) return 'Invalid Date';
+          var p = zonedParts(this);
+          return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year +
+            ' ' + p.hour + ':' + p.minute + ':' + p.second + ' ' +
+            gmtLabel(this) + ' (' + ZONE + ')';
+        };
+        Date.prototype.toTimeString = function () {
+          if (isNaN(this.getTime())) return 'Invalid Date';
+          var p = zonedParts(this);
+          return p.hour + ':' + p.minute + ':' + p.second + ' ' +
+            gmtLabel(this) + ' (' + ZONE + ')';
+        };
+        Date.prototype.toDateString = function () {
+          if (isNaN(this.getTime())) return 'Invalid Date';
+          var p = zonedParts(this);
+          return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year;
+        };
+        // toLocale* tanpa argumen memakai locale + zona sistem.
+        var origToLocaleString = Date.prototype.toLocaleString;
+        var origToLocaleDateString = Date.prototype.toLocaleDateString;
+        var origToLocaleTimeString = Date.prototype.toLocaleTimeString;
+        var withZone = function (options) {
+          options = Object.assign({}, options || {});
+          if (!options.timeZone) options.timeZone = ZONE;
+          return options;
+        };
+        Date.prototype.toLocaleString = function (locales, options) {
+          return origToLocaleString.call(
+            this, locales === undefined && LANG ? LANG : locales,
+            withZone(options));
+        };
+        Date.prototype.toLocaleDateString = function (locales, options) {
+          return origToLocaleDateString.call(
+            this, locales === undefined && LANG ? LANG : locales,
+            withZone(options));
+        };
+        Date.prototype.toLocaleTimeString = function (locales, options) {
+          return origToLocaleTimeString.call(
+            this, locales === undefined && LANG ? LANG : locales,
+            withZone(options));
+        };
       }
     }
     if (LANG) {

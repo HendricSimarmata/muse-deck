@@ -16,7 +16,7 @@ import androidx.core.content.ContextCompat
 /**
  * Notifikasi sistem untuk peristiwa aplikasi: VPN putus/terhubung
  * kembali dan download selesai (folder custom). Suara opsional,
- * bawaan mati. Channel bersuara dan senyap dipisah karena setelan
+ * bawaan menyala. Channel bersuara dan senyap dipisah karena setelan
  * suara channel Android tidak bisa diubah sesudah dibuat.
  *
  * Tidak ada notifikasi tanpa izin POST_NOTIFICATIONS dari pengguna,
@@ -142,6 +142,20 @@ object EventNotifications {
             manager.notify(ID_DOWNLOAD, notification)
         } catch (e: SecurityException) {
             // Izin dicabut: diam saja.
+        }
+    }
+
+    /**
+     * Cabut notifikasi progress download. Wajib dipanggil saat
+     * download gagal/dibatalkan dan saat notifikasi download
+     * dimatikan di tengah jalan: notifikasi ongoing tanpa ini
+     * nyangkut selamanya di panel notifikasi.
+     */
+    fun cancelDownloadProgress(context: Context) {
+        try {
+            NotificationManagerCompat.from(context).cancel(ID_DOWNLOAD)
+        } catch (e: Exception) {
+            // Panel notifikasi tidak tersedia: tidak ada yang nyangkut.
         }
     }
 

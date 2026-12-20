@@ -352,6 +352,7 @@ object WgConfParser {
             sb.appendLine("DNS = ${conf.iface.dns.joinToString(", ")}")
         }
         conf.iface.mtu?.let { sb.appendLine("MTU = $it") }
+        conf.iface.listenPort?.let { sb.appendLine("ListenPort = $it") }
         sb.appendLine("IncludedApplications = $ownPackage")
         sb.appendLine()
         sb.appendLine("[Peer]")
@@ -374,6 +375,8 @@ fun sanitizeName(name: String?, fallback: String = "Tanpa nama"): String {
         .trim()
         .take(40)
         .trim()
+    // Jangan belah pasangan surrogate emoji di batas 40 karakter.
+    if (s.isNotEmpty() && s.last().isHighSurrogate()) s = s.dropLast(1).trim()
     if (s.isEmpty()) s = fallback
     return s
 }

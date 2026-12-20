@@ -257,9 +257,10 @@ async function setNativeViewsHiddenForModal(open: boolean) {
 // that bug made "change app lock password" impossible.
 let modalGeneration = 0;
 let modalBusy = false;
-let pendingMediaRequest: MediaPermissionRequest | null = null;
+let pendingMediaRequests: MediaPermissionRequest[] = [];
 
 function showModal(options: ModalOptions) {
+  closeAccountMenu();
   const generation = ++modalGeneration;
   modalBusy = false;
   const backdrop = $("modal-backdrop");
@@ -346,7 +347,7 @@ function showModal(options: ModalOptions) {
     backdrop.onclick = null;
     document.onkeydown = null;
     syncOverlayInert();
-    if (!pendingMediaRequest) void setNativeViewsHiddenForModal(false);
+    if (pendingMediaRequests.length === 0) void setNativeViewsHiddenForModal(false);
     if (previouslyFocused?.isConnected) previouslyFocused.focus();
     // A mic/camera prompt that arrived while this modal was open
     // was queued, not dropped.
@@ -376,14 +377,21 @@ function showModal(options: ModalOptions) {
       if (generation === modalGeneration) extra.disabled = false;
     }
   };
+  const dismiss = () => {
+    // Backdrop/Escape are Cancel by another name: run onCancel
+    // (the media prompt records Block there) instead of silently
+    // dropping the decision and re-prompting on the next attempt.
+    if (modalBusy) return;
+    cancel.click();
+  };
   backdrop.onclick = (event) => {
     // While OK is running (import/delete/backup) a stray backdrop
     // click or Escape must not close the dialog mid-action: the
     // action would finish invisibly behind the account page.
-    if (event.target === backdrop && !modalBusy) close();
+    if (event.target === backdrop) dismiss();
   };
   document.onkeydown = (event) => {
-    if (event.key === "Escape" && !modalBusy) close();
+    if (event.key === "Escape") dismiss();
     if (event.key === "Tab") {
       // Keep Tab inside the dialog (aria-modal promise).
       const focusables = Array.from(
@@ -397,6 +405,11 @@ function showModal(options: ModalOptions) {
           el.offsetParent !== null,
       );
       if (focusables.length === 0) return;
+      if (!modal.contains(document.activeElement)) {
+        event.preventDefault();
+        focusables[0].focus();
+        return;
+      }
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       if (event.shiftKey && document.activeElement === first) {
@@ -819,6 +832,18 @@ function render(snap: Snapshot, force = false) {
   }
 
   const active = snap.accounts.find((a) => a.id === snap.activeAccountId);
+  // "Preparing…" forever is a lie when there is nothing to prepare:
+  // no account yet, or the active account is asleep (restart with a
+  // sleeping active account used to sit on this placeholder).
+  if (snap.phase === "off" || snap.phase === "connected") {
+    if (!active) {
+      placeholderTitle.textContent = t("noAccountTitle");
+      placeholderText.textContent = t("noAccountText");
+    } else if (active.sleeping) {
+      placeholderTitle.textContent = t("accountSleepingTitle");
+      placeholderText.textContent = t("accountSleepingText");
+    }
+  }
   const urlPill = $("url-pill");
   const urlText = active?.lastUrl ?? "muse.ai";
   urlPill.textContent = urlText.replace(/^https:\/\//, "");
@@ -878,6 +903,10 @@ function render(snap: Snapshot, force = false) {
   $("lock-note").textContent = snap.lockEnabled ? t("lockNoteOn") : t("lockNoteOff");
   const lockScreen = $("lock-screen");
   const wasLocked = !lockScreen.classList.contains("hidden");
+  // The account menu is fixed-position above the sidebar; left open
+  // it stayed focusable behind the lock screen (Enter could open a
+  // rename/delete modal while locked).
+  if (snap.locked) closeAccountMenu();
   lockScreen.classList.toggle("hidden", !snap.locked);
   syncOverlayInert();
   if (snap.locked && !wasLocked) {
@@ -1227,7 +1256,7 @@ function showAccountMenu(account: Account, anchor: HTMLElement) {
   const rect = anchor.getBoundingClientRect();
   const width = 180;
   menu.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`;
-  menu.style.top = `${Math.min(rect.bottom + 4, window.innerHeight - menu.offsetHeight - 8)}px`;
+  menu.style.top = `${Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - menu.offsetHeight - 8))}px`;
   const close = (restoreFocus = false) => {
     menu.remove();
     document.removeEventListener("click", onOutside, true);
@@ -1342,7 +1371,7 @@ function showTidyModal() {
       (account.email && (emailCounts.get(account.email.toLowerCase()) ?? 0) > 1) ||
       (nameCounts.get(account.name.trim().toLowerCase()) ?? 0) > 1;
     const stale =
-      !account.lastUrl || /\/(login|signin|sign-in|auth)/i.test(account.lastUrl);
+      !account.lastUrl || /\/(login|signin|sign-in|auth)(\/|\?|#|$)/i.test(account.lastUrl);
     return { account, duplicate, stale };
   });
   const flagged = rows.filter((row) => row.duplicate || row.stale);
@@ -1424,10 +1453,10 @@ function wireEvents() {
     const profileId = (event.target as HTMLSelectElement).value;
     if (!profileId) return;
     try {
+      // Backend reconnects through the new profile when the route
+      // is VPN; a second set_route here raced that reconnect and
+      // restarted the tunnel twice.
       await invoke("select_profile", { profileId });
-      if (snapshot?.route.kind === "vpn") {
-        await setRoute({ kind: "vpn" });
-      }
     } catch (error) {
       fail(error);
     }
@@ -1462,7 +1491,17 @@ function wireEvents() {
     const port = Number($<HTMLInputElement>("manual-port").value);
     const username = $<HTMLInputElement>("manual-user").value.trim();
     const password = $<HTMLInputElement>("manual-pass").value;
-    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    // Mirror the backend host rules here, before the password is
+    // saved: an invalid host used to overwrite the saved password
+    // and only then fail validation in set_route.
+    if (
+      !host ||
+      host.length > 253 ||
+      !/^[A-Za-z0-9._:\[\]-]+$/.test(host) ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535
+    ) {
       toast(t("validProxy"));
       return;
     }
@@ -1516,9 +1555,10 @@ function wireEvents() {
   busyClick("ssh-add", async () => {
     const name = $<HTMLInputElement>("ssh-name").value.trim();
     const host = $<HTMLInputElement>("ssh-host").value.trim();
-    const port = Number($<HTMLInputElement>("ssh-port").value) || 22;
+    const portText = $<HTMLInputElement>("ssh-port").value.trim();
+    const port = portText === "" ? 22 : Number(portText);
     const username = $<HTMLInputElement>("ssh-user").value.trim();
-    if (!host || !username || port < 1 || port > 65535) {
+    if (!host || !username || !Number.isInteger(port) || port < 1 || port > 65535) {
       toast(t("fillRequired"));
       return;
     }
@@ -1542,6 +1582,14 @@ function wireEvents() {
       });
       $<HTMLInputElement>("ssh-pass").value = "";
       $<HTMLInputElement>("ssh-key-pass").value = "";
+      // Clear the whole form like the link form does: leaving it
+      // filled made a second click create a duplicate profile.
+      $<HTMLInputElement>("ssh-name").value = "";
+      $<HTMLInputElement>("ssh-host").value = "";
+      $<HTMLInputElement>("ssh-port").value = "";
+      $<HTMLInputElement>("ssh-user").value = "";
+      sshKeyPath = null;
+      $("ssh-key-state").textContent = "";
       toast(t("sshAdded"));
     } catch (error) {
       fail(error);
@@ -1606,6 +1654,12 @@ function wireEvents() {
   }
 
   busyClick("ip-chip", async () => {
+    // While connecting/failed the probe cannot run (fail-closed);
+    // saying "checking…" and doing nothing was a dead button.
+    if (snapshot && snapshot.phase !== "off" && snapshot.phase !== "connected") {
+      toast(t("blockedUntilVerified"));
+      return;
+    }
     try {
       await invoke("check_ip");
       toast(t("checkingIp"));
@@ -1629,7 +1683,14 @@ function wireEvents() {
     option.textContent = lang;
     langCustom.appendChild(option);
   }
-  const applyIsolation = async () => {
+  // Settings applies are serialized and read the DOM when they run,
+  // so rapid changes cannot persist an older value over a newer one.
+  let settingsQueue: Promise<void> = Promise.resolve();
+  const serializeSettings = (fn: () => Promise<void>) => {
+    settingsQueue = settingsQueue.then(fn, fn);
+    return settingsQueue;
+  };
+  const applyIsolation = () => serializeSettings(async () => {
     if (!snapshot) return;
     const settings: IsolationSettings = {
       timezoneMode: $<HTMLSelectElement>("iso-tz-mode").value,
@@ -1651,22 +1712,32 @@ function wireEvents() {
       // custom picker stayed hidden under a "Custom" select.
       if (snapshot) render(snapshot, true);
     }
-  };
+  });
   for (const id of ["iso-tz-mode", "iso-tz-custom", "iso-lang-mode", "iso-lang-custom", "iso-geo", "iso-webrtc"]) {
     $(id).addEventListener("change", applyIsolation);
   }
 
   // Page zoom: helps the Muse composer fit in narrow windows.
+  // Track the in-flight target: rapid clicks used to read the stale
+  // snapshot zoom, so a double-click zoomed only one step.
+  let zoomTarget: number | null = null;
   const applyZoom = async (zoom: number) => {
+    const target = Math.min(1.5, Math.max(0.5, Math.round(zoom * 10) / 10));
+    zoomTarget = target;
+    $("zoom-reset").textContent = `${Math.round(target * 100)}%`;
     try {
-      await invoke("set_zoom", { zoom: Math.min(1.5, Math.max(0.5, zoom)) });
+      await invoke("set_zoom", { zoom: target });
     } catch (error) {
+      zoomTarget = null;
+      if (snapshot) render(snapshot, true);
       fail(error);
     }
   };
-  $("zoom-in").addEventListener("click", () => applyZoom((snapshot?.zoom ?? 1) + 0.1));
-  $("zoom-out").addEventListener("click", () => applyZoom((snapshot?.zoom ?? 1) - 0.1));
-  $("zoom-reset").addEventListener("click", () => applyZoom(1));
+  const zoomBy = (delta: number) =>
+    applyZoom((zoomTarget ?? snapshot?.zoom ?? 1) + delta);
+  $("zoom-in").addEventListener("click", () => void zoomBy(0.1));
+  $("zoom-out").addEventListener("click", () => void zoomBy(-0.1));
+  $("zoom-reset").addEventListener("click", () => void applyZoom(1));
 
   // Keyboard navigation in the shell. Keys typed into the account
   // page are handled by the account init script (Ctrl+R / F5 /
@@ -1709,13 +1780,13 @@ function wireEvents() {
       try { await invoke("nav_action", { action: "forward" }); } catch (error) { fail(error); }
     } else if (mod && (event.key === "+" || event.key === "=")) {
       event.preventDefault();
-      applyZoom((snapshot?.zoom ?? 1) + 0.1);
+      void zoomBy(0.1);
     } else if (mod && event.key === "-") {
       event.preventDefault();
-      applyZoom((snapshot?.zoom ?? 1) - 0.1);
+      void zoomBy(-0.1);
     } else if (mod && event.key === "0") {
       event.preventDefault();
-      applyZoom(1);
+      void applyZoom(1);
     }
   });
 
@@ -1727,7 +1798,7 @@ function wireEvents() {
 
 
   // App settings, backup, lock, leak test, updates.
-  const applyAppSettings = async () => {
+  const applyAppSettings = () => serializeSettings(async () => {
     try {
       await invoke("set_app_settings", {
         checkUpdates: $<HTMLInputElement>("set-check-updates").checked,
@@ -1739,7 +1810,7 @@ function wireEvents() {
       fail(error);
       if (snapshot) render(snapshot, true);
     }
-  };
+  });
   for (const id of ["set-check-updates", "set-close-tray", "set-hotkey", "set-auto-lock"]) {
     $(id).addEventListener("change", applyAppSettings);
   }
@@ -1759,7 +1830,7 @@ function wireEvents() {
       fail(error);
     }
   });
-  const applyNotificationSettings = async () => {
+  const applyNotificationSettings = () => serializeSettings(async () => {
     try {
       await invoke("set_notification_settings", {
         enabled: $<HTMLInputElement>("set-notifications").checked,
@@ -1769,7 +1840,7 @@ function wireEvents() {
       fail(error);
       if (snapshot) render(snapshot, true);
     }
-  };
+  });
   $("set-notifications").addEventListener("change", applyNotificationSettings);
   $("set-notification-sound").addEventListener("change", applyNotificationSettings);
 
@@ -1814,6 +1885,7 @@ function wireEvents() {
         version: info.latestVersion,
       });
       card.classList.remove("hidden");
+      $<HTMLButtonElement>("update-install").disabled = false;
       if (!manual) {
         void invoke("send_notification", {
           title: t("updateCardTitle"),
@@ -2089,10 +2161,9 @@ interface MediaPermissionRequest {
  * taps the mic again and the stored/once grant answers.
  */
 function flushPendingMedia() {
-  if (!pendingMediaRequest || overlayBlockingShortcuts()) return;
-  const request = pendingMediaRequest;
-  pendingMediaRequest = null;
-  promptMediaPermission(request);
+  if (pendingMediaRequests.length === 0 || overlayBlockingShortcuts()) return;
+  const request = pendingMediaRequests.shift();
+  if (request) promptMediaPermission(request);
 }
 
 function promptMediaPermission(request: MediaPermissionRequest) {
@@ -2100,7 +2171,16 @@ function promptMediaPermission(request: MediaPermissionRequest) {
     // Queue it: dropping the prompt left the page waiting with no
     // explanation, and showing it now would put the modal (z 50)
     // under the tour/picker/lock overlays. Flushed when they close.
-    pendingMediaRequest = request;
+    // A queue, not one slot: mic + camera (or two accounts) asking
+    // during one modal used to overwrite each other, and the 30 s
+    // backend throttle then swallowed the retry too.
+    const duplicate = pendingMediaRequests.some(
+      (queued) =>
+        queued.accountId === request.accountId &&
+        queued.host === request.host &&
+        queued.kind === request.kind,
+    );
+    if (!duplicate) pendingMediaRequests.push(request);
     return;
   }
   const device = request.kind === "microphone" ? t("micShort") : t("cameraShort");

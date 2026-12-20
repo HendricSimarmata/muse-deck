@@ -99,10 +99,37 @@ class MainActivity : AppCompatActivity() {
         MediaKind.AUDIO -> s("Mikrofon", "Microphone")
         MediaKind.VIDEO -> s("Kamera", "Camera")
     }
+    // Download/file/update: serial supaya nama file unik tidak race.
     private val io = Executors.newSingleThreadExecutor()
+    // Kontrol VPN (connect/stop/monitor/probe) di antrean sendiri:
+    // download besar yang jalan ber menit-menit tidak boleh menahan
+    // toggle VPN, dan probe monitor tidak menumpuk di belakangnya.
+    private val vpnIo = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var accounts = mutableListOf<Account>()
+    // Akun yang ditidurkan paksa karena WebView tidak mendukung
+    // profil terpisah: nilai sleeping ASLI-nya disimpan di sini
+    // supaya saveAccounts tidak menuliskannya permanen ke disk
+    // (di HP lain yang mendukung, akun itu harus bangun lagi).
+    private val forcedSleepingOriginal = mutableMapOf<String, Boolean>()
+
+    /** Simpan akun tanpa membocorkan tidur-paksa ke penyimpanan. */
+    private fun saveAccounts() {
+        if (forcedSleepingOriginal.isEmpty()) {
+            store.saveAccounts(accounts)
+            return
+        }
+        val snapshot = accounts.map { account ->
+            val original = forcedSleepingOriginal[account.id]
+            if (original == null || original == account.sleeping) {
+                account
+            } else {
+                account.copy(sleeping = original)
+            }
+        }
+        store.saveAccounts(snapshot)
+    }
     private var profiles = mutableListOf<VpnProfile>()
     private var activeAccountId: String? = null
     private val webViews = mutableMapOf<String, WebView>()
@@ -121,6 +148,8 @@ class MainActivity : AppCompatActivity() {
     private var vpnWasFailed = false
     private var pendingConnectProfile: VpnProfile? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var fileChooserAccountId: String? = null
+    private var fileChooserFromPopup = false
     private var popupDialog: AlertDialog? = null
     private var popupWebView: WebView? = null
     private var popupAccountId: String? = null
@@ -175,8 +204,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var retryButton: Button
     private lateinit var accountArea: FrameLayout
     private lateinit var webContainer: FrameLayout
-    private lateinit var blockedOverlay: LinearLayout
-    private var sleepingPlaceholder: LinearLayout? = null
+    private lateinit var blockedOverlay: ScrollView
+    private var sleepingPlaceholder: ScrollView? = null
     private lateinit var blockedTitle: TextView
     private lateinit var blockedMessage: TextView
     private lateinit var progressBar: ProgressBar
@@ -188,7 +217,8 @@ class MainActivity : AppCompatActivity() {
         val request: PermissionRequest,
         val accountId: String,
         val host: String,
-        val kinds: List<MediaKind>
+        val kinds: List<MediaKind>,
+        val fromPopup: Boolean = false
     ) {
         var index = 0
         var cancelled = false
@@ -235,10 +265,41 @@ class MainActivity : AppCompatActivity() {
             pendingConnectProfile = null
             if (result.resultCode == RESULT_OK && profile != null) {
                 connectVpn(profile)
+            } else if (result.resultCode == RESULT_OK &&
+                store.vpnDesiredOn
+            ) {
+                // Proses mati selagi dialog izin tampil: profil yang
+                // menunggu hilang dari memori, tapi izin DIBERIKAN dan
+                // keinginan VPN tercatat. Jangan jatuh ke direct
+                // (fail-open) — sambungkan profil terpilih lagi.
+                val selected = profiles.firstOrNull {
+                    it.id == store.selectedProfileId
+                } ?: profiles.firstOrNull()
+                if (selected != null) {
+                    store.selectedProfileId = selected.id
+                    connectVpn(selected)
+                } else {
+                    dispatch(VpnEvent.ConnectStart("", "", lastDirectIp))
+                    dispatch(
+                        VpnEvent.ConnectFail(
+                            s(
+                                "Profil VPN terpilih tidak ditemukan. " +
+                                    "Trafik diblokir supaya IP asli " +
+                                    "tidak bocor. Impor profil .conf, " +
+                                    "atau matikan VPN.",
+                                "The selected VPN profile was not " +
+                                    "found. Traffic is blocked so your " +
+                                    "real IP does not leak. Import a " +
+                                    ".conf profile, or turn the VPN off."
+                            )
+                        )
+                    )
+                    renderState()
+                }
             } else {
                 store.vpnDesiredOn = false
                 dispatch(VpnEvent.GoDirect(lastDirectIp))
-                io.execute {
+                vpnIo.execute {
                     intentionalStopAtMs = System.currentTimeMillis()
                     tunnelManager.stop()
                 }
@@ -257,6 +318,8 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val callback = filePathCallback
             filePathCallback = null
+            fileChooserAccountId = null
+            fileChooserFromPopup = false
             val uris = if (result.resultCode == RESULT_OK) {
                 WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
             } else {
@@ -363,13 +426,26 @@ class MainActivity : AppCompatActivity() {
             ActivityResultContracts.RequestPermission()
         ) { granted ->
             toast(
-                if (granted) {
-                    s(
+                when {
+                    granted -> s(
                         "Izin notifikasi diberikan.",
                         "Notification permission granted."
                     )
-                } else {
-                    s(
+                    // Ditolak permanen ("jangan tanya lagi"):
+                    // launcher tidak akan menampilkan dialog lagi,
+                    // jadi beri jalan keluar lewat Settings HP.
+                    !shouldShowRequestPermissionRationale(
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) -> s(
+                        "Izin notifikasi ditolak permanen di Android. " +
+                            "Izinkan di Settings HP → Aplikasi → " +
+                            "Muse Deck → Notifikasi.",
+                        "Notification permission is permanently " +
+                            "denied in Android. Allow it in phone " +
+                            "Settings → Apps → Muse Deck → " +
+                            "Notifications."
+                    )
+                    else -> s(
                         "Izin notifikasi tidak diberikan; notifikasi " +
                             "peristiwa tidak akan tampil.",
                         "Notification permission was not granted; " +
@@ -437,7 +513,10 @@ class MainActivity : AppCompatActivity() {
             // dihapus dari penyimpanan (HP/WebView lain bisa saja
             // mendukungnya lagi); mereka ditidurkan di memori saja
             // dan switchAccount/wakeAccount menolak membangunkannya.
-            accounts.drop(1).forEach { it.sleeping = true }
+            accounts.drop(1).forEach {
+                forcedSleepingOriginal[it.id] = it.sleeping
+                it.sleeping = true
+            }
         }
         activeAccountId = if (multiProfileSupported) {
             store.activeAccountId?.takeIf { id ->
@@ -482,7 +561,7 @@ class MainActivity : AppCompatActivity() {
             )
             activeAccountId = accounts.first().id
         }
-        store.saveAccounts(accounts)
+        saveAccounts()
         buildUi()
         renderAccounts()
 
@@ -670,6 +749,7 @@ class MainActivity : AppCompatActivity() {
         webViews.clear()
         mainHandler.removeCallbacksAndMessages(null)
         io.shutdownNow()
+        vpnIo.shutdownNow()
         super.onDestroy()
     }
 
@@ -808,14 +888,27 @@ class MainActivity : AppCompatActivity() {
             )
             setBackgroundColor(card)
         }
-        blockedOverlay = LinearLayout(this).apply {
+        // ScrollView: di landscape/font sangat besar, judul+pesan+
+        // dua tombol tidak boleh terdorong keluar layar (jalan
+        // keluar fail-closed harus selalu bisa diketuk).
+        val blockedContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(canvas)
             setPadding(dp(28), dp(28), dp(28), dp(28))
+        }
+        blockedOverlay = ScrollView(this).apply {
+            setBackgroundColor(canvas)
+            isFillViewport = true
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(
+                blockedContent,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             )
         }
         blockedTitle = label(s("Menyambung VPN…", "Connecting VPN…"), 22f, bold = true).apply {
@@ -825,8 +918,8 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(10), 0, dp(18))
         }
-        blockedOverlay.addView(blockedTitle)
-        blockedOverlay.addView(blockedMessage)
+        blockedContent.addView(blockedTitle)
+        blockedContent.addView(blockedMessage)
         val overlayButtons = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -852,7 +945,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(10) }
             setOnClickListener { onToggleOff() }
         })
-        blockedOverlay.addView(overlayButtons)
+        blockedContent.addView(overlayButtons)
         webContainer.addView(blockedOverlay)
         content.addView(webContainer)
 
@@ -1068,6 +1161,7 @@ class MainActivity : AppCompatActivity() {
     /** Baris menu drawer: teks UTUH (wrap), target ≥52dp. */
     private fun drawerRow(text: String, action: () -> Unit): Button =
         smallButton(text, action).apply {
+            maxLines = 6
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             textSize = 16f
             minHeight = dp(52)
@@ -1147,6 +1241,16 @@ class MainActivity : AppCompatActivity() {
         container.addView(add)
         accountArea.addView(container)
         updateActiveAccountLabel()
+        // Baris akun dibangun ulang (status berubah): tombol
+        // "+ Tambah akun" yang sedang disorot tour ikut terganti,
+        // sorotan lama menunjuk view yang sudah lepas.
+        if (tourOverlay != null &&
+            tourHighlighted?.first?.isAttachedToWindow == false
+        ) {
+            accountArea.post {
+                if (tourOverlay != null) showTourStep(tourStepIndex)
+            }
+        }
     }
 
     private fun addAccountButton(): Button {
@@ -1205,7 +1309,7 @@ class MainActivity : AppCompatActivity() {
         main.addView(
             label(account.name, 16f, bold = selected).apply {
                 isSingleLine = false
-                maxLines = 2
+                maxLines = 4
                 ellipsize = null
             }
         )
@@ -1221,7 +1325,7 @@ class MainActivity : AppCompatActivity() {
                 13f, color = inkSecondary
             ).apply {
                 isSingleLine = false
-                maxLines = 2
+                maxLines = 4
                 ellipsize = null
             }
         )
@@ -1309,7 +1413,7 @@ class MainActivity : AppCompatActivity() {
         accounts.firstOrNull { it.id == id }?.let {
             if (it.sleeping) it.sleeping = false
         }
-        store.saveAccounts(accounts)
+        saveAccounts()
         touchAccount(id, null)
         store.activeAccountId = id
         renderAccounts()
@@ -1359,7 +1463,7 @@ class MainActivity : AppCompatActivity() {
     private fun sleepAccount(account: Account) {
         if (account.sleeping) return
         account.sleeping = true
-        store.saveAccounts(accounts)
+        saveAccounts()
         webViews.remove(account.id)?.let { web ->
             (web.parent as? ViewGroup)?.removeView(web)
             web.stopLoading()
@@ -1415,7 +1519,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         account.sleeping = false
-        store.saveAccounts(accounts)
+        saveAccounts()
         AppLog.log("account_woken")
         activeAccountId = account.id
         store.activeAccountId = account.id
@@ -1432,17 +1536,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSleepingPlaceholder(account: Account) {
         hideSleepingPlaceholder()
-        val placeholder = LinearLayout(this).apply {
+        val placeholderContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(canvas)
             setPadding(dp(28), dp(28), dp(28), dp(28))
+        }
+        val placeholder = ScrollView(this).apply {
+            setBackgroundColor(canvas)
+            isFillViewport = true
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            addView(
+                placeholderContent,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
         }
-        placeholder.addView(
+        placeholderContent.addView(
             label(
                 s(
                     "Akun ${account.name} sedang tidur",
@@ -1451,7 +1565,7 @@ class MainActivity : AppCompatActivity() {
                 20f, bold = true
             ).apply { gravity = Gravity.CENTER }
         )
-        placeholder.addView(
+        placeholderContent.addView(
             label(
                 s(
                     "WebView dimatikan untuk hemat RAM. Sesi tetap " +
@@ -1467,7 +1581,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(10), 0, dp(18))
             }
         )
-        placeholder.addView(smallButton(s("Bangunkan akun", "Wake account")) {
+        placeholderContent.addView(smallButton(s("Bangunkan akun", "Wake account")) {
             wakeAccount(account)
         })
         sleepingPlaceholder = placeholder
@@ -1511,8 +1625,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Jawab null file chooser milik akun/popup yang ditutup. */
+    private fun cancelFileChooserFor(accountId: String?, fromPopup: Boolean?) {
+        val match = (accountId == null ||
+            fileChooserAccountId == accountId) &&
+            (fromPopup == null || fileChooserFromPopup == fromPopup)
+        if (match && filePathCallback != null) {
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
+            fileChooserAccountId = null
+            fileChooserFromPopup = false
+        }
+    }
+
     /** Tolak request mic/kamera akun yang tidur/dihapus. */
     private fun cancelMediaForAccount(accountId: String) {
+        cancelFileChooserFor(accountId, null)
         val queued = mediaQueue.filter { it.accountId == accountId }
         mediaQueue.removeAll(queued)
         for (item in queued) item.request.deny()
@@ -1581,7 +1709,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (changed) {
-            store.saveAccounts(accounts)
+            saveAccounts()
             // Status kecil di baris akun harus ikut berubah.
             if (::accountArea.isInitialized) {
                 renderAccounts()
@@ -1654,7 +1782,7 @@ class MainActivity : AppCompatActivity() {
                 ?: return@evaluateJavascript
             if (account.sessionStatus != status) {
                 account.sessionStatus = status
-                store.saveAccounts(accounts)
+                saveAccounts()
                 if (::accountArea.isInitialized) renderAccounts()
             }
         }
@@ -1733,7 +1861,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 startHttpDownload(
                     accountId, url,
-                    activeWebView()?.settings?.userAgentString,
+                    (webViews[accountId] ?: popupWebView
+                        ?.takeIf { popupAccountId == accountId })
+                        ?.settings?.userAgentString,
                     suggested, null, share
                 )
             }
@@ -1831,7 +1961,7 @@ class MainActivity : AppCompatActivity() {
         }
         applyDarkening(web)
         web.webViewClient = DeckWebViewClient(accountId, isPopup)
-        web.webChromeClient = DeckWebChromeClient(accountId)
+        web.webChromeClient = DeckWebChromeClient(accountId, isPopup)
         web.setDownloadListener(DeckDownloadListener(accountId))
         // Blob downloads: the page can only stream bytes for a
         // pending id the native download listener just created.
@@ -1916,6 +2046,9 @@ class MainActivity : AppCompatActivity() {
         lateinit var dialog: AlertDialog
         choices.forEachIndexed { index, text ->
             val button = smallButton(text).apply {
+                // Nama file/profil panjang tidak boleh kepotong di
+                // 3 baris pada font besar.
+                maxLines = 6
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(10), dp(16), dp(10))
                 layoutParams = LinearLayout.LayoutParams(
@@ -2048,17 +2181,21 @@ class MainActivity : AppCompatActivity() {
                 s("diblokir", "blocked")
             }
             "$accountName · ${entry.host} · ${mediaKindLabel(entry.kind)}: $decision"
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(
-                s(
-                    "Izin mikrofon/kamera tersimpan",
-                    "Saved microphone/camera permissions"
-                )
-            )
-            .setItems(labels) { _, which -> mediaDecisionActionsDialog(entries[which]) }
-            .setNegativeButton(s("Tutup", "Close"), null)
-            .show()
+        }
+        // choiceDialog, bukan setItems: label panjang di setItems
+        // ter-ellipsize satu baris pada font besar.
+        choiceDialog(
+            title = s(
+                "Izin mikrofon/kamera tersimpan",
+                "Saved microphone/camera permissions"
+            ),
+            message = s(
+                "Ketuk izin untuk mencabut atau mengubahnya.",
+                "Tap a permission to revoke or change it."
+            ),
+            choices = labels,
+            negativeLabel = s("Tutup", "Close")
+        ) { which -> mediaDecisionActionsDialog(entries[which]) }
     }
 
     private fun mediaDecisionActionsDialog(entry: MediaPermissionEntry) {
@@ -2130,38 +2267,42 @@ class MainActivity : AppCompatActivity() {
                 "System — real phone values (careful, can leak)"
             )
         )
-        AlertDialog.Builder(this)
-            .setTitle(
-                if (isTimezone) {
-                    s("Timezone halaman (privasi)", "Page timezone (privacy)")
-                } else {
-                    s("Bahasa halaman (privasi)", "Page language (privacy)")
-                }
-            )
-            .setItems(labels) { _, which ->
-                val mode = IsolationMode.entries[which]
-                if (mode == IsolationMode.CUSTOM) {
-                    val options =
-                        if (isTimezone) COMMON_TIMEZONES else COMMON_LANGUAGES
-                    AlertDialog.Builder(this)
-                        .setTitle(
-                            if (isTimezone) {
-                                s("Pilih timezone", "Choose timezone")
-                            } else {
-                                s("Pilih bahasa halaman", "Choose page language")
-                            }
-                        )
-                        .setItems(options.toTypedArray()) { _, idx ->
-                            saveIsolation(isTimezone, mode, options[idx])
-                        }
-                        .setNegativeButton(s("Batal", "Cancel"), null)
-                        .show()
-                } else {
-                    saveIsolation(isTimezone, mode, null)
-                }
+        choiceDialog(
+            title = if (isTimezone) {
+                s("Timezone halaman (privasi)", "Page timezone (privacy)")
+            } else {
+                s("Bahasa halaman (privasi)", "Page language (privacy)")
+            },
+            message = s(
+                "Yang dilihat website, terpisah dari bahasa tampilan " +
+                    "aplikasi.",
+                "What websites see, separate from the app display " +
+                    "language."
+            ),
+            choices = labels.toList(),
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            val mode = IsolationMode.entries[which]
+            if (mode == IsolationMode.CUSTOM) {
+                val options =
+                    if (isTimezone) COMMON_TIMEZONES else COMMON_LANGUAGES
+                choiceDialog(
+                    title = if (isTimezone) {
+                        s("Pilih timezone", "Choose timezone")
+                    } else {
+                        s("Pilih bahasa halaman", "Choose page language")
+                    },
+                    message = s(
+                        "Pilih nilai halaman sendiri.",
+                        "Choose the page value yourself."
+                    ),
+                    choices = options,
+                    negativeLabel = s("Batal", "Cancel")
+                ) { idx -> saveIsolation(isTimezone, mode, options[idx]) }
+            } else {
+                saveIsolation(isTimezone, mode, null)
             }
-            .setNegativeButton(s("Batal", "Cancel"), null)
-            .show()
+        }
     }
 
     private fun saveIsolation(isTimezone: Boolean, mode: IsolationMode, custom: String?) {
@@ -2192,7 +2333,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton(s("Tutup", "Close"), null)
             .show()
         val statusLabel = statusText.text.toString()
-        io.execute {
+        vpnIo.execute {
             val ip = IpProbe.fetchPublicIp()
             val verdict = when {
                 // Keadaan berubah selagi probe antre/berjalan: hasil
@@ -2337,6 +2478,27 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        // Rotasi/resize: lebar drawer dihitung dari lebar layar
+        // saat buildUi; tanpa ini drawer landscape bisa menelan
+        // seluruh layar portrait (tidak bisa ketuk luar untuk tutup).
+        if (::drawerScroll.isInitialized) {
+            val params = drawerScroll.layoutParams
+            val width = minOf(
+                dp(320),
+                (resources.displayMetrics.widthPixels * 0.86f).toInt()
+            )
+            if (params.width != width) {
+                params.width = width
+                drawerScroll.layoutParams = params
+            }
+        }
+        if (tourOverlay != null &&
+            (wasNight == null || wasNight == nowNight) &&
+            !fontChanged && !densityChanged
+        ) {
+            // Rotasi saat tour: hitung ulang cap kartu + sorotan.
+            showTourStep(tourStepIndex)
+        }
         if ((wasNight != null && wasNight != nowNight) ||
             fontChanged || densityChanged
         ) {
@@ -2437,6 +2599,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(bigChoice("English", UiLanguage.ENGLISH))
         val scroll = ScrollView(this).apply {
             setBackgroundColor(canvas)
+            isFillViewport = true
             addView(container)
         }
         ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, insets ->
@@ -2805,8 +2968,19 @@ class MainActivity : AppCompatActivity() {
             // Sinyal tautan eksternal dari script halaman: buka di
             // browser sistem, halaman akun tidak berpindah.
             if (ExternalLinks.isSignalPath(url.path)) {
-                ExternalLinks.parseSignal(url.path)?.let {
-                    openExternal(Uri.parse(it))
+                // Hanya frame utama, dan hanya dari halaman
+                // dalam-aplikasi atau ketukan sungguhan: halaman
+                // luar/iframe tidak boleh melempar browser sistem
+                // ke situs sembarang tanpa ketukan.
+                if (request?.isForMainFrame != false &&
+                    ExternalLinks.shouldOpenSignal(
+                        view?.url?.let { Uri.parse(it).host },
+                        request?.hasGesture() == true
+                    )
+                ) {
+                    ExternalLinks.parseSignal(url.path)?.let {
+                        openExternal(Uri.parse(it))
+                    }
                 }
                 return true
             }
@@ -2907,7 +3081,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private inner class DeckWebChromeClient(
-        private val accountId: String
+        private val accountId: String,
+        private val isPopup: Boolean = false
     ) : WebChromeClient() {
         override fun onProgressChanged(view: WebView?, newProgress: Int) {
             progressBar.progress = newProgress
@@ -2921,6 +3096,21 @@ class MainActivity : AppCompatActivity() {
             isUserGesture: Boolean,
             resultMsg: android.os.Message?
         ): Boolean {
+            if (vpnState.blocked) {
+                // Fail-closed: popup kosong yang tidak bisa dimuat
+                // hanya membingungkan; tolak dan jelaskan.
+                toast(
+                    s(
+                        "Popup ditahan: VPN belum terbukti tersambung " +
+                            "(fail-closed).",
+                        "Popup held: the VPN is not proven connected " +
+                            "yet (fail-closed)."
+                    )
+                )
+                return false
+            }
+            val transport = resultMsg?.obj as? WebView.WebViewTransport
+                ?: return false
             // Popup auth (Google/Facebook/Apple) di profil akun yang sama.
             // Popup sebelumnya ditutup dulu: dua popup bertumpuk
             // membocorkan WebView dan membingungkan Back.
@@ -2940,8 +3130,7 @@ class MainActivity : AppCompatActivity() {
                 .setView(popup)
                 .setOnDismissListener { closePopup() }
                 .show()
-            val transport = resultMsg?.obj as? WebView.WebViewTransport
-            transport?.webView = popup
+            transport.webView = popup
             resultMsg?.sendToTarget()
             return true
         }
@@ -2968,9 +3157,14 @@ class MainActivity : AppCompatActivity() {
         ): Boolean {
             this@MainActivity.filePathCallback?.onReceiveValue(null)
             this@MainActivity.filePathCallback = filePathCallback
+            this@MainActivity.fileChooserAccountId = accountId
+            this@MainActivity.fileChooserFromPopup = isPopup
             val intent = fileChooserParams?.createIntent()
             if (intent == null) {
                 this@MainActivity.filePathCallback = null
+                this@MainActivity.fileChooserAccountId = null
+                this@MainActivity.fileChooserFromPopup = false
+                filePathCallback?.onReceiveValue(null)
                 return false
             }
             return try {
@@ -2980,6 +3174,8 @@ class MainActivity : AppCompatActivity() {
                 // Tidak ada pemilih file: callback wajib dijawab null,
                 // kalau tidak halaman menunggu selamanya.
                 this@MainActivity.filePathCallback = null
+                this@MainActivity.fileChooserAccountId = null
+                this@MainActivity.fileChooserFromPopup = false
                 filePathCallback?.onReceiveValue(null)
                 false
             }
@@ -2987,7 +3183,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun onPermissionRequest(request: PermissionRequest?) {
             if (request == null) return
-            handleMediaPermissionRequest(accountId, request)
+            handleMediaPermissionRequest(accountId, request, isPopup)
         }
 
         override fun onPermissionRequestCanceled(request: PermissionRequest?) {
@@ -3051,7 +3247,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleMediaPermissionRequest(
         accountId: String,
-        request: PermissionRequest
+        request: PermissionRequest,
+        fromPopup: Boolean = false
     ) {
         val host = request.origin?.host?.lowercase()?.trimEnd('.')
         val kinds = mediaKindsIn(request.resources.toList())
@@ -3061,7 +3258,9 @@ class MainActivity : AppCompatActivity() {
             request.deny()
             return
         }
-        mediaQueue.addLast(PendingMediaRequest(request, accountId, host, kinds))
+        mediaQueue.addLast(
+            PendingMediaRequest(request, accountId, host, kinds, fromPopup)
+        )
         processNextMediaRequest()
     }
 
@@ -3192,7 +3391,7 @@ class MainActivity : AppCompatActivity() {
                 val labels = pending.approved.joinToString(s(" dan ", " and ")) {
                     mediaKindLabel(it).lowercase()
                 }
-                AlertDialog.Builder(this)
+                val deniedDialog = AlertDialog.Builder(this)
                     .setTitle(s("Izin Android ditolak", "Android permission denied"))
                     .setMessage(
                         s(
@@ -3220,7 +3419,14 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     .setNegativeButton(s("Tutup", "Close"), null)
-                    .show()
+                    .create()
+                // Request berikutnya menunggu dialog ini ditutup,
+                // bukan menumpuk dialog izin di atasnya.
+                deniedDialog.setOnDismissListener {
+                    processNextMediaRequest()
+                }
+                deniedDialog.show()
+                return
             }
         } else {
             pending.request.grant(resources.toTypedArray())
@@ -3324,14 +3530,31 @@ class MainActivity : AppCompatActivity() {
                     failBlobDownload(id, "too-large")
                     return
                 }
-                pending.out.write(bytes)
+                try {
+                    pending.out.write(bytes)
+                } catch (e: Exception) {
+                    // Disk penuh dsb: jangan crash thread bridge JS.
+                    failBlobDownload(id, "write-failed")
+                    return
+                }
                 pending.nextSeq++
             }
         }
 
         @JavascriptInterface
-        fun done(id: String) {
-            val pending = pendingBlobDownloads.remove(id) ?: return
+        fun done(id: String, expectedBytes: Long, expectedChunks: Int) {
+            val pending = pendingBlobDownloads[id] ?: return
+            val complete = synchronized(pending) {
+                blobDownloadComplete(
+                    pending.totalBytes, expectedBytes,
+                    pending.nextSeq, expectedChunks
+                )
+            }
+            if (!complete) {
+                failBlobDownload(id, "incomplete")
+                return
+            }
+            pendingBlobDownloads.remove(id)
             io.execute {
                 try {
                     synchronized(pending) { pending.out.close() }
@@ -3353,8 +3576,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun failBlobDownload(id: String, reason: String) {
+    private fun failBlobDownload(id: String, rawReason: String) {
+        // Alasan datang dari halaman: batasi dan bersihkan sebelum
+        // ditampilkan di dialog.
+        val reason = rawReason.replace(Regex("[\\u0000-\\u001f\\u007f]"), " ")
+            .take(160)
         val pending = pendingBlobDownloads.remove(id) ?: return
+        EventNotifications.cancelDownloadProgress(this)
         try {
             synchronized(pending) { pending.out.close() }
         } catch (e: Exception) {
@@ -3472,7 +3700,7 @@ class MainActivity : AppCompatActivity() {
                   function pump() {
                     reader.read().then(function(res) {
                       if (res.done) {
-                        MuseDeckDownload.done(id);
+                        MuseDeckDownload.done(id, blob.size, seq);
                         return;
                       }
                       var bytes = res.value;
@@ -3597,6 +3825,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun onDownloadSaved(saved: SavedDownload, share: Boolean = false) {
         AppLog.log("download_done")
+        // Progress ongoing dicabut dulu; notifikasi selesai (bila
+        // nyala) menggantikannya dengan ID yang sama.
+        EventNotifications.cancelDownloadProgress(this)
         store.recordRecentDownload(
             saved.fileName, saved.location, saved.uri, saved.mime
         )
@@ -3621,7 +3852,9 @@ class MainActivity : AppCompatActivity() {
         e: Exception, retry: (() -> Unit)? = null
     ) {
         AppLog.log("download_failed")
+        EventNotifications.cancelDownloadProgress(this)
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             val builder = AlertDialog.Builder(this)
                 .setTitle(s("Download gagal", "Download failed"))
                 .setMessage(s(
@@ -3677,6 +3910,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closePopup() {
+        cancelFileChooserFor(null, true)
+        val queuedPopup = mediaQueue.filter { it.fromPopup }
+        mediaQueue.removeAll(queuedPopup)
+        for (item in queuedPopup) item.request.deny()
+        val pendingPopup = pendingMedia
+        if (pendingPopup != null && pendingPopup.fromPopup) {
+            pendingPopup.cancelled = true
+            if (mediaDialog != null) {
+                pendingMedia = null
+                mediaDialog?.dismiss()
+                mediaDialog = null
+                pendingPopup.request.deny()
+                processNextMediaRequest()
+            }
+        }
         popupDialog?.setOnDismissListener(null)
         popupDialog?.dismiss()
         popupDialog = null
@@ -3693,9 +3941,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openExternal(uri: Uri) {
-        // Hanya http/https yang boleh keluar; skema lain (file:,
-        // intent:, handler aplikasi sembarang) ditolak diam-diam.
-        if (uri.scheme != "http" && uri.scheme != "https") return
+        // http/https ke browser sistem; mailto/tel/sms ke aplikasi
+        // bawaannya (tautan email/telepon di halaman Muse tidak
+        // boleh mati diam-diam). Skema lain (file:, intent:,
+        // handler sembarang) ditolak.
+        if (uri.scheme !in setOf("http", "https", "mailto", "tel", "sms")) {
+            return
+        }
         try {
             startActivity(Intent(Intent.ACTION_VIEW, uri))
         } catch (e: Exception) {
@@ -3717,6 +3969,7 @@ class MainActivity : AppCompatActivity() {
         positive: String,
         onOk: (String) -> Unit
     ) {
+        if (isFinishing || isDestroyed) return
         val input = EditText(this).apply {
             setText(initial)
             setSelection(text.length)
@@ -3754,7 +4007,7 @@ class MainActivity : AppCompatActivity() {
         ) { name ->
             val account = Account(UUID.randomUUID().toString(), name)
             accounts.add(account)
-            store.saveAccounts(accounts)
+            saveAccounts()
             switchAccount(account.id)
             renderAccounts()
         }
@@ -3795,7 +4048,7 @@ class MainActivity : AppCompatActivity() {
                             account.name, s("Simpan", "Save")
                         ) { name ->
                             account.name = name
-                            store.saveAccounts(accounts)
+                            saveAccounts()
                             renderAccounts()
                         }
                     s("Info akun", "Account info") -> accountInfoDialog(account)
@@ -3822,7 +4075,7 @@ class MainActivity : AppCompatActivity() {
         if (from < 0 || to !in accounts.indices) return
         accounts.removeAt(from)
         accounts.add(to, account)
-        store.saveAccounts(accounts)
+        saveAccounts()
         renderAccounts()
     }
 
@@ -3882,7 +4135,7 @@ class MainActivity : AppCompatActivity() {
         if (account.email.isNotEmpty()) {
             builder.setNeutralButton(s("Hapus email", "Delete email")) { _, _ ->
                 account.email = ""
-                store.saveAccounts(accounts)
+                saveAccounts()
                 renderAccounts()
                 toast(
                     s(
@@ -3918,7 +4171,7 @@ class MainActivity : AppCompatActivity() {
             raw.isEmpty() -> {
                 account.email = ""
                 account.emailAutofill = autofillSwitch.isChecked
-                store.saveAccounts(accounts)
+                saveAccounts()
                 renderAccounts()
                 toast(
                     s(
@@ -3939,7 +4192,7 @@ class MainActivity : AppCompatActivity() {
             else -> {
                 account.email = normalized
                 account.emailAutofill = autofillSwitch.isChecked
-                store.saveAccounts(accounts)
+                saveAccounts()
                 renderAccounts()
                 toast(
                     s(
@@ -3972,6 +4225,14 @@ class MainActivity : AppCompatActivity() {
         }
         for (delayMs in longArrayOf(400, 1_200, 2_500, 4_500)) {
             mainHandler.postDelayed({
+                // WebView bisa sudah dimatikan (akun tidur/dihapus)
+                // selagi jeda: evaluateJavascript di WebView mati
+                // bisa crash.
+                if (webViews[accountId] !== web &&
+                    popupWebView !== web
+                ) {
+                    return@postDelayed
+                }
                 val current = accounts.firstOrNull { it.id == accountId }
                     ?: return@postDelayed
                 val currentHost = web.url?.let { Uri.parse(it).host }
@@ -4198,17 +4459,22 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 // Profil mungkin belum pernah dibuat; lanjut.
             }
-        } else {
+        } else if (accounts.firstOrNull()?.id == account.id) {
+            // Tanpa profil terpisah, sesi bersama milik akun
+            // pertama. Menghapus akun lain tidak boleh me-logout
+            // akun pertama; menghapus akun pertama wajib bersih
+            // supaya akun berikutnya tidak mewarisi sesinya.
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
         }
         store.clearMediaDecisionsForAccount(account.id)
         store.deleteAccountCookies(account.id)
+        forcedSleepingOriginal.remove(account.id)
         accounts.removeAll { it.id == account.id }
         if (accounts.isEmpty()) {
             accounts.add(Account(UUID.randomUUID().toString(), s("Akun 1", "Account 1")))
         }
-        store.saveAccounts(accounts)
+        saveAccounts()
         if (accounts.none { it.id == activeAccountId }) {
             // Yang dihapus akun aktif: pindah ke akun pertama.
             activeAccountId = accounts.first().id
@@ -4349,21 +4615,50 @@ class MainActivity : AppCompatActivity() {
                                 val profile = store.addProfile(name, text, parsed.summary())
                                 runOnUiThread {
                                     profiles = store.loadProfiles()
-                                    if (!vpnState.vpnDesired) {
+                                    val wasBlockedNoProfile =
+                                        vpnState.vpnDesired &&
+                                            vpnState.status ==
+                                            VpnStatus.FAILED &&
+                                            profiles.none {
+                                                it.id ==
+                                                    store.selectedProfileId
+                                            }
+                                    if (!vpnState.vpnDesired ||
+                                        wasBlockedNoProfile
+                                    ) {
                                         store.selectedProfileId = profile.id
                                     }
                                     updateManageProfilesLabel()
                                     refreshIsolation(reload = true)
-                                    toast(
-                                        s(
-                                            "Profil \"${profile.name}\" tersimpan " +
-                                                "terenkripsi. Nyalakan tombol VPN " +
-                                                "untuk memakai.",
-                                            "Profile \"${profile.name}\" saved " +
-                                                "encrypted. Turn on the VPN switch " +
-                                                "to use it."
+                                    if (wasBlockedNoProfile) {
+                                        // Startup fail-closed tanpa
+                                        // profil: impor adalah jalan
+                                        // keluarnya, langsung sambung
+                                        // — jangan suruh menyalakan
+                                        // switch yang sudah nyala.
+                                        toast(
+                                            s(
+                                                "Profil \"${profile.name}\" " +
+                                                    "tersimpan terenkripsi. " +
+                                                    "Menyambungkan VPN…",
+                                                "Profile \"${profile.name}\" " +
+                                                    "saved encrypted. " +
+                                                    "Connecting the VPN…"
+                                            )
                                         )
-                                    )
+                                        requestConnect(profile)
+                                    } else {
+                                        toast(
+                                            s(
+                                                "Profil \"${profile.name}\" tersimpan " +
+                                                    "terenkripsi. Nyalakan tombol VPN " +
+                                                    "untuk memakai.",
+                                                "Profile \"${profile.name}\" saved " +
+                                                    "encrypted. Turn on the VPN switch " +
+                                                    "to use it."
+                                            )
+                                        )
+                                    }
                                 }
                             } catch (e: Exception) {
                                 runOnUiThread {
@@ -4439,10 +4734,12 @@ class MainActivity : AppCompatActivity() {
         dispatch(VpnEvent.GoDirect(lastDirectIp))
         stopMonitor()
         renderState()
-        io.execute {
+        vpnIo.execute {
             intentionalStopAtMs = System.currentTimeMillis()
             tunnelManager.stop()
-            val ip = IpProbe.fetchPublicIp()
+            val ip = IpProbe.fetchPublicIp(
+                shouldContinue = { isCurrent(vpnState, generation) }
+            )
             // Probe ini bisa antre di belakang pekerjaan lain dan
             // baru jalan sesudah VPN dinyalakan lagi: IP tunnel
             // tidak boleh tercatat sebagai IP asli.
@@ -4456,6 +4753,15 @@ class MainActivity : AppCompatActivity() {
                 dispatch(VpnEvent.IpRefresh(ip))
                 renderState()
                 for (w in webViews.values) if (w.url != null) w.reload()
+                // Akun aktif yang belum pernah dimuat (startup
+                // fail-closed lalu VPN dimatikan) tidak boleh
+                // tertinggal halaman kosong.
+                val active = activeWebView()
+                if (active != null && active.url == null &&
+                    !testNoHome
+                ) {
+                    active.loadUrl(HOME_URL)
+                }
             }
         }
     }
@@ -4485,7 +4791,7 @@ class MainActivity : AppCompatActivity() {
         stopAllLoading()
         renderState()
 
-        io.execute {
+        vpnIo.execute {
             try {
                 val confText = store.readConfText(profile.id)
                 val parsed = WgConfParser.parse(confText)
@@ -4499,7 +4805,9 @@ class MainActivity : AppCompatActivity() {
                 intentionalStopAtMs = System.currentTimeMillis()
                 tunnelManager.stop()
                 if (!isCurrent(vpnState, generation)) return@execute
-                val baseline = IpProbe.fetchPublicIp()
+                val baseline = IpProbe.fetchPublicIp(
+                    shouldContinue = { isCurrent(vpnState, generation) }
+                )
                 if (!isCurrent(vpnState, generation)) return@execute
                 if (baseline == null) {
                     throw IllegalStateException(
@@ -4522,7 +4830,12 @@ class MainActivity : AppCompatActivity() {
                 var lastSeenIp: String? = null
                 while (System.currentTimeMillis() < deadline) {
                     if (!isCurrent(vpnState, generation)) return@execute
-                    val ip = IpProbe.fetchPublicIp(timeoutMs = 5_000)
+                    val ip = IpProbe.fetchPublicIp(
+                        timeoutMs = 5_000,
+                        shouldContinue = {
+                            isCurrent(vpnState, generation)
+                        }
+                    )
                     if (ip != null) {
                         lastSeenIp = ip
                         if (ipChangeProven(lastDirectIp, ip)) {
@@ -4607,6 +4920,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var monitorGeneration: Long = -1
+    @Volatile private var monitorProbeInFlight = false
 
     private fun startMonitor(generation: Long) {
         monitorGeneration = generation
@@ -4618,60 +4932,81 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     return
                 }
-                io.execute {
-                    val up = tunnelManager.isUp()
-                    val ip = if (up) IpProbe.fetchPublicIp(timeoutMs = 5_000) else null
-                    runOnUiThread {
-                        if (monitorGeneration != generation ||
-                            vpnState.status != VpnStatus.CONNECTED
-                        ) {
-                            return@runOnUiThread
+                // Probe sebelumnya belum selesai (jaringan lambat):
+                // jangan tumpuk probe baru di antrean tiap interval.
+                if (monitorProbeInFlight) {
+                    mainHandler.postDelayed(this, MONITOR_INTERVAL_MS)
+                    return
+                }
+                monitorProbeInFlight = true
+                vpnIo.execute {
+                    try {
+                        val up = tunnelManager.isUp()
+                        val ip = if (up) {
+                            IpProbe.fetchPublicIp(
+                                timeoutMs = 5_000,
+                                shouldContinue = {
+                                    monitorGeneration == generation &&
+                                        vpnState.status == VpnStatus.CONNECTED
+                                }
+                            )
+                        } else {
+                            null
                         }
-                        when {
-                            !up -> {
-                                vpnWasFailed = true
-                                EventNotifications.notifyVpnDropped(
-                                    this@MainActivity, store
-                                )
-                                dispatch(
-                                    VpnEvent.ConnectFail(
-                                        s(
-                                            "Tunnel VPN putus. Trafik diblokir supaya IP " +
-                                                "asli tidak bocor. Klik Coba lagi, atau matikan VPN.",
-                                            "The VPN tunnel dropped. Traffic is blocked so " +
-                                                "your real IP does not leak. Tap Try again, " +
-                                                "or turn the VPN off."
+                        runOnUiThread {
+                            if (monitorGeneration != generation ||
+                                vpnState.status != VpnStatus.CONNECTED
+                            ) {
+                                return@runOnUiThread
+                            }
+                            when {
+                                !up -> {
+                                    vpnWasFailed = true
+                                    EventNotifications.notifyVpnDropped(
+                                        this@MainActivity, store
+                                    )
+                                    dispatch(
+                                        VpnEvent.ConnectFail(
+                                            s(
+                                                "Tunnel VPN putus. Trafik diblokir supaya IP " +
+                                                    "asli tidak bocor. Klik Coba lagi, atau matikan VPN.",
+                                                "The VPN tunnel dropped. Traffic is blocked so " +
+                                                    "your real IP does not leak. Tap Try again, " +
+                                                    "or turn the VPN off."
+                                            )
                                         )
                                     )
-                                )
-                                stopAllLoading()
-                                renderState()
-                            }
-                            ip != null && lastDirectIp != null && ip == lastDirectIp -> {
-                                vpnWasFailed = true
-                                EventNotifications.notifyVpnDropped(
-                                    this@MainActivity, store
-                                )
-                                dispatch(
-                                    VpnEvent.ConnectFail(
-                                        s(
-                                            "IP kembali ke IP asli ($ip) padahal VPN " +
-                                                "seharusnya nyala. Trafik diblokir. " +
-                                                "Klik Coba lagi, atau matikan VPN.",
-                                            "The IP returned to your real IP ($ip) even " +
-                                                "though the VPN should be on. Traffic is " +
-                                                "blocked. Tap Try again, or turn the VPN off."
+                                    stopAllLoading()
+                                    renderState()
+                                }
+                                ip != null && lastDirectIp != null && ip == lastDirectIp -> {
+                                    vpnWasFailed = true
+                                    EventNotifications.notifyVpnDropped(
+                                        this@MainActivity, store
+                                    )
+                                    dispatch(
+                                        VpnEvent.ConnectFail(
+                                            s(
+                                                "IP kembali ke IP asli ($ip) padahal VPN " +
+                                                    "seharusnya nyala. Trafik diblokir. " +
+                                                    "Klik Coba lagi, atau matikan VPN.",
+                                                "The IP returned to your real IP ($ip) even " +
+                                                    "though the VPN should be on. Traffic is " +
+                                                    "blocked. Tap Try again, or turn the VPN off."
+                                            )
                                         )
                                     )
-                                )
-                                stopAllLoading()
-                                renderState()
-                            }
-                            ip != null -> {
-                                dispatch(VpnEvent.IpRefresh(ip))
-                                renderState()
+                                    stopAllLoading()
+                                    renderState()
+                                }
+                                ip != null -> {
+                                    dispatch(VpnEvent.IpRefresh(ip))
+                                    renderState()
+                                }
                             }
                         }
+                    } finally {
+                        monitorProbeInFlight = false
                     }
                 }
                 mainHandler.postDelayed(this, MONITOR_INTERVAL_MS)
@@ -4684,7 +5019,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshDirectIp() {
-        io.execute {
+        vpnIo.execute {
             val ip = IpProbe.fetchPublicIp()
             // Antrean io bisa membuat probe ini jalan sesudah VPN
             // nyala: IP tunnel bukan IP asli.
@@ -5348,9 +5683,21 @@ class MainActivity : AppCompatActivity() {
                     if (location.isNullOrEmpty() || redirects >= 5) {
                         throw IllegalStateException("HTTP $code")
                     }
-                    currentUrl = java.net.URL(
+                    val nextUrl = java.net.URL(
                         java.net.URL(currentUrl), location
                     ).toString()
+                    if (isRedirectDowngrade(currentUrl, nextUrl)) {
+                        throw IllegalStateException(
+                            s(
+                                "Redirect download turun dari https " +
+                                    "ke http, ditolak demi keamanan",
+                                "Download redirect downgraded " +
+                                    "from https to http, refused " +
+                                    "for safety"
+                            )
+                        )
+                    }
+                    currentUrl = nextUrl
                     redirects++
                     continue
                 }
@@ -5378,11 +5725,11 @@ class MainActivity : AppCompatActivity() {
             title = s("Notifikasi", "Notifications"),
             message = s(
                 "Notifikasi sistem untuk peristiwa aplikasi. Suara " +
-                    "bawaan mati. Notifikasi pembaruan berkala diatur " +
+                    "bawaan menyala. Notifikasi pembaruan berkala diatur " +
                     "di ☰, lalu Pengaturan, lalu Pembaruan. Semua butuh izin notifikasi " +
                     "Android; menyalakan pilihan di sini akan " +
                     "memintanya bila belum diberikan.",
-                "System notifications for app events. Sound is off " +
+                "System notifications for app events. Sound is on " +
                     "by default. Periodic update notifications are " +
                     "set in ☰, then Settings, then Updates. All of these need Android's " +
                     "notification permission; turning an option on " +
@@ -5393,8 +5740,7 @@ class MainActivity : AppCompatActivity() {
                     "VPN putus / terhubung kembali",
                     "VPN dropped / reconnected"
                 ) + mark(store.notifyVpnEvents),
-                s("Download selesai (folder custom)",
-                    "Download finished (custom folder)") +
+                s("Download selesai", "Download finished") +
                     mark(store.notifyDownloads),
                 s("Suara notifikasi", "Notification sound") +
                     mark(store.notifySound)
@@ -5408,6 +5754,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 1 -> {
                     store.notifyDownloads = !store.notifyDownloads
+                    if (!store.notifyDownloads) {
+                        EventNotifications.cancelDownloadProgress(this)
+                    }
                     store.notifyDownloads
                 }
                 else -> {
@@ -5552,11 +5901,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkForUpdates(manual: Boolean) {
+        var checkingDismissed = false
         val checking = if (manual) {
             AlertDialog.Builder(this)
                 .setTitle(s("Pembaruan", "Updates"))
                 .setMessage(s("Memeriksa…", "Checking…"))
                 .setNegativeButton(s("Tutup", "Close"), null)
+                .setOnCancelListener { checkingDismissed = true }
                 .show()
         } else {
             null
@@ -5570,6 +5921,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 runOnUiThread {
                     checking?.dismiss()
+                    if (checkingDismissed) return@runOnUiThread
                     when {
                         shouldNotifyUpdate(
                             BuildConfig.VERSION_NAME, latest,
@@ -5619,7 +5971,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 runOnUiThread {
                     checking?.dismiss()
-                    if (manual) {
+                    if (manual && !checkingDismissed) {
                         errorDialog(
                             s("Pembaruan", "Updates"),
                             when (e.kind) {
@@ -5732,6 +6084,10 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        // Bisa dibatalkan: jaringan macet tidak boleh mengunci
+        // pengguna di modal tanpa jalan keluar. Bendera dicek di
+        // loop unduhan; file parsial dibuang.
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         val progress = AlertDialog.Builder(this)
             .setTitle(s("Pembaruan", "Updates"))
             .setMessage(
@@ -5741,6 +6097,9 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             .setCancelable(false)
+            .setNegativeButton(s("Batalkan", "Cancel")) { _, _ ->
+                cancelled.set(true)
+            }
             .show()
         io.execute {
             try {
@@ -5800,6 +6159,11 @@ class MainActivity : AppCompatActivity() {
                             val buffer = ByteArray(64 * 1024)
                             var total = 0L
                             while (true) {
+                                if (cancelled.get()) {
+                                    throw IllegalStateException(
+                                        "cancelled"
+                                    )
+                                }
                                 val read = input.read(buffer)
                                 if (read < 0) break
                                 total += read
@@ -5851,6 +6215,26 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (e: Exception) {
+                if (e.message == "cancelled") {
+                    try {
+                        java.io.File(
+                            java.io.File(cacheDir, "updates"),
+                            safeDownloadFileName(latest.apkName)
+                        ).delete()
+                    } catch (ignored: Exception) {
+                        // File parsial di cache; sistem bisa membersihkan.
+                    }
+                    runOnUiThread {
+                        progress.dismiss()
+                        toast(
+                            s(
+                                "Unduh pembaruan dibatalkan.",
+                                "Update download cancelled."
+                            )
+                        )
+                    }
+                    return@execute
+                }
                 runOnUiThread {
                     progress.dismiss()
                     errorDialog(
@@ -6077,6 +6461,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun errorDialog(title: String, message: String) {
+        // Callback async (download/import/update) bisa tiba sesudah
+        // Activity ditutup: dialog di window mati = crash.
+        if (isFinishing || isDestroyed) return
         AlertDialog.Builder(this)
             .setTitle(title)
             .setMessage(message)

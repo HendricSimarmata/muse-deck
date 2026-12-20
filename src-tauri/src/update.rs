@@ -76,13 +76,23 @@ pub fn check_for_update(current_version: &str) -> Result<Option<UpdateInfo>, Str
         .timeout_read(std::time::Duration::from_secs(8))
         .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)")
         .build();
-    let body = agent
-        .get(LATEST_API)
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("Update check failed: {e}"))?
-        .into_string()
-        .map_err(|e| format!("Update check failed: {e}"))?;
+    // Capped read like fetch_text: the release JSON is small and a
+    // broken/hostile endpoint must not stream unbounded data.
+    let body = {
+        use std::io::Read;
+        let response = agent
+            .get(LATEST_API)
+            .set("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| format!("Update check failed: {e}"))?;
+        let mut text = String::new();
+        response
+            .into_reader()
+            .take(2 * 1024 * 1024)
+            .read_to_string(&mut text)
+            .map_err(|e| format!("Update check failed: {e}"))?;
+        text
+    };
     let Some((tag, url)) = parse_release_json(&body) else {
         return Ok(None);
     };
@@ -302,6 +312,21 @@ fn sh_quote(path: &std::path::Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
+/// Relaunch after a short delay. The caller exits right after
+/// launch_installer returns; spawning the new copy immediately
+/// raced that exit — the single-instance plugin focused the old
+/// process and the new one quit, then the old one exited and no
+/// app was left running.
+#[cfg(target_os = "linux")]
+fn relaunch_delayed(target: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new("sh")
+        .args(["-c", "sleep 2; exec \"$1\"", "muse-deck-relaunch"])
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Update installed but relaunch failed: {e}"))
+}
+
 /// Launch the platform installer for a verified package and return;
 /// the caller exits the app so the installer can replace it, and the
 /// helper relaunches Muse Deck afterwards where the platform allows.
@@ -329,7 +354,7 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
              DEST=/Applications; [ -w \"$DEST\" ] || DEST=\"$HOME/Applications\"; \
              mkdir -p \"$DEST\"; rm -rf \"$DEST/$(basename \"$APP\")\"; \
              cp -R \"$APP\" \"$DEST/\"; hdiutil detach \"$M\" >/dev/null; \
-             open \"$DEST/$(basename \"$APP\")\"",
+             sleep 2; open \"$DEST/$(basename \"$APP\")\"",
             sh_quote(package)
         );
         std::process::Command::new("sh")
@@ -357,9 +382,7 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
                 }
                 std::fs::rename(&staged, &target)
                     .map_err(|e| format!("Could not replace the AppImage: {e}"))?;
-                std::process::Command::new(&target)
-                    .spawn()
-                    .map_err(|e| format!("Update installed but relaunch failed: {e}"))?;
+                relaunch_delayed(&target)?;
             } else {
                 // Not running as an AppImage: hand the package to
                 // the system opener and let the user finish.
@@ -376,9 +399,7 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
             if !status.success() {
                 return Err("Package install was cancelled or failed.".to_string());
             }
-            std::process::Command::new(&exe)
-                .spawn()
-                .map_err(|e| format!("Update installed but relaunch failed: {e}"))?;
+            relaunch_delayed(&exe)?;
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]

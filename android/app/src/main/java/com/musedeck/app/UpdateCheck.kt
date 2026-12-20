@@ -152,7 +152,22 @@ fun fetchLatestAndroidRelease(currentVersion: String): ReleaseInfo? {
         if (code != 200) {
             throw UpdateFetchException(UpdateFetchError.NETWORK, "HTTP $code")
         }
-        val body = connection.inputStream.bufferedReader().use { it.readText() }
+        // Daftar rilis dibatasi: jawaban raksasa tidak dimuat utuh.
+        val body = connection.inputStream.use { input ->
+            val buffer = ByteArray(2 * 1024 * 1024 + 1)
+            var count = 0
+            while (count < buffer.size) {
+                val read = input.read(buffer, count, buffer.size - count)
+                if (read < 0) break
+                count += read
+            }
+            if (count > 2 * 1024 * 1024) {
+                throw UpdateFetchException(
+                    UpdateFetchError.BAD_RESPONSE, "too-large"
+                )
+            }
+            String(buffer, 0, count, Charsets.UTF_8)
+        }
         val releases = try {
             parseReleasesJson(body)
         } catch (e: Exception) {

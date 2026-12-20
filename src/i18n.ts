@@ -136,6 +136,16 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   zoomOut: { en: "Zoom out", id: "Perkecil" },
   zoomIn: { en: "Zoom in", id: "Perbesar" },
   ipChipTitle: { en: "Click to re-check the public IP", id: "Klik untuk cek ulang IP publik" },
+  noAccountTitle: { en: "No account yet", id: "Belum ada akun" },
+  noAccountText: {
+    en: "Add an account in the sidebar to get started.",
+    id: "Tambah akun di sidebar untuk mulai.",
+  },
+  accountSleepingTitle: { en: "This account is asleep", id: "Akun ini sedang tidur" },
+  accountSleepingText: {
+    en: "Click the account in the sidebar to wake it. Its login session is kept.",
+    id: "Klik akunnya di sidebar untuk membangunkannya. Sesi loginnya tetap tersimpan.",
+  },
   preparing: { en: "Preparing your account…", id: "Menyiapkan akunmu…" },
   oneMoment: { en: "One moment.", id: "Sebentar ya." },
   cancel: { en: "Cancel", id: "Batal" },

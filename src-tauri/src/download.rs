@@ -32,7 +32,29 @@ pub fn destination(dir: &Path, url: &tauri::Url, suggested: Option<&str>) -> Pat
         .and_then(meaningful)
         .or_else(|| url_name(url).and_then(|n| meaningful(&n)))
         .unwrap_or_else(|| "download.bin".to_string());
-    unique_path(dir, &name)
+    reserve_destination(dir, &name)
+}
+
+/// Destinations handed to the engine but not finished yet. Two
+/// downloads started together with the same suggested name used to
+/// receive the same path (neither file existed yet when the second
+/// was named) and write over each other. The caller releases the
+/// reservation when the download finishes, either way.
+fn reserved() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static RESERVED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    RESERVED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn reserve_destination(dir: &Path, name: &str) -> PathBuf {
+    let mut guard = reserved().lock().unwrap();
+    let path = unique_path_avoiding(dir, name, &guard);
+    guard.insert(path.clone());
+    path
+}
+
+pub fn release_destination(path: &Path) {
+    reserved().lock().unwrap().remove(path);
 }
 
 /// Rename a finished download so its name matches its contents.
@@ -293,10 +315,16 @@ fn reserve_unique_path(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// `dir/name`, or `dir/stem (n).ext` when taken. Never overwrites.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
+/// `dir/name`, or `dir/stem (n).ext` when taken on disk or reserved
+/// by an in-flight download. Never overwrites.
+fn unique_path_avoiding(
+    dir: &Path,
+    name: &str,
+    reserved: &std::collections::HashSet<PathBuf>,
+) -> PathBuf {
+    let taken = |candidate: &Path| candidate.exists() || reserved.contains(candidate);
     let candidate = dir.join(name);
-    if !candidate.exists() {
+    if !taken(&candidate) {
         return candidate;
     }
     let (stem, ext) = split_name(name);
@@ -304,7 +332,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let mut counter = 1;
     loop {
         let candidate = dir.join(format!("{stem} ({counter}){suffix}"));
-        if !candidate.exists() {
+        if !taken(&candidate) {
             return candidate;
         }
         counter += 1;
@@ -544,6 +572,24 @@ mod tests {
             Some("sunset over the bay.png"),
         );
         assert_eq!(dest, dir.join("sunset over the bay.png"));
+    }
+
+    #[test]
+    fn simultaneous_same_name_downloads_get_different_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("muse-deck-dl-reserve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = destination(&dir, &url("https://cdn.example.com/a"), Some("cat.png"));
+        let second = destination(&dir, &url("https://cdn.example.com/b"), Some("cat.png"));
+        assert_ne!(first, second);
+        // After the first finishes and releases, its name is free
+        // again only if no file landed there.
+        release_destination(&first);
+        release_destination(&second);
+        let third = destination(&dir, &url("https://cdn.example.com/c"), Some("cat.png"));
+        assert_eq!(third, first);
+        release_destination(&third);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

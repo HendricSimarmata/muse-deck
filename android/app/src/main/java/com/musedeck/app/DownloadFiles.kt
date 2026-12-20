@@ -253,3 +253,29 @@ fun uniqueDownloadName(name: String, exists: (String) -> Boolean): String {
         counter++
     }
 }
+
+/**
+ * Download blob dari halaman hanya utuh bila byte dan jumlah chunk
+ * yang diterima persis sama dengan yang dikirim halaman. Chunk yang
+ * hilang/tertukar tidak boleh mendarat sebagai file "sukses" yang
+ * diam-diam terpotong.
+ */
+fun blobDownloadComplete(
+    totalBytes: Long,
+    expectedBytes: Long,
+    chunks: Int,
+    expectedChunks: Int
+): Boolean =
+    expectedBytes >= 0 && expectedChunks >= 0 &&
+        totalBytes == expectedBytes && chunks == expectedChunks
+
+/**
+ * Redirect unduhan https -> http adalah penurunan keamanan: cookie
+ * sesi dan isi file akan jalan telanjang. Redirect http -> https
+ * dan sesama skema boleh.
+ */
+fun isRedirectDowngrade(fromUrl: String, toUrl: String): Boolean {
+    val from = fromUrl.substringBefore(':').lowercase()
+    val to = toUrl.substringBefore(':').lowercase()
+    return from == "https" && to != "https"
+}

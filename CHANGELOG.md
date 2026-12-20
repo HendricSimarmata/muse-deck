@@ -5,6 +5,16 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Notification sound on by default** for new installs
+  (desktop and Android); an explicit earlier choice is kept.
+  A second audit round fixed more edge cases before release:
+  sign-in popups close on lock/route change, stale IP probes can
+  no longer drop a freshly chosen tunnel, corrupted state files
+  self-repair instead of locking the user out, Android downloads
+  validate blob completeness and refuse https-to-http redirects,
+  and the isolation script no longer leaks the system timezone
+  through `Date.toString()`.
+
 - **Stability and privacy audit (v0.4.0, not released yet).** A
   full expert audit of desktop and Android, fixing bugs before
   users hit them: fail-closed IP proof can no longer be fooled

@@ -184,8 +184,9 @@ pub struct State {
     /// update available, download finished). Never chat content.
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
-    /// Optional short sound with those notifications (off default).
-    #[serde(default)]
+    /// Short sound with those notifications (on by default; an
+    /// explicit choice in an existing state file always wins).
+    #[serde(default = "default_true")]
     pub notification_sound: bool,
 }
 
@@ -227,7 +228,7 @@ impl Default for State {
             skipped_update_version: None,
             download_dir: None,
             notifications_enabled: true,
-            notification_sound: false,
+            notification_sound: true,
         }
     }
 }
@@ -1093,5 +1094,16 @@ mod tests {
         let back: State = serde_json::from_str(&text).unwrap();
         assert_eq!(back.accounts[0].name, "Work");
         assert_eq!(back.route, RoutePref::Vpn);
+    }
+
+    #[test]
+    fn notification_sound_on_by_default_but_explicit_choice_wins() {
+        assert!(State::default().notification_sound);
+        // State file from before the field existed: default on.
+        let old: State = serde_json::from_str("{}").unwrap();
+        assert!(old.notification_sound);
+        // User who explicitly turned it off keeps it off.
+        let off: State = serde_json::from_str(r#"{"notificationSound":false}"#).unwrap();
+        assert!(!off.notification_sound);
     }
 }

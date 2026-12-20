@@ -504,6 +504,7 @@ fn parse_vmess(rest: &str, lang: &str) -> Result<XrayLink, String> {
             })?
         }
     };
+    validate_mode_and_fingerprint(&get("mode"), &get("fp"), lang)?;
     let ws_path = {
         let path = get("path");
         if path.is_empty() {
@@ -614,6 +615,11 @@ fn parse_vmess_url(rest: &str, lang: &str) -> Result<XrayLink, String> {
     ) {
         return Err(unsupported(lang, &format!("cipher \"{cipher}\"")));
     }
+    validate_mode_and_fingerprint(
+        param(&params, "mode").unwrap_or("auto"),
+        param(&params, "fp").unwrap_or(""),
+        lang,
+    )?;
     Ok(XrayLink {
         protocol: "vmess".to_string(),
         name: fragment,
@@ -878,6 +884,26 @@ mod tests {
         );
         let parsed = parse_link(&link, "en").unwrap();
         assert_eq!(parsed.summary(), "VMess · TCP + no TLS");
+    }
+
+    #[test]
+    fn vmess_invalid_mode_and_fingerprint_rejected_at_import() {
+        // Used to pass import and kill Xray at connect time with a
+        // generic engine error.
+        let payload = json!({
+            "ps": "bad", "add": "vm.example.com", "port": "443",
+            "id": UUID, "aid": "0", "net": "xhttp", "mode": "turbo",
+            "tls": "tls"
+        })
+        .to_string();
+        let link = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(payload)
+        );
+        assert!(parse_link(&link, "en").is_err());
+        let url_form =
+            format!("vmess://{UUID}@vm.example.com:443?security=tls&type=ws&fp=netscape");
+        assert!(parse_link(&url_form, "en").is_err());
     }
 
     #[test]

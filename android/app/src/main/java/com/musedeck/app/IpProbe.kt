@@ -52,9 +52,18 @@ object IpProbe {
         }
     }
 
-    /** Panggil dari thread latar. Null bila semua endpoint gagal. */
-    fun fetchPublicIp(timeoutMs: Int = 8_000): String? {
+    /**
+     * Panggil dari thread latar. Null bila semua endpoint gagal.
+     * [shouldContinue] dicek di antara endpoint: pemanggil yang
+     * generasinya sudah basi (toggle VPN cepat) tidak perlu
+     * menunggu tiga endpoint timeout berurutan.
+     */
+    fun fetchPublicIp(
+        timeoutMs: Int = 8_000,
+        shouldContinue: () -> Boolean = { true }
+    ): String? {
         for (endpoint in ENDPOINTS) {
+            if (!shouldContinue()) return null
             try {
                 val conn = URL(endpoint).openConnection() as HttpURLConnection
                 conn.connectTimeout = timeoutMs
@@ -62,7 +71,17 @@ object IpProbe {
                 conn.instanceFollowRedirects = true
                 conn.setRequestProperty("User-Agent", "MuseDeck")
                 conn.inputStream.bufferedReader().use { reader ->
-                    val body = reader.readText().trim()
+                    // IP literal paling panjang 45 karakter; badan
+                    // raksasa dari endpoint rusak/berbahaya tidak
+                    // dimuat seluruhnya ke memori.
+                    val buf = CharArray(128)
+                    var count = 0
+                    while (count < buf.size) {
+                        val read = reader.read(buf, count, buf.size - count)
+                        if (read < 0) break
+                        count += read
+                    }
+                    val body = String(buf, 0, count).trim()
                     if (isValidIpLiteral(body)) return body
                 }
             } catch (e: Exception) {

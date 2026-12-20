@@ -110,4 +110,21 @@ class IsolationTest {
         assertTrue(script.contains("'geolocation', 'notifications'"))
         assertTrue(script.contains("window.RTCPeerConnection = BlockedRTC"))
     }
+
+    @Test
+    fun `script offset per tanggal dan toString tidak bocor zona sistem`() {
+        val script = isolationScript(
+            EffectiveIsolation("America/New_York", "en-US")
+        )
+        // Offset dihitung dari tanggal yang ditanya (DST), bukan
+        // dibekukan saat halaman dimuat.
+        assertTrue(script.contains("offsetFor(this)"))
+        assertTrue(script.contains("formatToParts(date)"))
+        // Date.toString/toTimeString/toDateString bawaan memuat
+        // zona sistem; ketiganya harus diganti versi zona target.
+        assertTrue(script.contains("Date.prototype.toString"))
+        assertTrue(script.contains("Date.prototype.toTimeString"))
+        assertTrue(script.contains("Date.prototype.toDateString"))
+        assertTrue(script.contains("Date.prototype.toLocaleString"))
+    }
 }

@@ -446,18 +446,27 @@ async fn serve_socks(
     if greeting[0] != 5 {
         return Ok(());
     }
+    // Every handshake read is bounded: a stalled local client must
+    // not pin a task (and its SSH session reference) forever.
+    let handshake = std::time::Duration::from_secs(15);
     let mut methods = vec![0u8; greeting[1] as usize];
-    stream.read_exact(&mut methods).await?;
+    tokio::time::timeout(handshake, stream.read_exact(&mut methods))
+        .await
+        .map_err(|_| "socks greeting timeout")??;
     stream.write_all(&[5, 0]).await?;
 
     // CONNECT header, up to domain form (5 + 255 + 2).
     let mut header = vec![0u8; 4];
-    stream.read_exact(&mut header).await?;
+    tokio::time::timeout(handshake, stream.read_exact(&mut header))
+        .await
+        .map_err(|_| "socks header timeout")??;
     let needed = match header[3] {
         1 => 6,
         3 => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len).await?;
+            tokio::time::timeout(handshake, stream.read_exact(&mut len))
+                .await
+                .map_err(|_| "socks header timeout")??;
             header.push(len[0]);
             len[0] as usize + 2
         }
@@ -468,7 +477,9 @@ async fn serve_socks(
         }
     };
     let mut rest = vec![0u8; needed];
-    stream.read_exact(&mut rest).await?;
+    tokio::time::timeout(handshake, stream.read_exact(&mut rest))
+        .await
+        .map_err(|_| "socks header timeout")??;
     header.extend_from_slice(&rest);
     let Some((host, port, _)) = parse_socks_connect(&header) else {
         stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await?;

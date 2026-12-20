@@ -38,8 +38,17 @@ pub fn valid_email(text: &str) -> bool {
 /// is updated by `update_script`, because account webviews are
 /// created once and outlive e-mail changes. Clearing happens through
 /// `update_script`, never by resurrecting a baked-in value.
-pub fn init_script(email: Option<&str>, enabled: bool) -> String {
+pub fn init_script(email: Option<&str>, enabled: bool, allow_loopback: bool) -> String {
     let value = if enabled { email.unwrap_or("") } else { "" };
+    // Loopback is the smoke-test home page only. In production the
+    // account webview also loads the built-in leak-test page on
+    // 127.0.0.1, and the stored e-mail must not be seeded into that
+    // origin's localStorage either.
+    let loopback_check = if allow_loopback {
+        " || host === '127.0.0.1' || host === 'localhost'"
+    } else {
+        ""
+    };
     let encoded = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"(function(){{
@@ -49,8 +58,7 @@ pub fn init_script(email: Option<&str>, enabled: bool) -> String {
   // and the stored e-mail must never be seeded into those origins'
   // localStorage, where their scripts could read it.
   var host = location.hostname;
-  if (!(host === 'muse.ai' || host.endsWith('.muse.ai') ||
-        host === '127.0.0.1' || host === 'localhost')) return;
+  if (!(host === 'muse.ai' || host.endsWith('.muse.ai'){loopback_check})) return;
   // The baked-in value can be stale (the webview outlives e-mail
   // changes): localStorage, updated live by update_script, wins.
   // Only seed it when absent so a deleted e-mail stays deleted.
@@ -91,7 +99,12 @@ pub fn init_script(email: Option<&str>, enabled: bool) -> String {
 
 /// Push a changed e-mail into an already-loaded page (same pattern as
 /// the isolation update script; webviews are never recreated).
-pub fn update_script(email: Option<&str>, enabled: bool) -> String {
+pub fn update_script(email: Option<&str>, enabled: bool, allow_loopback: bool) -> String {
+    let loopback_check = if allow_loopback {
+        " || h === '127.0.0.1' || h === 'localhost'"
+    } else {
+        ""
+    };
     // Force-write the live value first (this is the change/delete
     // path), then run the same fill logic as the init script.
     let value = if enabled { email.unwrap_or("") } else { "" };
@@ -101,11 +114,10 @@ pub fn update_script(email: Option<&str>, enabled: bool) -> String {
     // an identity-provider origin that must not receive the e-mail.
     format!(
         "try {{ var h = location.hostname; \
-         if (h === 'muse.ai' || h.endsWith('.muse.ai') || \
-             h === '127.0.0.1' || h === 'localhost') {{ \
+         if (h === 'muse.ai' || h.endsWith('.muse.ai'){loopback_check}) {{ \
            localStorage.setItem('__museDeckEmail', {encoded}); \
          }} }} catch (e) {{}}\n{}",
-        init_script(email, enabled)
+        init_script(email, enabled, allow_loopback)
     )
 }
 
@@ -118,9 +130,9 @@ mod tests {
         // Regression: webviews outlive e-mail changes, so the baked
         // seed must not overwrite localStorage on reload (that broke
         // autofill after saving an e-mail and reloading the page).
-        let script = init_script(Some("a@example.com"), true);
+        let script = init_script(Some("a@example.com"), true, false);
         assert!(script.contains("=== null"), "{script}");
-        let update = update_script(None, false);
+        let update = update_script(None, false, false);
         assert!(
             update.contains("setItem('__museDeckEmail', \"\")"),
             "{update}"
@@ -132,14 +144,26 @@ mod tests {
         // Regression: the seed used to run before the host check, so
         // the account e-mail landed in Google/Facebook origins'
         // localStorage during sign-in.
-        let script = init_script(Some("dre@example.com"), true);
+        let script = init_script(Some("dre@example.com"), true, false);
         let host_check = script.find("location.hostname").unwrap();
         let first_write = script.find("localStorage.setItem").unwrap();
         assert!(host_check < first_write, "{script}");
-        let update = update_script(Some("dre@example.com"), true);
+        let update = update_script(Some("dre@example.com"), true, false);
         let guard = update.find("h.endsWith('.muse.ai')").unwrap();
         let write = update.find("localStorage.setItem").unwrap();
         assert!(guard < write, "{update}");
+    }
+
+    #[test]
+    fn loopback_only_under_smoke_test_home() {
+        // Production: the leak-test page lives on 127.0.0.1 inside
+        // the account webview; the e-mail must not seed there.
+        let prod = init_script(Some("dre@example.com"), true, false);
+        assert!(!prod.contains("127.0.0.1"), "{prod}");
+        let prod_update = update_script(Some("dre@example.com"), true, false);
+        assert!(!prod_update.contains("127.0.0.1"), "{prod_update}");
+        let smoke = init_script(Some("dre@example.com"), true, true);
+        assert!(smoke.contains("127.0.0.1"));
     }
 
     #[test]
@@ -157,7 +181,7 @@ mod tests {
 
     #[test]
     fn script_fills_email_only_and_never_passwords() {
-        let script = init_script(Some("dre@example.com"), true);
+        let script = init_script(Some("dre@example.com"), true, false);
         assert!(script.contains("dre@example.com"));
         assert!(script.contains("input[type=\"email\"]"));
         // The whole point: no password field is ever selected,
@@ -166,9 +190,9 @@ mod tests {
         assert!(!script.contains("submit"));
         // Disabled or deleted: the stored value is cleared and the
         // address does not appear in the script at all.
-        let off = init_script(Some("dre@example.com"), false);
+        let off = init_script(Some("dre@example.com"), false, false);
         assert!(!off.contains("dre@example.com"));
-        let gone = init_script(None, true);
+        let gone = init_script(None, true, false);
         assert!(gone.contains("var email = \"\""));
     }
 }

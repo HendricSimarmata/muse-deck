@@ -219,6 +219,89 @@ struct Snapshot {
 
 /// Effective isolation for the current store state (route + selected
 /// profile decide what Auto presents).
+/// Page-visible isolation values, ignoring the human source label.
+/// Reloading account pages when nothing page-visible changed loses
+/// composer drafts for no benefit (e.g. renaming a profile whose
+/// name does not change Auto detection).
+fn effective_values_changed(
+    before: &isolation::EffectiveIsolation,
+    after: &isolation::EffectiveIsolation,
+) -> bool {
+    before.timezone != after.timezone
+        || before.language != after.language
+        || before.geolocation != after.geolocation
+        || before.latitude != after.latitude
+        || before.longitude != after.longitude
+        || before.block_webrtc != after.block_webrtc
+}
+
+/// Repair a loaded state file that is valid JSON but internally
+/// inconsistent (hand-edited, partially written by an old version,
+/// restored from a damaged backup). Backup import already
+/// validates; the normal load path did not, so e.g. lock_enabled
+/// without a hash stranded the user: Lock now did nothing and
+/// changing the password demanded a current password that could
+/// never verify. Route preference is deliberately NOT rewritten:
+/// a missing alt profile must fail closed, never fall to Direct.
+fn sanitize_loaded_state(state: &mut store::State) {
+    if state.lock_enabled
+        && state
+            .lock_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|hash| !hash.is_empty())
+            .is_none()
+    {
+        state.lock_enabled = false;
+        state.lock_hash = None;
+        state.auto_lock_minutes = 0;
+    }
+    if !matches!(state.auto_lock_minutes, 0 | 1 | 5 | 15 | 30 | 60) {
+        state.auto_lock_minutes = 0;
+    }
+    state.zoom = if state.zoom.is_finite() {
+        state.zoom.clamp(0.5, 1.5)
+    } else {
+        1.0
+    };
+    if !matches!(state.theme.as_str(), "auto" | "light" | "dark") {
+        state.theme = "auto".to_string();
+    }
+    if !matches!(
+        state.hotkey.as_str(),
+        "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off"
+    ) {
+        state.hotkey = "ctrl+alt+v".to_string();
+    }
+    if let Some(lang) = &state.ui_language {
+        if !matches!(lang.as_str(), "en" | "id") {
+            state.ui_language = None;
+        }
+    }
+    state.isolation = state.isolation.clone().sanitized();
+    if !state
+        .active_account_id
+        .as_ref()
+        .is_some_and(|id| state.accounts.iter().any(|a| &a.id == id))
+    {
+        state.active_account_id = state.accounts.first().map(|a| a.id.clone());
+    }
+    if !state
+        .selected_profile_id
+        .as_ref()
+        .is_some_and(|id| state.profiles.iter().any(|p| &p.id == id))
+    {
+        state.selected_profile_id = state.profiles.first().map(|p| p.id.clone());
+    }
+    let account_ids: Vec<String> = state.accounts.iter().map(|a| a.id.clone()).collect();
+    state.media_permissions.retain(|permission| {
+        account_ids.contains(&permission.account_id)
+            && matches!(permission.decision.as_str(), "allow" | "block")
+            && media::valid_kind(&permission.kind)
+            && media::sanitize_host(&permission.host).is_some()
+    });
+}
+
 fn current_effective(store: &Store) -> isolation::EffectiveIsolation {
     let selected = store
         .state
@@ -267,14 +350,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
                     == store::VaultEntryStatus::Ok,
                 session_status: match &account.last_url {
                     None => "never-opened".to_string(),
-                    Some(url)
-                        if url.contains("/login")
-                            || url.contains("/signin")
-                            || url.contains("/sign-in")
-                            || url.contains("/auth") =>
-                    {
-                        "may-need-sign-in".to_string()
-                    }
+                    Some(url) if looks_like_sign_in_url(url) => "may-need-sign-in".to_string(),
                     Some(_) => "active".to_string(),
                 },
                 account: account.clone(),
@@ -470,6 +546,24 @@ fn is_account_page_url(url: &Url) -> bool {
             .unwrap_or(false)
 }
 
+/// Last URL looks like a sign-in page: an exact path segment, so
+/// /author or ?next=/login does not flag a healthy session.
+fn looks_like_sign_in_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    url.path_segments()
+        .map(|mut segments| {
+            segments.any(|segment| {
+                matches!(
+                    segment.to_ascii_lowercase().as_str(),
+                    "login" | "signin" | "sign-in" | "auth"
+                )
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn account_label(account_id: &str) -> String {
     format!("account-{account_id}")
 }
@@ -532,6 +626,12 @@ fn handle_permission_request(
     let Some(media_kind) = media_kind else {
         return PermissionResponse::Deny;
     };
+    // Locked: no capture at all, not even a stored Always grant.
+    // The page is hidden and traffic blocked, but its JS keeps
+    // running and could record now and upload after unlock.
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return PermissionResponse::Deny;
+    }
     let Some(host) = host.and_then(media::sanitize_host) else {
         return PermissionResponse::Deny;
     };
@@ -618,9 +718,21 @@ fn handle_download_event(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
                 let store = state.store.lock().unwrap();
                 store.state.download_dir.clone()
             };
-            let dir = custom
-                .map(std::path::PathBuf::from)
-                .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+            let custom_dir = custom.map(std::path::PathBuf::from);
+            let custom_usable = custom_dir
+                .as_ref()
+                .map(|dir| std::fs::create_dir_all(dir).is_ok() && dir.is_dir())
+                .unwrap_or(false);
+            if custom_dir.is_some() && !custom_usable {
+                // Never silently download somewhere else than the
+                // folder the settings note still names.
+                toast(
+                    app,
+                    "Your chosen download folder is unavailable, so this file goes to the default Downloads folder.",
+                );
+            }
+            let dir = custom_dir
+                .filter(|_| custom_usable)
                 .or_else(|| app.path().download_dir().ok())
                 .unwrap_or_else(std::env::temp_dir);
             let suggested = destination
@@ -631,6 +743,9 @@ fn handle_download_event(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
             true
         }
         DownloadEvent::Finished { path, success, .. } => {
+            if let Some(path) = &path {
+                download::release_destination(path);
+            }
             match (success, path) {
                 (true, Some(path)) => {
                     let final_path = download::finalize(&path);
@@ -695,7 +810,11 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             format!(
                 "{}{}{}",
                 isolation::init_script(&current_effective_for(&store, &account.id)),
-                autofill::init_script(account.email.as_deref(), account.email_autofill),
+                autofill::init_script(
+                    account.email.as_deref(),
+                    account.email_autofill,
+                    test_home_active(),
+                ),
                 extlink::init_script()
             ),
             store.state.zoom,
@@ -769,6 +888,15 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             }
         })
         .on_new_window(move |url, features| {
+            // A popup is a separate window: it must not appear over
+            // the lock screen or a shell modal, where the account
+            // page behind it is hidden on purpose.
+            {
+                let state = app_popup.state::<AppState>();
+                if *state.locked.lock().unwrap() || *state.modal_open.lock().unwrap() {
+                    return NewWindowResponse::Deny;
+                }
+            }
             if !navigation_allowed(&url) {
                 open_external_system(&app_popup, &url);
                 return NewWindowResponse::Deny;
@@ -799,7 +927,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     isolation::init_script(&current_effective_for(&store, &popup_account.id)),
                     autofill::init_script(
                         popup_account.email.as_deref(),
-                        popup_account.email_autofill
+                        popup_account.email_autofill,
+                        test_home_active(),
                     ),
                     extlink::init_script()
                 )
@@ -1017,6 +1146,17 @@ fn ensure_account_webviews(app: &AppHandle) -> Result<Vec<String>, String> {
 
 /// Hide every account webview. Combined with the forwarder in Blocked
 /// mode this is the fail-closed state: pages neither show nor load.
+/// Close every sign-in popup window. Popups are separate windows:
+/// hiding account webviews left them visible and interactive over
+/// the lock screen / a modal / a blocked route.
+fn close_auth_popups(app: &AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("auth-") {
+            let _ = window.close();
+        }
+    }
+}
+
 fn hide_account_webviews(app: &AppHandle) {
     let accounts = {
         let state = app.state::<AppState>();
@@ -1139,7 +1279,11 @@ fn refresh_autofill(app: &AppHandle) {
             .map(|account| {
                 (
                     account.id.clone(),
-                    autofill::update_script(account.email.as_deref(), account.email_autofill),
+                    autofill::update_script(
+                        account.email.as_deref(),
+                        account.email_autofill,
+                        test_home_active(),
+                    ),
                 )
             })
             .collect()
@@ -1605,6 +1749,21 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
             // permanent account webviews exist, show the active one, and
             // reload pages that were open on the old route.
             state.forwarder.set_mode(upstream);
+            // Lock may have engaged after the check above but before
+            // this flip; lock_app sets locked before blocking, so a
+            // recheck after the flip closes the race either way.
+            if *state.locked.lock().unwrap() {
+                state.forwarder.set_mode(Upstream::Blocked);
+                hide_account_webviews(app);
+                close_auth_popups(app);
+                set_phase(app, Event::BeginConnect);
+                set_message(
+                    app,
+                    Some("Locked. Unlock Muse Deck to restore the route.".to_string()),
+                );
+                emit_state(app);
+                return;
+            }
             match ensure_account_webviews(app) {
                 Ok(existing_labels) => {
                     show_active_account_webview(app);
@@ -1621,6 +1780,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                     // surface Retry / Use Direct in the UI.
                     state.forwarder.set_mode(Upstream::Blocked);
                     hide_account_webviews(app);
+                    *state.public_ip.lock().unwrap() = None;
                     set_phase(app, Event::Failed);
                     set_message(app, Some(e));
                 }
@@ -1676,6 +1836,7 @@ fn request_route(app: AppHandle, pref: RoutePref) {
     }
     state.forwarder.set_mode(Upstream::Blocked);
     hide_account_webviews(&app);
+    close_auth_popups(&app);
     emit_state(&app);
     let lock = state.route_lock.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1743,16 +1904,23 @@ async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
         if state.generation.load(Ordering::SeqCst) != generation {
             return;
         }
+        // Recheck after the probe too: a route change mid-probe
+        // makes the result describe the old route.
+        let fresh = |state: &AppState| state.generation.load(Ordering::SeqCst) == generation;
         match phase {
             Phase::Connected => {
                 if let Ok(ip) = ip::probe_public_ip(Some(proxy.as_str())) {
-                    *state.public_ip.lock().unwrap() = Some(ip);
+                    if fresh(&state) {
+                        *state.public_ip.lock().unwrap() = Some(ip);
+                    }
                 }
             }
             Phase::Off => {
                 if let Ok(ip) = ip::probe_public_ip(None) {
-                    *state.direct_ip.lock().unwrap() = Some(ip.clone());
-                    *state.public_ip.lock().unwrap() = Some(ip);
+                    if fresh(&state) {
+                        *state.direct_ip.lock().unwrap() = Some(ip.clone());
+                        *state.public_ip.lock().unwrap() = Some(ip);
+                    }
                 }
             }
             _ => {}
@@ -1801,14 +1969,24 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
             }
         }
     }
-    create_account_webview(&app, &account)?;
-    show_active_account_webview(&app);
+    // The account is already saved; an error here invited a retry
+    // that created a duplicate. Toast and hand back real state.
+    match create_account_webview(&app, &account) {
+        Ok(()) => show_active_account_webview(&app),
+        Err(e) => toast(
+            &app,
+            &format!("Account added, but its page could not open yet: {e}"),
+        ),
+    }
     emit_state(&app);
     Ok(snapshot(&app))
 }
 
 #[tauri::command]
 async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     let accounts = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -1993,10 +2171,26 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             .media_permissions
             .retain(|p| p.account_id != account_id);
         let _ = store.vault_remove(&cookie::vault_key(&account_id));
-        if store.state.active_account_id.as_deref() == Some(account_id.as_str()) {
-            store.state.active_account_id = store.state.accounts.first().map(|a| a.id.clone());
+        let was_active = store.state.active_account_id.as_deref() == Some(account_id.as_str());
+        if was_active {
+            // Prefer an awake account; deleting one account must
+            // not wake a sleeping one (renderer + page reload the
+            // user deliberately avoided).
+            store.state.active_account_id = store
+                .state
+                .accounts
+                .iter()
+                .find(|a| !a.sleeping)
+                .or_else(|| store.state.accounts.first())
+                .map(|a| a.id.clone());
         }
-        let next = store.state.active_account_id.clone();
+        // Only switch when the deleted account was active: switching
+        // to the (possibly sleeping) active account woke it.
+        let next = if was_active {
+            store.state.active_account_id.clone()
+        } else {
+            None
+        };
         store.save_state()?;
         (removed, next)
     };
@@ -2019,8 +2213,24 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         };
         let _ = std::fs::remove_dir_all(dir);
     }
+    close_auth_popups(&app);
     if let Some(next) = next_active {
-        let _ = switch_account(app.clone(), next).await;
+        let sleeping = {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            store
+                .state
+                .accounts
+                .iter()
+                .find(|a| a.id == next)
+                .map(|a| a.sleeping)
+                .unwrap_or(false)
+        };
+        if sleeping {
+            hide_account_webviews(&app);
+        } else {
+            let _ = switch_account(app.clone(), next).await;
+        }
     }
     emit_state(&app);
     Ok(snapshot(&app))
@@ -2101,7 +2311,16 @@ fn import_profile_inner(
                 ));
             }
             Some(existing) if target_profile_id.is_none() => Some(existing.id.clone()),
-            _ => target_profile_id.clone(),
+            Some(existing) => {
+                // Same config already belongs to another profile
+                // that needs re-import; landing it on the explicit
+                // target would duplicate the config across profiles.
+                return Err(format!(
+                    "This exact config already belongs to \u{201c}{}\u{201d}. Re-import it onto that profile instead.",
+                    existing.name
+                ));
+            }
+            None => target_profile_id.clone(),
         }
     };
     let profile_id = heal_target.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -2193,15 +2412,19 @@ async fn import_profile_text(
 
 #[tauri::command]
 async fn select_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
-    let route_is_vpn = {
+    let (route_is_vpn, isolation_changed) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if !store.state.profiles.iter().any(|p| p.id == profile_id) {
             return Err("That profile no longer exists.".to_string());
         }
+        let before = current_effective(&store);
         store.state.selected_profile_id = Some(profile_id);
         store.save_state()?;
-        matches!(store.state.route, RoutePref::Vpn)
+        (
+            matches!(store.state.route, RoutePref::Vpn),
+            effective_values_changed(&before, &current_effective(&store)),
+        )
     };
     emit_state(&app);
     // Live config follows the new profile right away; the route
@@ -2214,7 +2437,7 @@ async fn select_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
         // the backend owns it now so no caller can forget.
         request_route(app.clone(), RoutePref::Vpn);
     } else {
-        refresh_isolation(&app, true);
+        refresh_isolation(&app, isolation_changed);
     }
     Ok(snapshot(&app))
 }
@@ -2227,23 +2450,30 @@ async fn rename_profile(
 ) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
+    let before = current_effective(&store);
     let Some(profile) = store.state.profiles.iter_mut().find(|p| p.id == profile_id) else {
         return Err("That profile no longer exists.".to_string());
     };
     profile.name = wgconf::sanitize_name(&name, "VPN profile");
     store.save_state()?;
+    let changed = effective_values_changed(&before, &current_effective(&store));
     drop(store);
     emit_state(&app);
-    // The profile name drives Auto timezone detection.
-    refresh_isolation(&app, true);
+    // The profile name drives Auto timezone detection; reload only
+    // when detection actually landed somewhere else.
+    refresh_isolation(&app, changed);
     Ok(snapshot(&app))
 }
 
 #[tauri::command]
 async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
-    let reapply_vpn = {
+    let (reapply_vpn, isolation_changed) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
+        if !store.state.profiles.iter().any(|p| p.id == profile_id) {
+            return Err("That profile no longer exists.".to_string());
+        }
+        let before = current_effective(&store);
         let was_selected = store.state.selected_profile_id.as_deref() == Some(profile_id.as_str());
         let route_is_vpn = matches!(store.state.route, RoutePref::Vpn);
         store.state.profiles.retain(|p| p.id != profile_id);
@@ -2252,7 +2482,10 @@ async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
         }
         store.vault_remove(&profile_id)?;
         store.save_state()?;
-        was_selected && route_is_vpn
+        (
+            was_selected && route_is_vpn,
+            effective_values_changed(&before, &current_effective(&store)),
+        )
     };
     emit_state(&app);
     if reapply_vpn {
@@ -2260,8 +2493,9 @@ async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
         request_route(app.clone(), RoutePref::Vpn);
     } else {
         // Selection may have fallen back to another profile (or none
-        // -> neutral UTC): pages must follow at once.
-        refresh_isolation(&app, true);
+        // -> neutral UTC): pages must follow at once, but only
+        // reload when the presented values actually changed.
+        refresh_isolation(&app, isolation_changed);
     }
     Ok(snapshot(&app))
 }
@@ -2572,6 +2806,7 @@ async fn clear_account_data(app: AppHandle, account_id: String) -> Result<Snapsh
     if let Some(webview) = app.get_webview(&account_label(&account_id)) {
         let _ = webview.close();
     }
+    close_auth_popups(&app);
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         let _ = app.remove_profile(profile_bytes(&account)).await;
@@ -2631,6 +2866,23 @@ async fn report_startup_error(app: AppHandle, stage: String, error: String) -> R
 // ------------------------------------------------- session cookie
 // import (user's own cookie, encrypted, per account)
 
+/// Cookie operations need the account's webview; a sleeping account
+/// has none by design. Fail before touching the vault, with the
+/// remedy named, instead of storing/removing and then erroring (or
+/// claiming removal while the profile cookie survives).
+fn ensure_account_awake(app: &AppHandle, account_id: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let store = state.store.lock().unwrap();
+    match store.state.accounts.iter().find(|a| a.id == account_id) {
+        None => Err("That account no longer exists.".to_string()),
+        Some(account) if account.sleeping => Err(
+            "That account is asleep. Wake it first (click it in the sidebar), then try again."
+                .to_string(),
+        ),
+        Some(_) => Ok(()),
+    }
+}
+
 fn apply_cookies_to_webview(
     app: &AppHandle,
     account_id: &str,
@@ -2667,12 +2919,10 @@ async fn import_cookie(
     account_id: String,
     paste: String,
 ) -> Result<Snapshot, String> {
+    ensure_account_awake(&app, &account_id)?;
     let (cookies, lang) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
-        if !store.state.accounts.iter().any(|a| a.id == account_id) {
-            return Err("That account no longer exists.".to_string());
-        }
         (
             cookie::parse_cookie_paste(&paste, ui_lang(&store))?,
             ui_lang(&store),
@@ -2720,6 +2970,7 @@ async fn import_cookie(
 /// until the user explicitly re-applies.
 #[tauri::command]
 async fn apply_stored_cookie(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    ensure_account_awake(&app, &account_id)?;
     let cookies: Vec<cookie::StoredCookie> = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -2750,6 +3001,7 @@ async fn apply_stored_cookie(app: AppHandle, account_id: String) -> Result<Snaps
 /// that account's webview.
 #[tauri::command]
 async fn remove_stored_cookie(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    ensure_account_awake(&app, &account_id)?;
     let cookies: Vec<cookie::StoredCookie> = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -2796,6 +3048,16 @@ async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
 
 #[tauri::command]
 async fn set_download_dir(app: AppHandle, path: Option<String>) -> Result<Snapshot, String> {
+    // Validate now, not at download time: an unusable folder used
+    // to be accepted, shown in settings, then silently bypassed.
+    if let Some(path) = path.as_deref().filter(|p| !p.trim().is_empty()) {
+        let dir = std::path::Path::new(path);
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("That folder cannot be used for downloads: {e}"))?;
+        if !dir.is_dir() {
+            return Err("That path is not a folder.".to_string());
+        }
+    }
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -3068,6 +3330,13 @@ async fn set_media_permission(
     if !media::valid_kind(&kind) || (!media::host_may_prompt(&host) && !test_loopback) {
         return Err("That permission cannot be granted here.".to_string());
     }
+    {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        if !store.state.accounts.iter().any(|a| a.id == account_id) {
+            return Err("That account no longer exists.".to_string());
+        }
+    }
     match decision.as_str() {
         "once" => {
             let state = app.state::<AppState>();
@@ -3153,7 +3422,12 @@ async fn revoke_media_permission(
 
 #[tauri::command]
 async fn set_zoom(app: AppHandle, zoom: f64) -> Result<Snapshot, String> {
-    let zoom = zoom.clamp(0.5, 1.5);
+    // NaN survives clamp() and serializes as null, poisoning state.
+    let zoom = if zoom.is_finite() {
+        zoom.clamp(0.5, 1.5)
+    } else {
+        1.0
+    };
     let accounts = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -3221,6 +3495,7 @@ fn lock_app(app: &AppHandle) {
     // may stay up, but nothing flows until unlock re-verifies.
     state.forwarder.set_mode(Upstream::Blocked);
     hide_account_webviews(app);
+    close_auth_popups(app);
     emit_state(app);
 }
 
@@ -3240,8 +3515,19 @@ async fn set_app_settings(
         0 | 1 | 5 | 15 | 30 | 60 => auto_lock_minutes,
         _ => return Err("Unknown auto-lock interval.".to_string()),
     };
-    // Register first: a conflict must be reported, not silently saved.
-    register_hotkeys(&app, &hotkey)?;
+    // Register first: a conflict must be reported, not silently
+    // saved. On failure the previous hotkey is restored —
+    // register_hotkeys unregisters everything first, so a failed
+    // change used to leave no working hotkey at all.
+    let previous_hotkey = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.hotkey.clone()
+    };
+    if let Err(e) = register_hotkeys(&app, &hotkey) {
+        let _ = register_hotkeys(&app, &previous_hotkey);
+        return Err(e);
+    }
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -3259,14 +3545,17 @@ fn register_hotkeys(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let manager = app.global_shortcut();
     let _ = manager.unregister_all();
-    if hotkey != "off" {
+    let result = if hotkey != "off" {
         manager.register(hotkey).map_err(|e| {
             format!("Could not register hotkey {hotkey} (already used by another app?): {e}")
-        })?;
-    }
-    // Lock hotkey is always available when the lock is enabled.
+        })
+    } else {
+        Ok(())
+    };
+    // Lock hotkey is always available when the lock is enabled,
+    // even when the main hotkey registration just failed.
     let _ = manager.register("ctrl+alt+l");
-    Ok(())
+    result
 }
 
 #[tauri::command]
@@ -3445,6 +3734,17 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
         store.save_state()?;
     }
     *app.state::<AppState>().locked.lock().unwrap() = false;
+    close_auth_popups(&app);
+    // Reset state carries the default hotkey; re-register so the
+    // pre-reset shortcut does not keep working until restart.
+    {
+        let hotkey = {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            store.state.hotkey.clone()
+        };
+        let _ = register_hotkeys(&app, &hotkey);
+    }
     emit_state(&app);
     // apply_route creates the fresh account webview once Direct is
     // in place; creating it here would load through the old route.
@@ -3757,6 +4057,22 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
         let lock_hash = store.state.lock_hash.clone();
         let auto_lock = store.state.auto_lock_minutes;
         store.state = payload.state;
+        if store.state.accounts.is_empty() {
+            // Same as first run / reset: never land on a zero-account
+            // app with a permanent "Preparing…" placeholder.
+            let account = Account {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: "Account 1".to_string(),
+                profile_id: uuid::Uuid::new_v4().to_string(),
+                last_url: None,
+                email: None,
+                email_autofill: true,
+                last_active_at: None,
+                sleeping: false,
+            };
+            store.state.active_account_id = Some(account.id.clone());
+            store.state.accounts.push(account);
+        }
         store.state.lock_enabled = lock_enabled;
         store.state.lock_hash = lock_hash;
         store.state.auto_lock_minutes = auto_lock;
@@ -3773,6 +4089,29 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
         if !new_ids.contains(&account.id) {
             if let Some(webview) = app.get_webview(&account_label(&account.id)) {
                 let _ = webview.close();
+            }
+        }
+    }
+    close_auth_popups(&app);
+    // Imported hotkey/zoom must take effect now, not at next restart:
+    // existing webviews keep their old zoom and the OS keeps the old
+    // shortcut registration otherwise.
+    {
+        let (hotkey, zoom, accounts) = {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            (
+                store.state.hotkey.clone(),
+                store.state.zoom,
+                store.state.accounts.clone(),
+            )
+        };
+        if let Err(e) = register_hotkeys(&app, &hotkey) {
+            toast(&app, &e);
+        }
+        for account in &accounts {
+            if let Some(webview) = app.get_webview(&account_label(&account.id)) {
+                let _ = webview.set_zoom(zoom);
             }
         }
     }
@@ -3843,6 +4182,7 @@ fn handle_route_drop(app: &AppHandle, reason: &str) {
     }
     state.forwarder.set_mode(Upstream::Blocked);
     hide_account_webviews(app);
+    close_auth_popups(app);
     let pref = {
         let store = state.store.lock().unwrap();
         store.state.route.clone()
@@ -3890,11 +4230,17 @@ fn schedule_auto_reconnect(app: &AppHandle, pref: &RoutePref, reason: &str) -> b
     emit_state(app);
     let app_clone = app.clone();
     let pref = pref.clone();
+    let generation = state.generation.load(Ordering::SeqCst);
     std::thread::spawn(move || {
         // Backoff: 2s, 4s, 8s. If the user picked another route in
         // the meantime, their choice wins and this attempt dies.
+        // The generation check also covers switch-away-and-back to
+        // the same preference, which pref+phase alone cannot see.
         std::thread::sleep(std::time::Duration::from_secs(1u64 << attempt));
         let state = app_clone.state::<AppState>();
+        if state.generation.load(Ordering::SeqCst) != generation || *state.locked.lock().unwrap() {
+            return;
+        }
         let current_pref = {
             let store = state.store.lock().unwrap();
             store.state.route.clone()
@@ -3955,6 +4301,9 @@ fn monitor_loop(app: AppHandle) {
                 health.reset();
                 reverify.reset();
             } else {
+                let generation = state.generation.load(Ordering::SeqCst);
+                let route_changed =
+                    |state: &AppState| state.generation.load(Ordering::SeqCst) != generation;
                 connected_ticks += 1;
                 // Five stable minutes earn a fresh reconnect budget.
                 if connected_ticks == 150 {
@@ -3989,12 +4338,18 @@ fn monitor_loop(app: AppHandle) {
                                 .as_deref()
                                 .is_some_and(|direct| route::same_ip(direct, &ip)) =>
                         {
+                            if route_changed(&state) {
+                                continue;
+                            }
                             // TCP through the tunnel works; only
                             // ICMP is being dropped. Stay connected.
                             *state.public_ip.lock().unwrap() = Some(ip);
                             emit_state(&app);
                         }
                         Ok(_) => {
+                            if route_changed(&state) {
+                                continue;
+                            }
                             handle_route_drop(
                                 &app,
                                 "The public IP is back on your real connection, so the route is no longer carrying traffic.",
@@ -4002,6 +4357,9 @@ fn monitor_loop(app: AppHandle) {
                             continue;
                         }
                         Err(_) => {
+                            if route_changed(&state) {
+                                continue;
+                            }
                             handle_route_drop(
                                 &app,
                                 "The VPN tunnel stopped answering (no ICMP pong and no traffic through it).",
@@ -4027,12 +4385,17 @@ fn monitor_loop(app: AppHandle) {
                             {
                                 ProbeOutcome::Direct
                             } else {
-                                *state.public_ip.lock().unwrap() = Some(ip);
+                                if !route_changed(&state) {
+                                    *state.public_ip.lock().unwrap() = Some(ip);
+                                }
                                 ProbeOutcome::Changed
                             }
                         }
                         Err(_) => ProbeOutcome::Failed,
                     };
+                    if route_changed(&state) {
+                        continue;
+                    }
                     match reverify.observe(outcome) {
                         HealthAction::Keep => {}
                         HealthAction::Drop => {
@@ -4063,6 +4426,9 @@ fn monitor_loop(app: AppHandle) {
                                         }
                                     }
                                     Ok(ip) => {
+                                        if route_changed(&state) {
+                                            continue;
+                                        }
                                         *state.public_ip.lock().unwrap() = Some(ip);
                                         reverify.observe(ProbeOutcome::Changed);
                                     }
@@ -4218,6 +4584,10 @@ pub fn run() {
             };
             let diag_dir = data_dir.clone();
             let mut store = Store::load(data_dir);
+            sanitize_loaded_state(&mut store.state);
+            // Engine configs a crash left behind contain credentials;
+            // clear them before any new route starts.
+            tunnel::cleanup_stale_configs(&store.runtime_dir());
             if store.state.accounts.is_empty() {
                 let account = Account {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -4560,6 +4930,45 @@ mod tests {
         assert!(!is_account_page_url(
             &Url::parse("http://127.0.0.1:1234/leak?directIp=1.2.3.4").unwrap()
         ));
+    }
+
+    #[test]
+    fn sign_in_url_detection_uses_path_segments() {
+        assert!(looks_like_sign_in_url("https://muse.ai/login"));
+        assert!(looks_like_sign_in_url("https://muse.ai/auth/callback?x=1"));
+        assert!(looks_like_sign_in_url("https://muse.ai/sign-in/"));
+        // Substring lookalikes must not flag a healthy session.
+        assert!(!looks_like_sign_in_url("https://muse.ai/author/jane"));
+        assert!(!looks_like_sign_in_url("https://muse.ai/login-help"));
+        assert!(!looks_like_sign_in_url(
+            "https://muse.ai/chat/1?next=/login"
+        ));
+        assert!(!looks_like_sign_in_url("not a url"));
+    }
+
+    #[test]
+    fn damaged_loaded_state_is_repaired() {
+        let mut state = store::State {
+            lock_enabled: true,
+            lock_hash: None,
+            auto_lock_minutes: 7,
+            zoom: f64::NAN,
+            theme: "neon".into(),
+            hotkey: "ctrl+alt+delete".into(),
+            ui_language: Some("fr".into()),
+            active_account_id: Some("ghost".into()),
+            selected_profile_id: Some("ghost".into()),
+            ..Default::default()
+        };
+        sanitize_loaded_state(&mut state);
+        assert!(!state.lock_enabled);
+        assert_eq!(state.auto_lock_minutes, 0);
+        assert_eq!(state.zoom, 1.0);
+        assert_eq!(state.theme, "auto");
+        assert_eq!(state.hotkey, "ctrl+alt+v");
+        assert!(state.ui_language.is_none());
+        assert!(state.active_account_id.is_none());
+        assert!(state.selected_profile_id.is_none());
     }
 
     #[test]

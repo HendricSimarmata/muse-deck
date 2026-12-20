@@ -108,14 +108,29 @@ class Store(context: Context) {
         return File(cookiesDir, "$safe.enc")
     }
 
+    /**
+     * Tulis file rahasia secara atomik: tulis ke file sementara lalu
+     * rename. Aplikasi yang mati di tengah writeText lama bisa
+     * meninggalkan blob terpotong yang gagal dekripsi selamanya.
+     */
+    private fun writeSecretFile(file: File, blob: String) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(blob)
+        tmp.setReadable(false, false)
+        tmp.setReadable(true, true)
+        tmp.setWritable(false, false)
+        tmp.setWritable(true, true)
+        if (!tmp.renameTo(file)) {
+            // Rename lintas filesystem tidak terjadi di filesDir yang
+            // sama; fallback tulis langsung daripada gagal total.
+            file.writeText(blob)
+            tmp.delete()
+        }
+    }
+
     fun saveAccountCookies(accountId: String, cookies: List<ImportedCookie>) {
         val blob = Crypto.encrypt(keystoreKey(), serializeCookies(cookies))
-        val file = cookieFile(accountId)
-        file.writeText(blob)
-        file.setReadable(false, false)
-        file.setReadable(true, true)
-        file.setWritable(false, false)
-        file.setWritable(true, true)
+        writeSecretFile(cookieFile(accountId), blob)
     }
 
     /** Cookie tersimpan akun ini; kosong bila tidak ada/rusak. */
@@ -184,12 +199,7 @@ class Store(context: Context) {
             endpoint = endpointSummary
         )
         val blob = Crypto.encrypt(keystoreKey(), confText)
-        val file = profileFile(profile.id)
-        file.writeText(blob)
-        file.setReadable(false, false)
-        file.setReadable(true, true)
-        file.setWritable(false, false)
-        file.setWritable(true, true)
+        writeSecretFile(profileFile(profile.id), blob)
         val profiles = loadProfiles()
         profiles.add(profile)
         saveProfiles(profiles)
@@ -203,9 +213,12 @@ class Store(context: Context) {
     }
 
     fun deleteProfile(id: String) {
-        profileFile(id).delete()
+        // Daftar dulu, file belakangan: mati di tengah jalan
+        // meninggalkan file yatim (tidak berbahaya), bukan profil
+        // terdaftar yang config-nya hilang.
         saveProfiles(loadProfiles().filter { it.id != id })
         if (selectedProfileId == id) selectedProfileId = null
+        profileFile(id).delete()
     }
 
     /** Baca + dekripsi .conf. Hanya untuk membangun tunnel; jangan tampilkan. */
@@ -363,10 +376,14 @@ class Store(context: Context) {
             ?: return emptyList()
         return try {
             val arr = org.json.JSONArray(raw)
-            (0 until arr.length()).map { i ->
-                val o = arr.getJSONObject(i)
+            // Satu entri rusak dilewati, bukan membuang seluruh
+            // riwayat unduhan.
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val name = o.optString("name")
+                if (name.isEmpty()) return@mapNotNull null
                 RecentDownload(
-                    o.optString("name"), o.optString("loc"),
+                    name, o.optString("loc"),
                     o.optString("uri").ifEmpty { null },
                     o.optString("mime").ifEmpty { null },
                     o.optLong("at")
@@ -403,9 +420,9 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY_DOWNLOAD, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_DOWNLOAD, value).apply()
 
-    /** Suara notifikasi peristiwa. Bawaan mati (senyap). */
+    /** Suara notifikasi peristiwa. Bawaan menyala; pilihan eksplisit user menang. */
     var notifySound: Boolean
-        get() = prefs.getBoolean(KEY_NOTIFY_SOUND, false)
+        get() = prefs.getBoolean(KEY_NOTIFY_SOUND, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_SOUND, value).apply()
 
     // ---------- keadaan VPN terakhir (untuk startup fail-closed) ----------

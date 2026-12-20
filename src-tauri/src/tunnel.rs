@@ -127,8 +127,11 @@ fn write_secret_config(
         }
         match options.open(&path) {
             Ok(mut file) => {
-                file.write_all(contents.as_bytes())
-                    .map_err(|e| e.to_string())?;
+                if let Err(e) = file.write_all(contents.as_bytes()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.to_string());
+                }
                 return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -136,6 +139,25 @@ fn write_secret_config(
         }
     }
     Err("Could not create the route engine config file.".to_string())
+}
+
+/// Delete engine configs a crash left behind. They contain
+/// credentials; stop() removes its own file, but a killed app
+/// cannot, and the next start must not leave last session's
+/// private key sitting in the runtime folder forever. Only our
+/// own uniquely-named config files are touched.
+pub fn cleanup_stale_configs(runtime_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let ours = (name.starts_with("wireproxy-") && name.ends_with(".conf"))
+            || (name.starts_with("xray-") && name.ends_with(".json"));
+        if ours {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Drain a sidecar pipe on a thread, keeping only the first
@@ -558,6 +580,20 @@ mod tests {
             let mode = std::fs::metadata(&first).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_engine_configs_are_cleaned_up() {
+        let dir = std::env::temp_dir().join(format!("muse-deck-tunnel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wireproxy-abc.conf"), "secret").unwrap();
+        std::fs::write(dir.join("xray-abc.json"), "secret").unwrap();
+        std::fs::write(dir.join("keep.txt"), "keep").unwrap();
+        cleanup_stale_configs(&dir);
+        assert!(!dir.join("wireproxy-abc.conf").exists());
+        assert!(!dir.join("xray-abc.json").exists());
+        assert!(dir.join("keep.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

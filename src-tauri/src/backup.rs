@@ -151,15 +151,25 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
             );
         }
     }
-    if let Some(active) = &state.active_account_id {
-        if !state.accounts.iter().any(|a| &a.id == active) {
-            state.active_account_id = state.accounts.first().map(|a| a.id.clone());
-        }
+    // Active/selected must point at something real, or the imported
+    // app sits on a placeholder / "import a profile first" despite
+    // having accounts and profiles.
+    if !state
+        .active_account_id
+        .as_ref()
+        .is_some_and(|active| state.accounts.iter().any(|a| &a.id == active))
+    {
+        state.active_account_id = state.accounts.first().map(|a| a.id.clone());
     }
-    if let Some(selected) = &state.selected_profile_id {
-        if !state.profiles.iter().any(|p| &p.id == selected) {
-            state.selected_profile_id = None;
-        }
+    if !state
+        .selected_profile_id
+        .as_ref()
+        .is_some_and(|selected| state.profiles.iter().any(|p| &p.id == selected))
+    {
+        state.selected_profile_id = state.profiles.first().map(|p| p.id.clone());
+    }
+    if !matches!(state.auto_lock_minutes, 0 | 1 | 5 | 15 | 30 | 60) {
+        state.auto_lock_minutes = 0;
     }
     match &state.route {
         RoutePref::Manual { host, port, .. } => {
@@ -175,8 +185,22 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
                 );
             }
         }
-        RoutePref::Xray { profile_id } | RoutePref::Ssh { profile_id }
-            if !state.alt_profiles.iter().any(|p| &p.id == profile_id) =>
+        // The route kind must match the profile kind: an SSH route
+        // pointing at a VLESS profile (or vice versa) only failed
+        // later with a misleading "stored login is damaged".
+        RoutePref::Xray { profile_id }
+            if !state
+                .alt_profiles
+                .iter()
+                .any(|p| &p.id == profile_id && p.kind != "ssh") =>
+        {
+            state.route = RoutePref::Direct;
+        }
+        RoutePref::Ssh { profile_id }
+            if !state
+                .alt_profiles
+                .iter()
+                .any(|p| &p.id == profile_id && p.kind == "ssh") =>
         {
             state.route = RoutePref::Direct;
         }
@@ -378,6 +402,33 @@ mod tests {
         assert_eq!(soft.state.zoom, 1.5);
         assert_eq!(soft.state.hotkey, "ctrl+alt+v");
         assert!(soft.state.media_permissions.is_empty());
+        // Missing active/selected fall back to real entries, a bogus
+        // auto-lock interval resets, and a route kind pointing at the
+        // wrong profile kind falls back to Direct instead of failing
+        // later with a misleading damaged-login error.
+        let mut soft = payload();
+        soft.state.active_account_id = None;
+        soft.state.selected_profile_id = None;
+        soft.state.auto_lock_minutes = 7;
+        soft.state.alt_profiles.push(crate::store::AltProfileMeta {
+            id: "alt1".into(),
+            name: "ssh box".into(),
+            kind: "ssh".into(),
+            host: "example.com".into(),
+            port: 22,
+            summary: String::new(),
+            config_hash: None,
+            username: None,
+            host_key_fingerprint: None,
+        });
+        soft.state.route = crate::route::RoutePref::Xray {
+            profile_id: "alt1".into(),
+        };
+        validate_payload(&mut soft).unwrap();
+        assert_eq!(soft.state.active_account_id.as_deref(), Some("a1"));
+        assert_eq!(soft.state.selected_profile_id.as_deref(), Some("p1"));
+        assert_eq!(soft.state.auto_lock_minutes, 0);
+        assert!(matches!(soft.state.route, crate::route::RoutePref::Direct));
     }
 
     #[test]

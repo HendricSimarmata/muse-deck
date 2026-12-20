@@ -1,5 +1,6 @@
 package com.musedeck.app
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -137,5 +138,36 @@ class DownloadFilesTest {
         assertEquals("jpg", sniffDownload(jpg)?.ext)
         assertEquals("mp4", sniffDownload(mp4)?.ext)
         assertNull(sniffDownload(byteArrayOf(9, 9, 9)))
+    }
+
+    @Test
+    fun blobIntegrityAndRedirectDowngrade() {
+        assertTrue(blobDownloadComplete(1000, 1000, 4, 4))
+        assertTrue(blobDownloadComplete(0, 0, 0, 0))
+        // Chunk hilang / byte kurang: bukan file utuh.
+        assertFalse(blobDownloadComplete(999, 1000, 4, 4))
+        assertFalse(blobDownloadComplete(1000, 1000, 3, 4))
+        assertFalse(blobDownloadComplete(1000, -1, 4, 4))
+
+        assertTrue(
+            isRedirectDowngrade(
+                "https://muse.ai/f", "http://muse.ai/f"
+            )
+        )
+        assertTrue(
+            isRedirectDowngrade(
+                "https://muse.ai/f", "ftp://muse.ai/f"
+            )
+        )
+        assertFalse(
+            isRedirectDowngrade(
+                "https://muse.ai/f", "https://cdn.example/f"
+            )
+        )
+        assertFalse(
+            isRedirectDowngrade(
+                "http://example.com/f", "https://example.com/f"
+            )
+        )
     }
 }

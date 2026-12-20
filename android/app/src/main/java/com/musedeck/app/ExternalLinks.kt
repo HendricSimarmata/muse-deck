@@ -53,6 +53,17 @@ object ExternalLinks {
     fun isSignalPath(path: String?): Boolean =
         path?.startsWith(SIGNAL_PREFIX) == true
 
+    /**
+     * Sinyal tautan eksternal hanya boleh membuka browser sistem
+     * bila berasal dari halaman dalam-aplikasi (muse.ai/login)
+     * atau dari ketukan pengguna sungguhan. Halaman luar yang
+     * kebetulan termuat di WebView akun (redirect otomatis) tidak
+     * boleh melempar pengguna ke situs sembarang tanpa ketukan
+     * hanya dengan menavigasi ke path sinyal.
+     */
+    fun shouldOpenSignal(sourceHost: String?, hasGesture: Boolean): Boolean =
+        isInAppHost(sourceHost) || hasGesture
+
     /** Decode a signal path back into the validated external URL. */
     fun parseSignal(path: String?): String? {
         if (!isSignalPath(path)) return null
