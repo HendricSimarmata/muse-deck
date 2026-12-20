@@ -5,6 +5,13 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Drawer sidebar + phone-like windows (desktop, unreleased).**
+  The ☰ button hides/shows the sidebar (remembered across
+  restarts); drag the window as narrow as a phone (380px) and the
+  sidebar becomes an overlay drawer — accounts, VPN, privacy and
+  settings stay one tap away while the account page keeps the
+  full width. The What's-new tour points it out once.
+
 - **Notification sound on by default** for new installs
   (desktop and Android); an explicit earlier choice is kept.
   A second audit round fixed more edge cases before release:

@@ -629,6 +629,12 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "Shortcut: Ctrl+1…9 pindah akun, Ctrl+Tab akun berikutnya, Ctrl+Shift+Tab sebelumnya.",
   },
   vpnSwitchLabel: { en: "Turn VPN on or off", id: "Nyalakan atau matikan VPN" },
+  menuLabel: { en: "Menu", id: "Menu" },
+  drawerStepTitle: { en: "Menu & small windows", id: "Menu & jendela kecil" },
+  drawerStepBody: {
+    en: "The ☰ button hides or shows this menu. Shrink the window as narrow as a phone and the menu becomes a drawer over the page — accounts, VPN and settings stay one tap away.",
+    id: "Tombol ☰ menyembunyikan atau menampilkan menu ini. Kecilkan jendela sesempit HP dan menu jadi drawer di atas halaman — akun, VPN, dan pengaturan tetap satu ketukan.",
+  },
   themeLabel: { en: "Theme", id: "Tema" },
   pageZoom: { en: "Page zoom", id: "Zoom halaman" },
   sshAuthMethod: { en: "SSH sign-in method", id: "Cara masuk SSH" },

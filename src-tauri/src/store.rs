@@ -188,6 +188,11 @@ pub struct State {
     /// explicit choice in an existing state file always wins).
     #[serde(default = "default_true")]
     pub notification_sound: bool,
+    /// Wide-window sidebar column shown (the ☰ toggle). Narrow
+    /// windows always start with the drawer closed regardless; this
+    /// preference is what a wide window returns to.
+    #[serde(default = "default_true")]
+    pub sidebar_open: bool,
 }
 
 fn default_true() -> bool {
@@ -229,6 +234,7 @@ impl Default for State {
             download_dir: None,
             notifications_enabled: true,
             notification_sound: true,
+            sidebar_open: true,
         }
     }
 }

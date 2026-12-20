@@ -131,7 +131,8 @@ signals are deliberately not spoofed.
 ## Bounds, reload, and the clipped-composer lesson
 
 The frontend reports the account-pane rect; Rust clamps it inside
-the window and below/right of the shell chrome (`clamp_bounds`)
+the window and below the toolbar (`clamp_bounds`; x may be 0 when
+the sidebar is collapsed or the window is narrow-drawer width)
 before applying, and asks the shell to re-measure on every window
 resize/DPI/maximize (`refit-bounds` event). An unclamped rect from a
 viewport that disagrees with the visible window makes the native

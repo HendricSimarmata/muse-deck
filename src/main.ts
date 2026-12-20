@@ -127,6 +127,7 @@ interface Snapshot {
   downloadDir: string | null;
   notificationsEnabled: boolean;
   notificationSound: boolean;
+  sidebarOpen: boolean;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -243,12 +244,119 @@ function fitModal() {
  * be covered and unclickable. While a modal is open the native account
  * webviews are hidden; closing the modal restores the active one.
  */
-async function setNativeViewsHiddenForModal(open: boolean) {
-  try {
-    await invoke("set_modal_open", { open });
-  } catch {
-    // Best effort: the modal still works in the sidebar area.
+// ------------------------------------------------------------ drawer
+// Wide windows: the sidebar is a column the ☰ button collapses
+// (preference persisted in the Rust store). Narrow windows
+// (<=760px, phone-like): the sidebar becomes an overlay drawer,
+// closed by default, opened with ☰, closed by scrim/Escape/picking
+// an account. The persisted wide preference is untouched by narrow
+// toggling, so widening the window returns to the remembered layout.
+const NARROW_QUERY = "(max-width: 760px)";
+let sidebarOpenPref = true;
+let drawerOpen = false;
+let wasNarrow = window.matchMedia(NARROW_QUERY).matches;
+let lastNativeHidden: boolean | null = null;
+
+function isNarrowWindow(): boolean {
+  return window.matchMedia(NARROW_QUERY).matches;
+}
+
+function sidebarVisible(): boolean {
+  return isNarrowWindow() ? drawerOpen : sidebarOpenPref;
+}
+
+/**
+ * The native account webview layers above the shell, so anything
+ * drawn over the account pane (modal, tour, narrow drawer) needs it
+ * hidden. One computed desired state, invoked only on change, so
+ * closing a modal opened from the drawer cannot resurrect the page
+ * over the still-open drawer.
+ */
+function syncNativeViewsHidden() {
+  const hidden =
+    modalOpen ||
+    tourIndex >= 0 ||
+    !$("language-picker").classList.contains("hidden") ||
+    (isNarrowWindow() && drawerOpen);
+  if (hidden === lastNativeHidden) return;
+  lastNativeHidden = hidden;
+  void invoke("set_modal_open", { open: hidden }).catch(() => {
+    lastNativeHidden = null;
+  });
+}
+
+async function setNativeViewsHiddenForModal(_open: boolean) {
+  syncNativeViewsHidden();
+}
+
+function syncDrawer() {
+  const app = $("app");
+  const narrow = isNarrowWindow();
+  app.classList.toggle("sidebar-collapsed", !narrow && !sidebarOpenPref);
+  app.classList.toggle("drawer-open", narrow && drawerOpen);
+  $("drawer-scrim").classList.toggle("hidden", !(narrow && drawerOpen));
+  const toggle = $<HTMLButtonElement>("drawer-toggle");
+  toggle.setAttribute("aria-expanded", String(sidebarVisible()));
+  const sidebar = $("sidebar") as HTMLElement & { inert?: boolean };
+  const visible = sidebarVisible();
+  sidebar.inert = !visible;
+  if (visible) sidebar.removeAttribute("inert");
+  else sidebar.setAttribute("inert", "");
+  sidebar.setAttribute("aria-hidden", String(!visible));
+  syncNativeViewsHidden();
+}
+
+function closeDrawer(returnFocus = false) {
+  if (!drawerOpen) return;
+  drawerOpen = false;
+  closeAccountMenu();
+  syncDrawer();
+  if (returnFocus) $("drawer-toggle").focus();
+}
+
+function toggleSidebar() {
+  closeAccountMenu();
+  if (isNarrowWindow()) {
+    drawerOpen = !drawerOpen;
+    syncDrawer();
+    if (drawerOpen) $("sidebar").querySelector<HTMLElement>("button, select, input, summary")?.focus();
+    else $("drawer-toggle").focus();
+    return;
   }
+  sidebarOpenPref = !sidebarOpenPref;
+  syncDrawer();
+  // Persist the wide preference; revert honestly if the store write
+  // fails so the UI never claims a remembered state it did not save.
+  const wanted = sidebarOpenPref;
+  void invoke<Snapshot>("set_sidebar_open", { open: wanted })
+    .then((snap) => render(snap))
+    .catch((error) => {
+      sidebarOpenPref = !wanted;
+      syncDrawer();
+      fail(error);
+    });
+}
+
+function wireDrawer() {
+  $("drawer-toggle").addEventListener("click", toggleSidebar);
+  $("drawer-scrim").addEventListener("click", () => closeDrawer(true));
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || overlayBlockingShortcuts()) return;
+    if (isNarrowWindow() && drawerOpen) closeDrawer(true);
+  });
+  window.addEventListener("resize", () => {
+    const narrow = isNarrowWindow();
+    if (narrow !== wasNarrow) {
+      // Crossing the breakpoint always lands closed in narrow and
+      // back on the remembered preference in wide; a drawer left
+      // "open" across the crossing covered the page unexpectedly.
+      wasNarrow = narrow;
+      drawerOpen = false;
+      closeAccountMenu();
+    }
+    syncDrawer();
+  });
+  syncDrawer();
 }
 
 // A modal can open another modal from its OK handler (change-lock
@@ -796,6 +904,7 @@ function render(snap: Snapshot, force = false) {
         aria-haspopup="menu" aria-label="${escapeHtml(t("accountMenu"))}"
         title="${escapeHtml(t("accountMenu"))}">…</button>`;
     const switchTo = async () => {
+      closeDrawer();
       try {
         await invoke("switch_account", { accountId: account.id });
       } catch (error) {
@@ -923,6 +1032,8 @@ function render(snap: Snapshot, force = false) {
 
   renderAltProfiles(snap);
   $("download-dir-note").textContent = snap.downloadDir ?? t("downloadFolderDefault");
+  sidebarOpenPref = snap.sidebarOpen;
+  syncDrawer();
   setChecked("set-notifications", snap.notificationsEnabled);
   setChecked("set-notification-sound", snap.notificationSound);
   const startupNote = $("startup-error-note");
@@ -2226,6 +2337,7 @@ interface TourStep {
 
 const TOUR_STEPS: TourStep[] = [
   { target: null, titleKey: "tourWelcomeTitle", bodyKey: "tourWelcomeBody" },
+  { target: "#drawer-toggle", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody" },
   { target: ".accounts", titleKey: "tourAccountsTitle", bodyKey: "tourAccountsBody" },
   { target: "#import-profile", titleKey: "tourImportTitle", bodyKey: "tourImportBody" },
   { target: "#vpn-switch", titleKey: "tourVpnTitle", bodyKey: "tourVpnBody" },
@@ -2255,6 +2367,7 @@ const TOUR_STEPS: TourStep[] = [
 // privacy release, so the steps point at what actually changed.
 const WHATS_NEW_STEPS: TourStep[] = [
   { target: null, titleKey: "whatsNewTitle", bodyKey: "whatsNewBody" },
+  { target: "#drawer-toggle", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody" },
   {
     target: "#privacy-box",
     titleKey: "whatsNewPrivacyTitle",
@@ -2279,6 +2392,7 @@ let tourIndex = -1;
 // Details sections the tour opened, with their pre-tour state, so
 // finishing the tour does not leave the sidebar fully expanded.
 let tourOpenedDetails: Array<[string, boolean]> = [];
+let tourPrevSidebar: { pref: boolean; drawer: boolean } | null = null;
 
 function renderTourStep() {
   const steps = activeTourSteps();
@@ -2328,8 +2442,15 @@ function renderTourStep() {
       spotlight.style.width = `${rect.width + pad * 2}px`;
       spotlight.style.height = `${rect.height + pad * 2}px`;
       const cardWidth = Math.min(380, window.innerWidth - 32);
-      card.style.left = `${Math.max(16, Math.min(rect.right + 24, window.innerWidth - cardWidth - 16))}px`;
-      card.style.top = `${Math.max(16, Math.min(rect.top, window.innerHeight - card.offsetHeight - 16))}px`;
+      if (rect.right + 24 + cardWidth <= window.innerWidth - 16) {
+        card.style.left = `${rect.right + 24}px`;
+        card.style.top = `${Math.max(16, Math.min(rect.top, window.innerHeight - card.offsetHeight - 16))}px`;
+      } else {
+        // Narrow window: card centered at the bottom, never pushed
+        // off the right edge or over the spotlight target.
+        card.style.left = `${Math.max(16, (window.innerWidth - cardWidth) / 2)}px`;
+        card.style.top = `${Math.max(16, window.innerHeight - card.offsetHeight - 16)}px`;
+      }
     } else {
       spotlight.style.display = "none";
       card.style.left = `${Math.max(16, (window.innerWidth - card.offsetWidth) / 2)}px`;
@@ -2347,6 +2468,12 @@ async function endTour() {
     $<HTMLDetailsElement>(id).open = wasOpen;
   }
   tourOpenedDetails = [];
+  if (tourPrevSidebar) {
+    sidebarOpenPref = tourPrevSidebar.pref;
+    drawerOpen = tourPrevSidebar.drawer;
+    tourPrevSidebar = null;
+  }
+  syncDrawer();
   syncOverlayInert();
   await setNativeViewsHiddenForModal(false);
   flushPendingMedia();
@@ -2394,6 +2521,13 @@ function startTour(mode: "regular" | "whatsnew" = "regular") {
   if (modalOpen || tourIndex >= 0) return;
   if (!$("language-picker").classList.contains("hidden")) return;
   if (!$("lock-screen").classList.contains("hidden")) return;
+  // Tour targets live in the sidebar: open it first (drawer in
+  // narrow windows, un-collapse in wide without persisting, so the
+  // remembered preference survives the tour).
+  tourPrevSidebar = { pref: sidebarOpenPref, drawer: drawerOpen };
+  if (isNarrowWindow()) drawerOpen = true;
+  else sidebarOpenPref = true;
+  syncDrawer();
   tourMode = mode;
   tourIndex = 0;
   tourOpenedDetails = [];
@@ -2477,6 +2611,7 @@ async function main() {
     }).catch(() => {});
   });
   wireEvents();
+  wireDrawer();
   wireOnboarding();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
   await listen<string>("toast", (event) => toast(event.payload));
@@ -2507,8 +2642,8 @@ async function main() {
   if (initial.needsOnboarding) {
     // First run ever: language first (big, clear), then the tour in
     // that language. Existing users updating never see this.
-    void setNativeViewsHiddenForModal(true);
     $("language-picker").classList.remove("hidden");
+    syncNativeViewsHidden();
     syncOverlayInert();
     (uiLanguage() === "id" ? $("pick-id") : $("pick-en")).focus();
   } else if (

@@ -215,6 +215,7 @@ struct Snapshot {
     download_dir: Option<String>,
     notifications_enabled: bool,
     notification_sound: bool,
+    sidebar_open: bool,
 }
 
 /// Effective isolation for the current store state (route + selected
@@ -399,6 +400,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         download_dir: store.state.download_dir.clone(),
         notifications_enabled: store.state.notifications_enabled,
         notification_sound: store.state.notification_sound,
+        sidebar_open: store.state.sidebar_open,
     }
 }
 
@@ -3135,7 +3137,10 @@ fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: 
     );
     let inner_w = finite(inner_w, 1280.0);
     let inner_h = finite(inner_h, 800.0);
-    let x = x.clamp(SIDEBAR_WIDTH, (inner_w - 50.0).max(SIDEBAR_WIDTH));
+    // x may legitimately be 0: collapsed sidebar (wide) and narrow
+    // drawer windows give the account page the full width. Only the
+    // toolbar stays protected (y), plus the window edges.
+    let x = x.clamp(0.0, (inner_w - 50.0).max(0.0));
     let y = y.clamp(TOPBAR_HEIGHT, (inner_h - 50.0).max(TOPBAR_HEIGHT));
     Bounds {
         x,
@@ -3153,6 +3158,17 @@ async fn set_ui_language(app: AppHandle, language: String) -> Result<Snapshot, S
         "id" => "id".to_string(),
         _ => "en".to_string(),
     });
+    store.save_state()?;
+    drop(store);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn set_sidebar_open(app: AppHandle, open: bool) -> Result<Snapshot, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    store.state.sidebar_open = open;
     store.save_state()?;
     drop(store);
     emit_state(&app);
@@ -4663,7 +4679,7 @@ pub fn run() {
             let window = match WindowBuilder::new(app, "main")
                 .title("Muse Deck")
                 .inner_size(1280.0, 800.0)
-                .min_inner_size(900.0, 600.0)
+                .min_inner_size(380.0, 520.0)
                 .build()
             {
                 Ok(window) => window,
@@ -4844,6 +4860,7 @@ pub fn run() {
             send_notification,
             set_theme,
             set_ui_language,
+            set_sidebar_open,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,
@@ -4898,7 +4915,7 @@ mod tests {
         // A rect measured against a taller viewport than the window
         // (the clipped-composer / dead-toolbar class of bug).
         let b = clamp_bounds(0.0, 0.0, 4000.0, 4000.0, 1280.0, 800.0);
-        assert_eq!(b.x, SIDEBAR_WIDTH);
+        assert_eq!(b.x, 0.0);
         assert_eq!(b.y, TOPBAR_HEIGHT);
         assert_eq!(b.x + b.width, 1280.0);
         assert_eq!(b.y + b.height, 800.0);
@@ -4909,6 +4926,10 @@ mod tests {
         let b = clamp_bounds(320.0, 53.0, 580.0, 547.0, 900.0, 600.0);
         assert_eq!(b.x + b.width, 900.0);
         assert_eq!(b.y + b.height, 600.0);
+        // Narrow phone-like window, drawer closed: full width.
+        let b = clamp_bounds(0.0, 53.0, 420.0, 700.0, 420.0, 753.0);
+        assert_eq!((b.x, b.width), (0.0, 420.0));
+        assert_eq!(b.y + b.height, 753.0);
     }
 
     #[test]
@@ -4916,7 +4937,7 @@ mod tests {
         let b = clamp_bounds(f64::NAN, f64::INFINITY, f64::NAN, -1.0, 1280.0, 800.0);
         assert!(b.x.is_finite() && b.y.is_finite());
         assert!(b.width.is_finite() && b.height.is_finite());
-        assert!(b.x >= SIDEBAR_WIDTH && b.y >= TOPBAR_HEIGHT);
+        assert!(b.x >= 0.0 && b.y >= TOPBAR_HEIGHT);
     }
 
     #[test]

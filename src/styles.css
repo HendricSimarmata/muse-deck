@@ -560,3 +560,50 @@ textarea:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   font: inherit; cursor: pointer; align-self: flex-start;
 }
 
+
+/* ---------- drawer sidebar + narrow (phone-like) windows ---------- */
+/* Wide: the sidebar is a column the ☰ button collapses away so the
+   account page gets the whole window. Narrow (<=760px): the sidebar
+   leaves the grid and becomes an overlay drawer over the page, like
+   Android; the native account webview is hidden while it is open
+   (it would otherwise cover the drawer, same as modals). */
+/* 1fr, not 0 1fr: display:none removes the sidebar grid item, so
+   main auto-places into the FIRST column — a 0px column squeezed
+   the whole pane (smoke-proven). */
+#app.sidebar-collapsed { grid-template-columns: 1fr; }
+#app.sidebar-collapsed #sidebar { display: none; }
+#drawer-toggle { flex: none; }
+#drawer-scrim {
+  position: fixed; inset: 0; z-index: 39;
+  background: rgba(0,0,0,0.4);
+}
+@media (max-width: 760px) {
+  #app, #app.sidebar-collapsed { grid-template-columns: 1fr; }
+  #sidebar {
+    position: fixed; top: 0; left: 0; bottom: 0; z-index: 40;
+    width: min(320px, 88vw);
+    background: var(--canvas);
+    box-shadow: var(--shadow-float);
+    transform: translateX(-105%);
+    transition: transform 240ms var(--ease-out);
+    visibility: hidden;
+  }
+  #app.drawer-open #sidebar { transform: none; visibility: visible; }
+  #app.sidebar-collapsed #sidebar { display: flex; }
+  #topbar { gap: 6px; padding: 0 8px; }
+  #url-pill { padding: 0 10px; }
+  .ip-chip { padding: 0 10px; max-width: 150px; }
+}
+@media (max-width: 640px) {
+  /* Zoom stays reachable via Ctrl+-/+; the chip + nav matter more. */
+  .zoom-ctl { display: none; }
+}
+@media (max-width: 480px) {
+  #nav-forward, #nav-home { display: none; }
+  #url-pill { display: none; }
+  .ip-chip { margin-left: auto; max-width: 46vw; }
+  .brand h1 { font-size: 17px; }
+  .card, .accounts { padding: 12px; border-radius: 14px; }
+  .head-actions .btn { padding: 8px 6px; }
+  #toast { left: 12px; bottom: 12px; }
+}
