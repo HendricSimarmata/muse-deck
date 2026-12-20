@@ -12,4 +12,8 @@
 <lint>
     <issue id="GradleDependency" severity="ignore" />
     <issue id="OldTargetApi" severity="ignore" />
+    <!-- ApplySharedPref: commit() disengaja untuk state yang harus
+         awet restart/kill proses (akun, profil, route VPN, bahasa).
+         apply() asinkron bisa hilang bila proses mati sebelum flush. -->
+    <issue id="ApplySharedPref" severity="ignore" />
 </lint>
