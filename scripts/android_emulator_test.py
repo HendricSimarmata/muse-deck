@@ -331,8 +331,8 @@ def scroll_hub_until(desc=None, text=None, contains=None, tries=22):
         if node is not None and bounds_center(node)[1] <= int(height * 0.88):
             return node
         adb("shell", "input", "swipe", str(screen_width() // 2),
-            str(int(height * 0.72)), str(screen_width() // 2),
-            str(int(height * 0.45)), "350")
+            str(int(height * 0.60)), str(screen_width() // 2),
+            str(int(height * 0.38)), "350")
         time.sleep(1.0)
     screenshot("FAIL-scroll-hub")
     raise AssertionError(
@@ -363,8 +363,8 @@ def tap_account_row(name):
             return
         height = screen_height()
         adb("shell", "input", "swipe", str(screen_width() // 2),
-            str(int(height * 0.72)), str(screen_width() // 2),
-            str(int(height * 0.45)), "350")
+            str(int(height * 0.60)), str(screen_width() // 2),
+            str(int(height * 0.38)), "350")
         time.sleep(1.0)
     raise AssertionError(f"baris akun {name} tidak ketemu di hub")
 
