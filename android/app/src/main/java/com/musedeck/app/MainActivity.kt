@@ -1941,7 +1941,7 @@ class MainActivity : AppCompatActivity() {
                 agentTracker.statusFor(account.id, false)
                     .needsDecision()
         }
-        badge.text = if (count > 99) "99+" else count.toString()
+        badge.text = if (count > 99) "99+" else String.format(Locale.US, "%d", count)
         badge.visibility = if (count > 0) View.VISIBLE else View.GONE
     }
 
@@ -2585,8 +2585,11 @@ class MainActivity : AppCompatActivity() {
                 avatarColor(item.id), 980
             )
             holder.avatar.alpha = if (item.sleeping) 0.45f else 1f
-            holder.name.text =
-                (if (item.pinned) "★ " else "") + item.name
+            holder.name.text = if (item.pinned) {
+                String.format(Locale.US, "★ %s", item.name)
+            } else {
+                item.name
+            }
             holder.name.setTypeface(
                 holder.name.typeface,
                 if (selected) Typeface.BOLD else Typeface.NORMAL
