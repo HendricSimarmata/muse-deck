@@ -44,6 +44,13 @@ updating must never be forced through onboarding.
   yet" until a real OpenVPN engine exists — no fake importers.
 - Account webviews must keep zero Tauri IPC capability
   (`src-tauri/capabilities/default.json` is shell-only).
+- External navigation (`src-tauri/src/extlink.rs`): the
+  `on_navigation` fallback for a non-allowed URL denies silently,
+  never opens the system browser — on macOS that callback fires
+  for hidden third-party iframes too (issue #1: Meta pixel /
+  Stripe.js tabs leaking the real IP). Real external clicks open
+  only via the extlink init-script signal or the user-gesture
+  new-window handler; Android stays gesture-gated the same way.
 - Privacy isolation (`src-tauri/src/isolation.rs`): account pages
   present the effective timezone/language/geolocation/WebRTC values
   via initialization script. Never recreate webviews to apply

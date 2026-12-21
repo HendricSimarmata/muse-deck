@@ -37,6 +37,44 @@ pub fn is_in_app_host(host: &str) -> bool {
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
+/// What an `on_navigation` callback may do with a URL. There is
+/// deliberately no "open in the system browser" outcome here: on
+/// macOS, WKWebView's navigation policy fires for every frame,
+/// including hidden third-party iframes (Meta pixel, Stripe.js),
+/// without saying whether it is the main frame. Handing a
+/// non-allowed navigation to the system browser therefore spawns
+/// unsolicited tabs and leaks the user's real IP outside the
+/// per-account proxy. Genuine external clicks never need this
+/// fallback — the init script signals them (see `parse_signal`)
+/// and `target="_blank"` / `window.open` go through the
+/// new-window handler — so anything not allowed in-app is denied
+/// silently (issue #1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationOutcome {
+    AllowInApp,
+    Deny,
+}
+
+pub fn navigation_outcome(url: &Url, test_home_active: bool) -> NavigationOutcome {
+    match url.scheme() {
+        "about" | "data" | "blob" => return NavigationOutcome::AllowInApp,
+        "https" => {}
+        // Local smoke-test home page and the built-in leak-test
+        // page on loopback.
+        "http"
+            if matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
+                && (test_home_active || url.path() == "/leak") =>
+        {
+            return NavigationOutcome::AllowInApp;
+        }
+        _ => return NavigationOutcome::Deny,
+    }
+    match url.host_str() {
+        Some(host) if is_in_app_host(host) => NavigationOutcome::AllowInApp,
+        _ => NavigationOutcome::Deny,
+    }
+}
+
 /// A URL may be handed to the system browser only when it is plain
 /// http/https to a host outside the in-app set. Anything else
 /// (file:, javascript:, custom schemes, in-app hosts) is refused so a
@@ -189,6 +227,67 @@ mod tests {
         let signal = url(&format!("https://muse.ai{SIGNAL_PREFIX}{encoded}"));
         assert!(is_signal(&signal));
         assert_eq!(parse_signal(&signal), Some(target.to_string()));
+    }
+
+    #[test]
+    fn hidden_iframe_navigation_is_denied_not_opened_externally() {
+        // Issue #1: on macOS these hidden-iframe loads reach
+        // on_navigation; the only outcome may be a silent deny,
+        // never a system-browser tab on the user's real IP.
+        for raw in [
+            "https://x-marketing.fbthirdpartypixel.com/tr/muse-ai/",
+            "https://js.stripe.com/v3/controller-with-preconnect-abc.html",
+            "https://js.stripe.com/v3/m-outer-abc.html",
+            "https://github.com/moccalatte/muse-deck/releases",
+            "http://example.com/",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                navigation_outcome(&url(raw), false),
+                NavigationOutcome::Deny,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_app_navigation_still_allowed() {
+        for raw in [
+            "https://muse.ai/chat/123",
+            "https://accounts.google.com/signin",
+            "https://appleid.apple.com/auth/authorize",
+            "about:blank",
+            "data:text/html,hi",
+            "http://127.0.0.1:1234/leak",
+        ] {
+            assert_eq!(
+                navigation_outcome(&url(raw), false),
+                NavigationOutcome::AllowInApp,
+                "{raw}"
+            );
+        }
+        // Loopback is the smoke home only while it is active.
+        assert_eq!(
+            navigation_outcome(&url("http://127.0.0.1:1234/"), false),
+            NavigationOutcome::Deny
+        );
+        assert_eq!(
+            navigation_outcome(&url("http://127.0.0.1:1234/"), true),
+            NavigationOutcome::AllowInApp
+        );
+    }
+
+    #[test]
+    fn clicked_external_link_still_opens_via_signal() {
+        // The deny above must not break real clicks: the init
+        // script signals them and the shell opens the target.
+        let signal = url(
+            "https://muse.ai/__muse-deck-external/https%3A%2F%2Fgithub.com%2Fmoccalatte%2Fmuse-deck",
+        );
+        assert_eq!(
+            parse_signal(&signal),
+            Some("https://github.com/moccalatte/muse-deck".to_string())
+        );
     }
 
     #[test]

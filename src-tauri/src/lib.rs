@@ -904,37 +904,15 @@ fn user_agent() -> &'static str {
 }
 
 /// Hosts allowed to navigate inside an account webview: Muse itself and
-/// the identity providers its sign-in flow redirects through.
+/// the identity providers its sign-in flow redirects through. The
+/// policy itself lives in extlink (see `navigation_outcome` for why
+/// a non-allowed navigation is denied silently, never handed to
+/// the system browser).
 fn navigation_allowed(url: &Url) -> bool {
-    match url.scheme() {
-        "about" | "data" | "blob" => return true,
-        "https" => {}
-        // Local smoke-test home page (see home_url()) and the
-        // built-in leak-test page on loopback.
-        "http"
-            if matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
-                && (test_home_active() || url.path() == "/leak") =>
-        {
-            return true
-        }
-        _ => return false,
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    const ALLOWED: &[&str] = &[
-        "muse.ai",
-        "accounts.google.com",
-        "facebook.com",
-        "appleid.apple.com",
-        "login.microsoftonline.com",
-        "meta.com",
-        "instagram.com",
-    ];
-    ALLOWED
-        .iter()
-        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    matches!(
+        extlink::navigation_outcome(url, test_home_active()),
+        extlink::NavigationOutcome::AllowInApp
+    )
 }
 
 /// A page worth remembering as the account's last_url and reopening
@@ -1342,12 +1320,12 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 });
                 return false;
             }
-            if navigation_allowed(url) {
-                true
-            } else {
-                open_external_system(&app_nav, url);
-                false
-            }
+            // Deny silently when not allowed in-app: this callback
+            // also fires for hidden third-party iframes on macOS
+            // (issue #1), so it must never open the system browser.
+            // Real external clicks arrive via the extlink signal
+            // above or the new-window handler below.
+            navigation_allowed(url)
         })
         .on_new_window(move |url, features| {
             // A popup is a separate window: it must not appear over
@@ -1359,6 +1337,11 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     return NewWindowResponse::Deny;
                 }
             }
+            // A new-window request is a user-gesture popup
+            // (target="_blank", middle/ctrl-click, window.open the
+            // init script did not claim), not a subframe load, so
+            // an external target belongs in the system browser —
+            // unlike the on_navigation fallback above (issue #1).
             if !navigation_allowed(&url) {
                 open_external_system(&app_popup, &url);
                 return NewWindowResponse::Deny;
@@ -1430,12 +1413,10 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     }
                     return false;
                 }
-                if navigation_allowed(url) {
-                    true
-                } else {
-                    open_external_system(&app_close, url);
-                    false
-                }
+                // Same silent deny as the account webview: hidden
+                // subframes in the auth popup must not spawn
+                // system-browser tabs either (issue #1).
+                navigation_allowed(url)
             });
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
