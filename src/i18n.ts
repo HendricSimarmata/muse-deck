@@ -8,6 +8,19 @@
 export type UiLanguage = "en" | "id";
 
 const STRINGS: Record<string, { en: string; id: string }> = {
+  roomBotTitle: { en: "Bot mode — click, click, done", id: "Bot mode — klik, klik, beres" },
+  roomBotHint: { en: "1) Create a room. 2) Tap a bot name. 3) Its link is copied — paste it to that bot. Done.", id: "1) Buat room. 2) Ketuk nama bot. 3) Link-nya tersalin — tempel ke bot itu. Beres." },
+  roomAddBot: { en: "Add a bot", id: "Tambah bot" },
+  roomBotName: { en: "Bot name", id: "Nama bot" },
+  roomMakeLink: { en: "Make this bot's link", id: "Buat link bot ini" },
+  roomMakingLink: { en: "Making link…", id: "Membuat link…" },
+  roomLinkFor: { en: "✓ Link for {name} — copied, paste it to {name}", id: "✓ Link untuk {name} — sudah tersalin, tempel ke {name}" },
+  roomLinkFailed: { en: "Could not make a link for {name}: {error}", id: "Gagal membuat link untuk {name}: {error}" },
+  roomNameTakenRenamed: { en: "{old} was already in the room, so this bot is named {name}.", id: "{old} sudah ada di room, jadi bot ini dinamai {name}." },
+  roomYourBots: { en: "Bots you added here", id: "Bot yang kamu tambah di sini" },
+  roomMoreOptions: { en: "More options", id: "Pilihan lain" },
+  roomSetupOnce: { en: "Setup (once)", id: "Setting (sekali saja)" },
+  roomReady: { en: "✓ Room is ready — now add your bots below.", id: "✓ Room siap — sekarang tambah bot di bawah." },
   roomInviteMember: { en: "Invite member (name)", id: "Undang member (nama)" },
   roomInviteMemberBtn: { en: "Create member invite", id: "Buat undangan member" },
   roomPanel: { en: "Room & broadcast", id: "Room & broadcast" },

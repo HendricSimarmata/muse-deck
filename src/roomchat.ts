@@ -107,6 +107,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     renderConn();
   }
   fillFields();
+  ($("room-setup") as HTMLDetailsElement).open = !(cfg.url && cfg.anon);
   saveStatus(cfg.url && cfg.anon ? t("roomSaved") : t("roomNotSet"));
   $("room-messages").innerHTML = `<p class="note room-empty">${esc(t("roomEmptyChat"))}</p>`;
   $("room-tasks").innerHTML = `<p class="note">${esc(t("roomTaskEmpty"))}</p>`;
@@ -198,6 +199,36 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (label) b.textContent = label;
   }
 
+
+  const addedBots: Array<{ name: string; link: string }> = [];
+  async function copyText(link: string) {
+    try { await navigator.clipboard.writeText(link); }
+    catch { input("room-invite").select(); document.execCommand("copy"); }
+  }
+  function showInvite(name: string, link: string) {
+    input("room-invite").value = link;
+    $("room-invite-title").textContent = t("roomLinkFor", { name });
+    $("room-invite-result").classList.remove("hidden");
+    const existing = addedBots.findIndex((b) => b.name === name);
+    if (existing >= 0) addedBots[existing].link = link; else addedBots.push({ name, link });
+    $("room-bot-list-wrap").classList.remove("hidden");
+    $("room-bot-list").innerHTML = addedBots.map((b, i) =>
+      `<div class="room-bot-row"><strong>✓ ${esc(b.name)}</strong>` +
+      `<button class="mini-btn" type="button" data-bot-copy="${i}">${esc(t("roomCopy"))}</button></div>`).join("");
+    $("room-bot-list").querySelectorAll<HTMLButtonElement>("[data-bot-copy]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const bot = addedBots[Number(btn.dataset.botCopy)];
+        input("room-invite").value = bot.link;
+        $("room-invite-title").textContent = t("roomLinkFor", { name: bot.name });
+        void copyText(bot.link); toast(t("roomCopied"));
+      }));
+  }
+  function clearInvite() {
+    input("room-invite").value = "";
+    $("room-invite-title").textContent = "";
+    $("room-invite-result").classList.add("hidden");
+  }
+
   $("room-create").addEventListener("click", async () => {
     const err = readSupabase(true) || readNameMode();
     if (err) { status(err); saveStatus(err); return; }
@@ -208,9 +239,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       cfg.token = data.token; persist(cfg);
       lastMessageId = 0;
       $("room-messages").innerHTML = `<p class="note room-empty">${esc(t("roomEmptyChat"))}</p>`;
-      input("room-invite").value = inviteLink(cfg.name, cfg.token);
+      showInvite(cfg.name, inviteLink(cfg.name, cfg.token));
       connState = "ok"; renderConn();
-      status(t("roomCreated"));
+      status(t("roomReady"));
       void poll(true);
     } catch (e) { status(e instanceof Error ? e.message : String(e)); }
     finally { busy("room-create", false, t("roomCreate")); }
@@ -256,17 +287,53 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     } catch (e) { status(e instanceof Error ? e.message : String(e)); }
   });
 
-  $("room-invite-member").addEventListener("click", async () => {
+  async function makeBotLink() {
     if (!cfg.room || !cfg.token) { status(t("roomNeedRoom")); return; }
-    const member = input("room-member-name").value.trim();
-    if (!NAME_RE.test(member)) { status(t("roomBadName")); return; }
+    const wanted = input("room-member-name").value.trim();
+    if (!NAME_RE.test(wanted)) { status(t("roomBadName")); return; }
+    // Clear the previous bot's link first: a stale link left on
+    // screen after a failed invite is how "alpha" silently kept
+    // showing beta's link. Failure must show failure, not old data.
+    clearInvite();
+    busy("room-invite-member", true, t("roomMakingLink"));
+    status(t("roomMakingLink"));
     try {
-      const data = await rpc(cfg, "roomchat_add_member", { p_room: cfg.room, p_token: cfg.token, p_name: cfg.name, p_member_name: member, p_role: "agent" }) as { token: string };
-      input("room-invite").value = inviteLink(member, data.token);
-      status(t("roomMemberInvited", { name: member }));
+      let member = wanted;
+      let data: { token: string; name?: string } | null = null;
+      for (let attempt = 0; attempt < 10 && !data; attempt++) {
+        try {
+          data = await rpc(cfg, "roomchat_add_member", { p_room: cfg.room, p_token: cfg.token, p_name: cfg.name, p_member_name: member, p_role: "agent" }) as { token: string; name?: string };
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (!/already exists/i.test(msg)) throw e;
+          member = `${wanted}-${attempt + 2}`;
+        }
+      }
+      if (!data?.token) throw new Error(t("roomBadName"));
+      const finalName = data.name || member;
+      const link = inviteLink(finalName, data.token);
+      showInvite(finalName, link);
+      await copyText(link);
+      toast(t("roomCopied"));
+      status(finalName !== wanted ? t("roomNameTakenRenamed", { old: wanted, name: finalName }) : t("roomMemberInvited", { name: finalName }));
       void poll(true);
-    } catch (e) { status(e instanceof Error ? e.message : String(e)); }
+    } catch (e) {
+      clearInvite();
+      status(t("roomLinkFailed", { name: wanted, error: e instanceof Error ? e.message : String(e) }));
+    } finally { busy("room-invite-member", false, t("roomMakeLink")); }
+  }
+  $("room-invite-member").addEventListener("click", () => { void makeBotLink(); });
+  input("room-member-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); void makeBotLink(); }
   });
+  // One tap on a preset name = link made + copied. No typing.
+  document.querySelectorAll<HTMLButtonElement>(".room-bot-chip").forEach((chip) =>
+    chip.addEventListener("click", () => {
+      document.querySelectorAll(".room-bot-chip").forEach((c) => c.classList.remove("selected"));
+      chip.classList.add("selected");
+      input("room-member-name").value = chip.dataset.botName || "";
+      void makeBotLink();
+    }));
 
   $("room-copy").addEventListener("click", async () => {
     const link = input("room-invite").value.trim();
