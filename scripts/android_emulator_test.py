@@ -332,6 +332,18 @@ def scroll_overlay_until(text, tries=18):
     screenshot("FAIL-scroll-overlay")
     raise AssertionError(f"tombol overlay tidak terjangkau: {text}")
 
+def scroll_overlay_top():
+    """Kembali ke atas halaman overlay: banner status room ada
+    di puncak halaman, dan node di atas viewport tidak masuk
+    dump uiautomator — tanpa ini jawaban tombol yang benar
+    terbaca sebagai timeout."""
+    height = screen_height()
+    for _ in range(8):
+        adb("shell", "input", "swipe", str(screen_width() // 2),
+            str(int(height * 0.35)), str(screen_width() // 2),
+            str(int(height * 0.75)), "250")
+    time.sleep(1.0)
+
 def open_settings():
     if not settings_open():
         tap_tab("Setelan", "Settings")
@@ -1884,12 +1896,14 @@ def main():
     # Buat room tanpa judul:
     node = scroll_overlay_until("Buat room")
     tap_node(node)
+    scroll_overlay_top()
     wait_for("room: buat tanpa judul menjawab",
              contains="Judul room belum diisi")
     screenshot("room-create-empty-title")
     # Gabung tanpa link undangan:
     node = scroll_overlay_until("Gabung room")
     tap_node(node)
+    scroll_overlay_top()
     wait_for("room: gabung tanpa link menjawab",
              contains="Link undangan belum lengkap")
     screenshot("room-join-empty-link")
