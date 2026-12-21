@@ -3,10 +3,9 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
-## Unreleased
+## v0.4.0 (unified release — all platforms)
 
-- **Ultra-compact desktop shell + agent radar + decision inbox
-  (unreleased).** Desktop is now one ultra-compact layout: a
+- **Ultra-compact desktop shell + agent radar + decision inbox.** Desktop is now one ultra-compact layout: a
   44px icon rail (Accounts / Internet route / Privacy /
   Settings + decision bell), a 200px account column, a 36px
   top bar with a route chip (**SG · VPN on · Asia/Singapore ·
@@ -33,7 +32,7 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   existing users updating get a one-time 3-step "What's new"
   tour (skippable, never shown again).
 
-- **Drawer column + phone-like windows (desktop, unreleased).**
+- **Drawer column + phone-like windows (desktop).**
   The ☰ button hides/shows the 200px column (remembered across
   restarts; the icon rail always stays); drag the window as
   narrow as a phone (380px) and the column becomes an overlay
@@ -51,7 +50,7 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   and the isolation script no longer leaks the system timezone
   through `Date.toString()`.
 
-- **Stability and privacy audit (v0.4.0, not released yet).** A
+- **Stability and privacy audit .** A
   full expert audit of desktop and Android, fixing bugs before
   users hit them: fail-closed IP proof can no longer be fooled
   by IPv6 formatting, switching/deleting the active VPN profile
@@ -64,7 +63,7 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   "What's new" tour after updating (skippable, never shown
   again).
 
-- **Android audit fixes (no release yet).** VPN "connected" now
+- **Android audit fixes .** VPN "connected" now
   requires a proven IP change (known real-IP baseline, same IP
   family); a missing selected profile at startup stays fail-closed
   instead of going direct; imported session cookies are no longer
