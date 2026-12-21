@@ -130,13 +130,32 @@ class OrganizeTest {
                 it is OrgRow.AccountRow && it.account.id == "a1"
             }
         )
-        // Filter chips still filter accounts inside folders.
+        // Filter chips still filter accounts inside folders; a
+        // folder with nothing visible under the filter hides too
+        // (same rule as before projects got their own page).
         val sleeping = buildAccountRows(
             accounts, listOf(folder.copy(collapsed = false)),
             "", HubFilter.SLEEPING, HubSort.NAME_ASC
         )
         assertFalse(sleeping.any { it is OrgRow.AccountRow })
-        assertTrue(sleeping.any { it is OrgRow.FolderRow })
+        assertFalse(sleeping.any { it is OrgRow.FolderRow })
+        val oneSleeping = buildAccountRows(
+            listOf(
+                account(
+                    "a1", "Alpha", folderId = "f1",
+                    sleeping = true
+                ),
+                account("a2", "Beta")
+            ),
+            listOf(folder.copy(collapsed = false)),
+            "", HubFilter.SLEEPING, HubSort.NAME_ASC
+        )
+        assertTrue(oneSleeping.any { it is OrgRow.FolderRow })
+        assertTrue(
+            oneSleeping.any {
+                it is OrgRow.AccountRow && it.account.id == "a1"
+            }
+        )
     }
 
     @Test
