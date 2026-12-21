@@ -3,6 +3,17 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## Unreleased
+
+- **Folders + projects (desktop + Android)**: group accounts into
+  collapsible folders (drag on desktop, Move to folder menu on
+  both; aggregate agent-radar badge + count per folder), and
+  keep saved side chats in projects — save the current chat or
+  paste a muse.ai link with its account; clicking one wakes
+  that account and opens the chat in its own page. Search covers
+  accounts, folders, projects, and saved chats; delete/move
+  offer Undo; folders/projects travel in encrypted backups.
+
 ## v0.4.1
 
 - **Room & broadcast**: a full page of its own with numbered setup

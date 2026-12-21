@@ -82,7 +82,7 @@
       </div>
       <input id="account-search" class="hub-search" type="search" autocomplete="off" spellcheck="false"
         data-i18n-placeholder="searchAccounts" data-i18n-aria="searchAccounts"
-        placeholder="Search accounts…" aria-label="Search accounts…">
+        placeholder="Search accounts, folders, projects, chats…" aria-label="Search accounts, folders, projects, chats…">
       <div class="filter-chips" role="group" data-i18n-aria="accountFilterLabel" aria-label="Filter accounts">
         <button class="filter-chip filter-seg" data-filter="all" type="button" data-i18n="filterAll">All</button>
         <button class="filter-chip filter-seg" data-filter="on" type="button" data-i18n="filterOn">Active</button>
@@ -103,6 +103,10 @@
         <p id="account-summary" class="account-summary" aria-live="polite"></p>
         <p id="hub-shown" class="hub-shown hidden" aria-live="polite"></p>
         <button id="add-account" class="btn btn-primary btn-block" type="button" data-i18n="addAccount">+ Add account</button>
+        <div class="organize-row">
+          <button id="add-folder" class="btn btn-secondary" type="button" data-i18n="addFolder">+ Folder</button>
+          <button id="add-project" class="btn btn-secondary" type="button" data-i18n="addProject">+ Project</button>
+        </div>
         <button id="sleep-idle" class="btn btn-secondary btn-block" type="button" data-i18n="sleepIdle">Sleep idle accounts</button>
         <div class="bulk-row">
           <button id="bulk-sleep" class="bulk-link" type="button" data-i18n="bulkSleep">Sleep shown</button>
@@ -641,7 +645,7 @@
   </div>
 </div>
 
-<div id="toast" class="hidden" role="status"></div>
+<div id="toast" class="hidden" role="status"><span id="toast-text"></span><button id="toast-undo" class="hidden" type="button">Undo</button></div>
 <script type="module" src="/src/main.ts"></script>
 <div id="find-bar" class="find-bar hidden"><input id="find-input" type="search"><button id="find-go" class="btn btn-secondary" type="button">Find</button></div>
 </body>

@@ -277,6 +277,12 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     }
     state.auto_approve_log =
         crate::autoapprove::sanitize_log(std::mem::take(&mut state.auto_approve_log));
+    // Folders/projects/saved chats: strict structural validation
+    // (duplicate ids, non-muse.ai chat links reject the backup),
+    // then reference repair like the load path — a chat whose
+    // account is not in this backup stays, marked account-gone.
+    crate::organize::validate_strict(&state.folders, &state.projects)?;
+    state.sanitize_organize();
     let account_ids: HashSet<&str> = state.accounts.iter().map(|a| a.id.as_str()).collect();
     state
         .auto_approve_log
@@ -341,6 +347,7 @@ mod tests {
             sleeping: false,
             pinned: false,
             auto_approve: crate::autoapprove::AutoApproveConfig::default(),
+            folder_id: None,
         });
         state.profiles.push(VpnProfileMeta {
             id: "p1".into(),
@@ -448,6 +455,53 @@ mod tests {
         assert_eq!(soft.state.selected_profile_id.as_deref(), Some("p1"));
         assert_eq!(soft.state.auto_lock_minutes, 0);
         assert!(matches!(soft.state.route, crate::route::RoutePref::Direct));
+    }
+
+    #[test]
+    fn folders_and_projects_roundtrip_and_validate() {
+        let mut p = payload();
+        p.state.folders.push(crate::organize::AccountFolder {
+            id: "f1".into(),
+            name: "Work".into(),
+            collapsed: true,
+        });
+        p.state.accounts[0].folder_id = Some("f1".into());
+        p.state.projects.push(crate::organize::Project {
+            id: "p1".into(),
+            name: "Launch".into(),
+            collapsed: false,
+            chats: vec![crate::organize::SavedChat {
+                id: "c1".into(),
+                title: "Plan".into(),
+                url: "https://muse.ai/chat/abc".into(),
+                account_id: "a1".into(),
+            }],
+        });
+        let text = encrypt_backup(&p, "correct horse battery").unwrap();
+        let mut back = decrypt_backup(&text, "correct horse battery").unwrap();
+        validate_payload(&mut back).unwrap();
+        assert_eq!(back.state.folders[0].name, "Work");
+        assert!(back.state.folders[0].collapsed);
+        assert_eq!(back.state.accounts[0].folder_id.as_deref(), Some("f1"));
+        assert_eq!(back.state.projects[0].chats[0].title, "Plan");
+        // A crafted non-muse.ai saved chat rejects the backup.
+        back.state.projects[0].chats[0].url = "https://evil.example/".into();
+        assert!(validate_payload(&mut back).is_err());
+        // A chat whose account is missing stays, marked gone.
+        let mut orphan = payload();
+        orphan.state.projects.push(crate::organize::Project {
+            id: "p1".into(),
+            name: "Launch".into(),
+            collapsed: false,
+            chats: vec![crate::organize::SavedChat {
+                id: "c1".into(),
+                title: "Plan".into(),
+                url: "https://muse.ai/chat/abc".into(),
+                account_id: "gone".into(),
+            }],
+        });
+        validate_payload(&mut orphan).unwrap();
+        assert_eq!(orphan.state.projects[0].chats[0].account_id, "");
     }
 
     #[test]

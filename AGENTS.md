@@ -69,6 +69,18 @@ updating must never be forced through onboarding.
   fingerprint-bound and re-verified in-page. Backup import
   forces it off. Keep the Rust/Kotlin/page keyword lists and
   finder core in sync (tests/auto-approve.test.mjs).
+- Folders/projects (`src-tauri/src/organize.rs`, Android
+  `Organize.kt`): folders group accounts (deleting one ungroups,
+  never deletes accounts); projects hold saved side chats
+  {title, link, linked account}. Links are https://muse.ai
+  only — validated on add/edit, load, backup import,
+  undo-restore, and again at open. Opening a saved chat wakes
+  its linked account and navigates that account's own webview
+  (fail-closed route still applies; Android waits out a blocked
+  route) — never the system browser, never a wrong account. A
+  deleted account clears chat references; the chat stays marked
+  account-gone for fix/delete. Keep the Rust/Kotlin rules in
+  sync (tests/organize.test.mjs).
 - Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
   decisions, prompt on first use (Allow once memory-only, Always/Block
   stored + revocable), only `muse.ai` hosts may prompt. Granting the

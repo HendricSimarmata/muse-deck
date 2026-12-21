@@ -979,3 +979,72 @@ html[data-theme="dark"] .room-warn { background: rgba(255,159,10,.18); }
 .room-modal input[type="text"] { width: 100%; height: 36px; font-size: 0.875rem; }
 .room-modal-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 .room-modal-actions .btn { min-height: 38px; padding: 6px 16px; font-size: 0.875rem; font-weight: 650; }
+
+/* Folders + projects + saved side chats (organize rows share the
+   34px virtual list with account rows). */
+.organize-row { display: flex; gap: 5px; }
+.organize-row .btn { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.account-list li.org-head {
+  background: var(--fill); font-weight: 700; cursor: pointer;
+}
+.account-list li.org-head .org-name {
+  flex: 1; min-width: 0; font-size: 0.75rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.account-list li.org-projects-head { cursor: default; }
+.org-chevron {
+  flex: none; width: 18px; height: 26px; border: none; border-radius: 5px;
+  background: transparent; color: var(--ink-2); font-size: 0.75rem;
+  display: grid; place-items: center; padding: 0; cursor: pointer;
+}
+.org-chevron:hover, .org-chevron:focus-visible { background: var(--fill); color: var(--ink); }
+.org-icon { flex: none; font-size: 0.8125rem; line-height: 1; }
+.org-count {
+  flex: none; font-size: 0.625rem; font-weight: 700; color: var(--ink-2);
+  background: var(--canvas); border: 1px solid var(--hairline);
+  border-radius: 980px; padding: 0 6px; min-height: 16px;
+  display: grid; place-items: center; font-variant-numeric: tabular-nums;
+}
+.org-radar { position: static; flex: none; border: none; }
+.org-radar.radar-none { display: none; }
+.account-list li.org-indent { padding-left: 18px; }
+.account-list li.org-empty {
+  cursor: default; color: var(--ink-3); font-size: 0.6875rem;
+  padding-left: 18px; white-space: normal; overflow-wrap: anywhere;
+}
+.account-list li.org-empty:hover { background: transparent; }
+.account-list li.chat-row .chat-title {
+  flex: 1; min-width: 0; font-size: 0.75rem; font-weight: 500;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.account-list li.chat-row .chat-account {
+  flex: none; max-width: 38%; font-size: 0.625rem; color: var(--ink-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.account-list li.chat-row.missing-account .chat-account { color: var(--danger); font-weight: 700; }
+.account-list li.drop-target {
+  outline: 2px dashed var(--accent); outline-offset: -2px;
+  background: rgba(0, 113, 227, 0.14);
+}
+.account-list li.dragging { opacity: 0.45; cursor: grabbing; }
+.org-add-btn {
+  flex: none; width: 22px; height: 26px; border: none; border-radius: 5px;
+  background: transparent; color: var(--accent-link); font-size: 1rem;
+  display: grid; place-items: center; padding: 0; cursor: pointer;
+}
+.org-add-btn:hover, .org-add-btn:focus-visible { background: var(--fill); }
+/* Action-menu modal list (folder/project/chat/account move). */
+.org-menu { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.org-menu .btn { min-height: 34px; text-align: left; justify-content: flex-start; }
+.org-menu .btn:disabled { opacity: 0.45; cursor: default; }
+/* Toast with Undo: stays inside the 200px column so the native
+   account webview never covers the button; only the button takes
+   clicks, the toast body still lets them pass through. */
+#toast.has-undo { max-width: min(192px, calc(100vw - 64px)); }
+#toast-undo {
+  display: block; margin-top: 6px; pointer-events: auto;
+  border: none; border-radius: 980px; padding: 4px 12px;
+  background: var(--accent); color: #fff; font: inherit; font-weight: 700;
+  cursor: pointer; min-height: 26px;
+}
+#toast-undo:hover, #toast-undo:focus-visible { filter: brightness(1.15); }

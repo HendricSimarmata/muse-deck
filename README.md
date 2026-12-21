@@ -100,6 +100,7 @@ from this repository's releases page, and check the file against
   VLESS/VMess link, or an SSH tunnel to your own VPS, under
   **Other route options** with the same protection. WireGuard
   stays the simple default.
+- **Folders + projects** — group accounts into collapsible folders and keep saved side chats in projects; clicking a saved chat wakes its account and opens the chat there.
 - **Comforts** — sign-in e-mail autofill (never a stored
   password), optional session-cookie import, custom download
   folder, notifications with sound on by default, encrypted

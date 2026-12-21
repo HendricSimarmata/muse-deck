@@ -27,6 +27,8 @@ interface Account {
   statusSince?: number | null;
   /** Auto-approve settings for this account (off by default). */
   autoApprove?: AutoApproveConfig;
+  /** Folder grouping this account, or null/undefined ungrouped. */
+  folderId?: string | null;
 }
 
 interface AutoApproveConfig {
@@ -179,6 +181,8 @@ interface Snapshot {
   activityLog?: unknown;
   activity_log?: unknown;
   /** Auto-approve cards waiting for a trust decision. */
+  folders?: AccountFolder[];
+  projects?: Project[];
   pendingAutoApprove?: PendingAutoApproveCard[];
   /** Auto-approve click log, oldest first. */
   autoApproveLog?: AutoApproveLogEntry[];
@@ -603,13 +607,43 @@ function toast(text: string) {
   const el = $("toast");
   // Never stack the same message the route panel already shows.
   if (snapshot?.message && text === snapshot.message) return;
-  el.textContent = text;
+  $("toast-text").textContent = text;
+  $("toast-undo").classList.add("hidden");
+  el.classList.remove("has-undo");
   el.classList.remove("hidden");
   window.clearTimeout(toastTimer);
   // Long messages stay long enough to read; a repeat of the same
   // toast restarts the clock instead of expiring immediately.
   const duration = Math.min(9000, 3400 + text.length * 35);
   toastTimer = window.setTimeout(() => el.classList.add("hidden"), duration);
+}
+
+/** Toast with an Undo button (delete/move). The button is the
+ *  only clickable part; it stays inside the account column so
+ *  the native account webview never covers it. */
+function toastUndo(text: string, onUndo: () => Promise<void>) {
+  const el = $("toast");
+  $("toast-text").textContent = text;
+  const button = $<HTMLButtonElement>("toast-undo");
+  button.textContent = t("undo");
+  button.disabled = false;
+  button.classList.remove("hidden");
+  el.classList.add("has-undo");
+  el.classList.remove("hidden");
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => el.classList.add("hidden"), 9000);
+  button.onclick = async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    window.clearTimeout(toastTimer);
+    try {
+      await onUndo();
+    } catch (error) {
+      toast(t("undoFailed", {
+        error: typeof error === "string" ? error : t("somethingWrong"),
+      }));
+    }
+  };
 }
 
 /**
@@ -1945,7 +1979,8 @@ function filteredAccounts(snap: Snapshot): Account[] {
     if (
       query &&
       !account.name.toLowerCase().includes(query) &&
-      !(account.email ?? "").toLowerCase().includes(query)
+      !(account.email ?? "").toLowerCase().includes(query) &&
+      !(folderNameOf(snap, account) ?? "").toLowerCase().includes(query)
     ) {
       return false;
     }
@@ -2156,7 +2191,11 @@ function renderAccountHub(snap: Snapshot) {
     ? t("shownCount", { shown: list.length, total: snap.accounts.length })
     : "";
   shown.classList.toggle("hidden", !isFiltered);
-  $("account-empty").classList.toggle("hidden", list.length > 0);
+  const orgRowsNow = buildOrgRows(snap);
+  const hasOrgContent = orgRowsNow.some(
+    (row) => row.kind === "account" || row.kind === "chat" || row.kind === "folder",
+  );
+  $("account-empty").classList.toggle("hidden", hasOrgContent);
   const sleepTargets = list.filter((a) => !a.sleeping).length;
   const wakeTargets = list.filter((a) => a.sleeping).length;
   $<HTMLButtonElement>("bulk-sleep").disabled = bulkBusy || sleepTargets === 0;
@@ -2170,15 +2209,21 @@ function renderAccountHub(snap: Snapshot) {
     accountFilter,
     accountSort,
     bulkBusy,
+    organizeBusy,
+    foldersOf(snap),
+    projectsOf(snap),
     snap.accounts.map((a) => {
       const info = agentStatusFor(snap, a);
       return [
         a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
-        a.email, isPinned(a), info?.kind ?? "", info?.since ?? 0,
+        a.email, a.folderId ?? "", isPinned(a), info?.kind ?? "", info?.since ?? 0,
       ];
     }),
   ]);
-  if (sig !== lastHubSig) {
+  // Never rebuild the rows mid-drag: replacing the drop target
+  // node kills the drag (radar snapshots arrive while
+  // dragging). The deferred render runs on release.
+  if (sig !== lastHubSig && !dragPayload) {
     lastHubSig = sig;
     renderAccountWindow();
   }
@@ -2199,48 +2244,57 @@ function renderAccountHub(snap: Snapshot) {
   renderActivityLog();
 }
 
-/** Render only the visible slice of the filtered list (+ buffer). */
+/** Render only the visible slice of the organize rows (+ buffer).
+ *  Folder/project/chat rows share the account row height, so one
+ *  virtual window covers the whole grouped list. */
 function renderAccountWindow() {
   const snap = snapshot;
   if (!snap) return;
-  const list = filteredAccounts(snap);
+  const rows = buildOrgRows(snap);
   const viewport = $("account-viewport");
   const spacer = $("account-spacer");
   const ul = $("account-list");
   const rowHeight = rowHeightPx();
-  const totalHeight = list.length * rowHeight;
+  const totalHeight = rows.length * rowHeight;
   spacer.style.height = `${totalHeight}px`;
-  // The viewport flexes to the column height (accounts panel is a
-  // flex column); no fixed cap, so taller windows show more rows.
-  viewport.classList.toggle("hidden", list.length === 0);
-  if (list.length === 0) {
+  viewport.classList.toggle("hidden", rows.length === 0);
+  if (rows.length === 0) {
     ul.innerHTML = "";
     delete ul.dataset.windowKey;
-    renderAzRail(list);
+    renderAzRail([]);
     return;
   }
-  // Clamp after filtering shrank the list under a deep scroll.
   const maxScroll = Math.max(0, totalHeight - viewport.clientHeight);
   if (viewport.scrollTop > maxScroll) viewport.scrollTop = maxScroll;
   const buffer = 6;
   const visible = Math.ceil(viewport.clientHeight / rowHeight) || 10;
   const start = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - buffer);
-  const end = Math.min(list.length, start + visible + buffer * 2);
+  const end = Math.min(rows.length, start + visible + buffer * 2);
   const windowKey = `${start}:${end}:${lastHubSig}:${flashAccountId ?? ""}`;
   if (ul.dataset.windowKey === windowKey) {
-    renderAzRail(list);
+    maybeRenderAzRail(snap);
     return;
   }
   ul.dataset.windowKey = windowKey;
   ul.style.transform = `translateY(${start * rowHeight}px)`;
   ul.innerHTML = "";
   for (let index = start; index < end; index += 1) {
-    ul.appendChild(buildAccountRow(list[index], index));
+    ul.appendChild(buildOrgRow(rows[index], index));
   }
-  renderAzRail(list);
+  maybeRenderAzRail(snap);
 }
 
-function buildAccountRow(account: Account, index: number): HTMLLIElement {
+/** A–Z rail only for the plain ungrouped list: with folders or
+ *  projects the letters would point at the wrong rows. */
+function maybeRenderAzRail(snap: Snapshot) {
+  if (foldersOf(snap).length > 0 || projectsOf(snap).length > 0 || accountQuery) {
+    renderAzRail([]);
+    return;
+  }
+  renderAzRail(filteredAccounts(snap));
+}
+
+function buildAccountRow(account: Account, index: number, inFolder = false): HTMLLIElement {
   const snap = snapshot as Snapshot;
   const li = document.createElement("li");
   const pinned = isPinned(account);
@@ -2249,6 +2303,7 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
     account.id === snap.activeAccountId ? "active" : "",
     account.sleeping ? "sleeping" : "",
     account.id === flashAccountId ? "flash" : "",
+    inFolder ? "org-indent" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -2304,7 +2359,7 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
       void switchToAccount(account);
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      focusAccountRow(index + (event.key === "ArrowDown" ? 1 : -1));
+      focusOrgRow(index + (event.key === "ArrowDown" ? 1 : -1));
     }
   });
   li.querySelector('[data-action="sleep"]')?.addEventListener("click", () => {
@@ -2316,16 +2371,19 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
   li.querySelector('[data-action="menu"]')?.addEventListener("click", (event) => {
     showAccountSheet(account, event.currentTarget as HTMLElement);
   });
+  // Drag onto a folder header (or the No folder header) to move;
+  // Move to folder in the account sheet is the accessible path.
+  wireDragSource(li, { type: "account", id: account.id });
   return li;
 }
 
-/** Keyboard walk through the virtual list: scroll the target into
- *  the rendered window first, then focus its row. */
-function focusAccountRow(index: number) {
+/** Keyboard walk through the virtual rows: scroll the target
+ *  into the rendered window first, then focus its row. */
+function focusOrgRow(index: number) {
   const snap = snapshot;
   if (!snap) return;
-  const list = filteredAccounts(snap);
-  if (index < 0 || index >= list.length) return;
+  const rows = buildOrgRows(snap);
+  if (index < 0 || index >= rows.length) return;
   const viewport = $("account-viewport");
   const rowHeight = rowHeightPx();
   const top = index * rowHeight;
@@ -2395,20 +2453,32 @@ function flashRow(accountId: string | null) {
 }
 
 /** Jump to an account from the decision inbox: reveal it in the
- *  list (clearing search/filter if they hide it), flash its row,
- *  and open it. This is navigation only — no approval is executed. */
+ *  list (clearing search/filter and expanding its folder if they
+ *  hide it), flash its row, and open it. Navigation only — no
+ *  approval is executed. */
 function jumpToAccount(accountId: string) {
   const snap = snapshot;
   if (!snap) return;
   showPanel("accounts");
-  let list = filteredAccounts(snap);
-  let index = list.findIndex((a) => a.id === accountId);
+  const account = snap.accounts.find((a) => a.id === accountId);
+  const folder = account?.folderId
+    ? foldersOf(snap).find((f) => f.id === account.folderId)
+    : undefined;
+  if (folder?.collapsed) {
+    void invoke("set_folder_collapsed", {
+      folderId: folder.id, collapsed: false,
+    }).catch(() => undefined);
+  }
+  const findIndex = () =>
+    buildOrgRows(snap).findIndex(
+      (row) => row.kind === "account" && row.account.id === accountId,
+    );
+  let index = findIndex();
   if (index < 0) {
     accountQuery = "";
     $<HTMLInputElement>("account-search").value = "";
     accountFilter = "all";
-    list = filteredAccounts(snap);
-    index = list.findIndex((a) => a.id === accountId);
+    index = findIndex();
   }
   renderAccountHub(snap);
   if (index >= 0) {
@@ -2416,7 +2486,6 @@ function jumpToAccount(accountId: string) {
     viewport.scrollTop = Math.max(0, index * rowHeightPx() - rowHeightPx() * 2);
     flashRow(accountId);
   }
-  const account = snap.accounts.find((a) => a.id === accountId);
   if (account) void switchToAccount(account);
 }
 
@@ -2461,6 +2530,888 @@ function renderActivityLog() {
     })
     .join("");
 }
+
+// ------------------------------------------------- organize
+// Folders group accounts (Discord-style); projects hold saved
+// side chats {title, muse.ai link, linked account}. The backend
+// (organize.rs) owns validation + persistence; the shell keeps
+// the previous organize state only to offer Undo after a
+// delete/move (restore_organize re-validates it like a backup).
+
+interface AccountFolder {
+  id: string;
+  name: string;
+  collapsed: boolean;
+}
+
+interface SavedChat {
+  id: string;
+  title: string;
+  url: string;
+  /** Empty = the linked account is gone; fix or delete, never open. */
+  accountId: string;
+}
+
+interface Project {
+  id: string;
+  name: string;
+  collapsed: boolean;
+  chats: SavedChat[];
+}
+
+type OrgRow =
+  | { kind: "folder"; folder: AccountFolder; count: number; agg: AgentStatusKind | null }
+  | { kind: "ungrouped" }
+  | { kind: "account"; account: Account; inFolder: boolean }
+  | { kind: "projects-head" }
+  | { kind: "project"; project: Project }
+  | { kind: "chat"; project: Project; chat: SavedChat }
+  | { kind: "empty"; text: string; dropFolderId?: string | null };
+
+let organizeBusy = false;
+let dragPayload: { type: "account" | "folder" | "project" | "chat"; id: string; projectId?: string } | null = null;
+
+function foldersOf(snap: Snapshot): AccountFolder[] {
+  return snap.folders ?? [];
+}
+
+function projectsOf(snap: Snapshot): Project[] {
+  return snap.projects ?? [];
+}
+
+function folderNameOf(snap: Snapshot, account: Account): string | null {
+  if (!account.folderId) return null;
+  return foldersOf(snap).find((f) => f.id === account.folderId)?.name ?? null;
+}
+
+/** Folder badge: the most urgent radar state inside wins
+ *  (waiting > stuck > working > done). */
+function folderAggregate(snap: Snapshot, folderId: string): AgentStatusKind | null {
+  const rank: Record<AgentStatusKind, number> = {
+    "waiting-approval": 0, stuck: 1, working: 2, done: 3,
+  };
+  let best: AgentStatusKind | null = null;
+  for (const account of snap.accounts) {
+    if (account.folderId !== folderId) continue;
+    const kind = agentStatusFor(snap, account)?.kind;
+    if (kind && (best === null || rank[kind] < rank[best])) best = kind;
+  }
+  return best;
+}
+
+function buildOrgRows(snap: Snapshot): OrgRow[] {
+  const q = accountQuery.trim().toLowerCase();
+  const searching = q.length > 0;
+  const shown = filteredAccounts(snap);
+  const shownIds = new Set(shown.map((a) => a.id));
+  const rows: OrgRow[] = [];
+  const folders = foldersOf(snap);
+
+  for (const folder of folders) {
+    const members = snap.accounts.filter((a) => a.folderId === folder.id);
+    const visible = shown.filter((a) => a.folderId === folder.id);
+    const folderMatches = searching && folder.name.toLowerCase().includes(q);
+    if (searching && !folderMatches && visible.length === 0) continue;
+    if (!searching && accountFilter !== "all" && visible.length === 0) continue;
+    rows.push({
+      kind: "folder",
+      folder,
+      count: members.length,
+      agg: folderAggregate(snap, folder.id),
+    });
+    if (folder.collapsed && !searching) continue;
+    for (const account of visible) rows.push({ kind: "account", account, inFolder: true });
+    if (visible.length === 0 && accountFilter === "all") {
+      rows.push({ kind: "empty", text: t("folderEmpty"), dropFolderId: folder.id });
+    }
+  }
+
+  const ungrouped = shown.filter(
+    (a) => !a.folderId || !folders.some((f) => f.id === a.folderId),
+  );
+  if (folders.length > 0 && (ungrouped.length > 0 || (!searching && accountFilter === "all"))) {
+    rows.push({ kind: "ungrouped" });
+  }
+  for (const account of ungrouped) {
+    if (shownIds.has(account.id)) rows.push({ kind: "account", account, inFolder: false });
+  }
+
+  // Projects: search covers project name, chat title/link, and
+  // the linked account's name. The account filter chips do not
+  // hide projects (they filter accounts, as before).
+  const accountName = (id: string) =>
+    snap.accounts.find((a) => a.id === id)?.name ?? "";
+  const projectRows: OrgRow[] = [];
+  for (const project of projectsOf(snap)) {
+    const projectMatches = searching && project.name.toLowerCase().includes(q);
+    const chats = project.chats.filter(
+      (chat) =>
+        !searching ||
+        projectMatches ||
+        chat.title.toLowerCase().includes(q) ||
+        chat.url.toLowerCase().includes(q) ||
+        accountName(chat.accountId).toLowerCase().includes(q),
+    );
+    if (searching && !projectMatches && chats.length === 0) continue;
+    projectRows.push({ kind: "project", project });
+    if (project.collapsed && !searching) continue;
+    for (const chat of chats) projectRows.push({ kind: "chat", project, chat });
+    if (chats.length === 0 && !searching) {
+      projectRows.push({ kind: "empty", text: t("projectEmpty") });
+    }
+  }
+  if (!searching || projectRows.length > 0) {
+    rows.push({ kind: "projects-head" });
+    rows.push(...projectRows);
+    if (!searching && projectsOf(snap).length === 0) {
+      rows.push({ kind: "empty", text: t("projectsEmpty") });
+    }
+  }
+  return rows;
+}
+
+interface OrganizeCapture {
+  folders: AccountFolder[];
+  projects: Project[];
+  accountFolders: Array<[string, string | null]>;
+}
+
+function captureOrganize(snap: Snapshot): OrganizeCapture {
+  return {
+    folders: foldersOf(snap).map((f) => ({ ...f })),
+    projects: projectsOf(snap).map((p) => ({
+      ...p,
+      chats: p.chats.map((c) => ({ ...c })),
+    })),
+    accountFolders: snap.accounts.map((a) => [a.id, a.folderId ?? null]),
+  };
+}
+
+/** Run one organize command; on success offer Undo (restore the
+ *  captured state) in the toast. Errors surface honestly. */
+async function organizeAction(
+  before: OrganizeCapture | null,
+  undoText: string | null,
+  run: () => Promise<unknown>,
+): Promise<boolean> {
+  if (organizeBusy) return false;
+  organizeBusy = true;
+  if (snapshot) renderAccountHub(snapshot);
+  try {
+    await run();
+    if (before && undoText) {
+      toastUndo(undoText, async () => {
+        await invoke("restore_organize", {
+          folders: before.folders,
+          projects: before.projects,
+          accountFolders: before.accountFolders,
+        });
+        toast(t("undone"));
+      });
+    }
+    return true;
+  } catch (error) {
+    fail(error);
+    return false;
+  } finally {
+    organizeBusy = false;
+    if (snapshot) renderAccountHub(snapshot);
+  }
+}
+
+interface MenuItem {
+  label: string;
+  danger?: boolean;
+  disabled?: boolean;
+  run: () => void;
+}
+
+/** Accessible action menu as a modal list (keyboard + focus trap
+ *  come from showModal). Cancel is the safe default focus. */
+function actionMenu(title: string, items: MenuItem[]) {
+  showModal({
+    title,
+    bodyHtml: `<div class="org-menu">${items
+      .map(
+        (item, i) =>
+          `<button type="button" class="btn ${item.danger ? "btn-danger" : "btn-secondary"}" data-org-menu="${i}" ${item.disabled ? "disabled" : ""}>${escapeHtml(item.label)}</button>`,
+      )
+      .join("")}</div>`,
+    okLabel: t("cancel"),
+    cancelLabel: null,
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-org-menu]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const item = items[Number(button.dataset.orgMenu)];
+      $("modal-ok").click();
+      item?.run();
+    });
+  });
+}
+
+function nameModal(
+  title: string,
+  placeholder: string,
+  initial: string,
+  onSave: (name: string) => Promise<void>,
+) {
+  showModal({
+    title,
+    input: { value: initial, placeholder },
+    okLabel: t("save"),
+    onOk: async (value) => {
+      if (!value.trim()) throw t("nameRequired");
+      await onSave(value.trim());
+    },
+  });
+}
+
+function clearAccountSearch() {
+  if (!accountQuery) return;
+  accountQuery = "";
+  $<HTMLInputElement>("account-search").value = "";
+}
+
+function createFolderModal() {
+  nameModal(t("newFolder"), t("folderName"), "", async (name) => {
+    await invoke("create_folder", { name });
+    clearAccountSearch();
+    toast(t("folderCreated", { name }));
+  });
+}
+
+function createProjectModal() {
+  nameModal(t("newProject"), t("projectName"), "", async (name) => {
+    await invoke("create_project", { name });
+    clearAccountSearch();
+    toast(t("projectCreated", { name }));
+  });
+}
+
+function folderMenu(folder: AccountFolder, index: number, total: number) {
+  const snap = snapshot;
+  if (!snap) return;
+  const count = snap.accounts.filter((a) => a.folderId === folder.id).length;
+  actionMenu(folder.name, [
+    {
+      label: t("renameFolder"),
+      run: () =>
+        nameModal(t("renameFolder"), t("folderName"), folder.name, async (name) => {
+          await invoke("rename_folder", { folderId: folder.id, name });
+          toast(t("folderRenamed", { name }));
+        }),
+    },
+    {
+      label: t("moveEarlier"),
+      disabled: index <= 0,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_folder", { folderId: folder.id, toIndex: index - 1 })),
+    },
+    {
+      label: t("moveLater"),
+      disabled: index >= total - 1,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_folder", { folderId: folder.id, toIndex: index + 1 })),
+    },
+    {
+      label: t("deleteFolder"),
+      danger: true,
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        showModal({
+          title: t("deleteFolderTitle", { name: folder.name }),
+          bodyHtml: `<p>${escapeHtml(t("deleteFolderBody", { n: count }))}</p>`,
+          okLabel: t("delete"),
+          onOk: async () => {
+            const ok = await organizeAction(
+              before,
+              t("folderDeleted", { name: folder.name }),
+              () => invoke("delete_folder", { folderId: folder.id }),
+            );
+            if (!ok) throw t("somethingWrong");
+          },
+        });
+      },
+    },
+  ]);
+}
+
+function projectMenu(project: Project, index: number, total: number) {
+  actionMenu(project.name, [
+    { label: t("saveCurrentChat"), run: () => saveCurrentChatModal(project) },
+    { label: t("addSideChat"), run: () => sideChatModal(project, null) },
+    {
+      label: t("renameProject"),
+      run: () =>
+        nameModal(t("renameProject"), t("projectName"), project.name, async (name) => {
+          await invoke("rename_project", { projectId: project.id, name });
+          toast(t("projectRenamed", { name }));
+        }),
+    },
+    {
+      label: t("moveEarlier"),
+      disabled: index <= 0,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_project", { projectId: project.id, toIndex: index - 1 })),
+    },
+    {
+      label: t("moveLater"),
+      disabled: index >= total - 1,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_project", { projectId: project.id, toIndex: index + 1 })),
+    },
+    {
+      label: t("deleteProject"),
+      danger: true,
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        showModal({
+          title: t("deleteProjectTitle", { name: project.name }),
+          bodyHtml: `<p>${escapeHtml(t("deleteProjectBody", { n: project.chats.length }))}</p>`,
+          okLabel: t("delete"),
+          onOk: async () => {
+            const ok = await organizeAction(
+              before,
+              t("projectDeleted", { name: project.name }),
+              () => invoke("delete_project", { projectId: project.id }),
+            );
+            if (!ok) throw t("somethingWrong");
+          },
+        });
+      },
+    },
+  ]);
+}
+
+function saveCurrentChatModal(project: Project) {
+  const snap = snapshot;
+  const active = snap?.accounts.find((a) => a.id === snap.activeAccountId);
+  if (!snap || !active || active.sleeping || !active.lastUrl) {
+    toast(t("saveCurrentNoAccount"));
+    return;
+  }
+  showModal({
+    title: t("saveCurrentChatTitle", { name: project.name }),
+    bodyHtml: `<p>${escapeHtml(t("saveCurrentChatBody", { account: active.name }))}</p>`,
+    input: { value: "", placeholder: t("sideChatTitlePlaceholder") },
+    okLabel: t("save"),
+    onOk: async (value) => {
+      if (!value.trim()) throw t("sideChatTitleRequired");
+      await invoke("save_current_chat", {
+        projectId: project.id,
+        title: value.trim(),
+      });
+      toast(t("sideChatSaved", { title: value.trim() }));
+    },
+  });
+}
+
+/** Add (chat=null) or edit one saved side chat. The link rule is
+ *  checked here for a fast honest error and again in the backend. */
+function sideChatModal(project: Project, chat: SavedChat | null) {
+  const snap = snapshot;
+  if (!snap) return;
+  const options = snap.accounts
+    .map(
+      (a) =>
+        `<option value="${escapeHtml(a.id)}" ${chat?.accountId === a.id ? "selected" : ""}>${escapeHtml(a.name)}</option>`,
+    )
+    .join("");
+  showModal({
+    title: chat ? t("editSideChat") : t("addSideChat"),
+    bodyHtml: `
+      <label class="field-label" for="org-chat-title">${escapeHtml(t("sideChatTitle"))}</label>
+      <input id="org-chat-title" type="text" value="${escapeHtml(chat?.title ?? "")}" placeholder="${escapeHtml(t("sideChatTitlePlaceholder"))}" autocomplete="off">
+      <label class="field-label" for="org-chat-url">${escapeHtml(t("sideChatLink"))}</label>
+      <input id="org-chat-url" type="text" value="${escapeHtml(chat?.url ?? "")}" placeholder="${escapeHtml(t("sideChatLinkPlaceholder"))}" autocomplete="off" spellcheck="false">
+      <label class="field-label" for="org-chat-account">${escapeHtml(t("sideChatAccount"))}</label>
+      <select id="org-chat-account">${options}</select>`,
+    okLabel: t("save"),
+    onOk: async () => {
+      const title = $<HTMLInputElement>("org-chat-title").value.trim();
+      const url = $<HTMLInputElement>("org-chat-url").value.trim();
+      const accountId = $<HTMLSelectElement>("org-chat-account").value;
+      if (!title) throw t("sideChatTitleRequired");
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw t("sideChatLinkInvalid");
+      }
+      if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "muse.ai") {
+        throw t("sideChatLinkInvalid");
+      }
+      if (!accountId) throw t("sideChatAccountRequired");
+      if (chat) {
+        await invoke("update_saved_chat", {
+          projectId: project.id, chatId: chat.id, title, url, accountId,
+        });
+        toast(t("sideChatUpdated", { title }));
+      } else {
+        await invoke("add_saved_chat", {
+          projectId: project.id, title, url, accountId,
+        });
+        toast(t("sideChatSaved", { title }));
+      }
+    },
+  });
+}
+
+function chatMenu(project: Project, chat: SavedChat, index: number) {
+  const snap = snapshot;
+  if (!snap) return;
+  const items: MenuItem[] = [
+    { label: t("editSideChat"), run: () => sideChatModal(project, chat) },
+    {
+      label: t("moveEarlier"),
+      disabled: index <= 0,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_saved_chat", {
+          fromProjectId: project.id, chatId: chat.id,
+          toProjectId: project.id, toIndex: index - 1,
+        })),
+    },
+    {
+      label: t("moveLater"),
+      disabled: index >= project.chats.length - 1,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_saved_chat", {
+          fromProjectId: project.id, chatId: chat.id,
+          toProjectId: project.id, toIndex: index + 1,
+        })),
+    },
+  ];
+  if (projectsOf(snap).length > 1) {
+    items.push({
+      label: t("moveSideChatToProject"),
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        actionMenu(
+          t("moveSideChatTitle", { title: chat.title }),
+          projectsOf(snap)
+            .filter((p) => p.id !== project.id)
+            .map((target) => ({
+              label: target.name,
+              run: () => void organizeAction(
+                before,
+                t("sideChatMoved", { title: chat.title, project: target.name }),
+                () => invoke("move_saved_chat", {
+                  fromProjectId: project.id, chatId: chat.id,
+                  toProjectId: target.id, toIndex: target.chats.length,
+                }),
+              ),
+            })),
+        );
+      },
+    });
+  }
+  items.push({
+    label: t("deleteSideChat"),
+    danger: true,
+    run: () => {
+      const before = snapshot ? captureOrganize(snapshot) : null;
+      showModal({
+        title: t("deleteSideChatTitle", { title: chat.title }),
+        bodyHtml: `<p>${escapeHtml(t("deleteSideChatBody"))}</p>`,
+        okLabel: t("delete"),
+        onOk: async () => {
+          const ok = await organizeAction(
+            before,
+            t("sideChatDeleted", { title: chat.title }),
+            () => invoke("delete_saved_chat", {
+              projectId: project.id, chatId: chat.id,
+            }),
+          );
+          if (!ok) throw t("somethingWrong");
+        },
+      });
+    },
+  });
+  actionMenu(chat.title, items);
+}
+
+async function openSavedChat(project: Project, chat: SavedChat) {
+  const snap = snapshot;
+  if (!snap) return;
+  const account = snap.accounts.find((a) => a.id === chat.accountId);
+  if (!account) {
+    // Honest dead end with the two real choices: fix or delete.
+    showModal({
+      title: t("sideChatMissingTitle"),
+      bodyHtml: `<p>${escapeHtml(t("sideChatMissingBody", { title: chat.title }))}</p>`,
+      okLabel: t("editSideChat"),
+      extraLabel: t("deleteSideChat"),
+      onOk: () => sideChatModal(project, chat),
+      onExtra: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        void organizeAction(
+          before,
+          t("sideChatDeleted", { title: chat.title }),
+          () => invoke("delete_saved_chat", {
+            projectId: project.id, chatId: chat.id,
+          }),
+        );
+      },
+    });
+    return;
+  }
+  closeDrawer();
+  await organizeAction(null, null, () =>
+    invoke("open_saved_chat", { projectId: project.id, chatId: chat.id }));
+}
+
+function moveAccountMenu(account: Account) {
+  const snap = snapshot;
+  if (!snap) return;
+  const before = captureOrganize(snap);
+  const items: MenuItem[] = [
+    {
+      label: `${t("noFolder")}${!account.folderId ? ` ✓ ${t("currentMark")}` : ""}`,
+      disabled: !account.folderId,
+      run: () => void organizeAction(
+        before,
+        t("accountMovedNoFolder", { name: account.name }),
+        () => invoke("move_account_to_folder", {
+          accountId: account.id, folderId: null,
+        }),
+      ),
+    },
+    ...foldersOf(snap).map((folder) => ({
+      label: `${folder.name}${account.folderId === folder.id ? ` ✓ ${t("currentMark")}` : ""}`,
+      disabled: account.folderId === folder.id,
+      run: () => void organizeAction(
+        before,
+        t("accountMovedToFolder", { name: account.name, folder: folder.name }),
+        () => invoke("move_account_to_folder", {
+          accountId: account.id, folderId: folder.id,
+        }),
+      ),
+    })),
+  ];
+  actionMenu(t("moveAccountToFolderTitle", { name: account.name }), items);
+}
+
+async function dropAccountOnFolder(accountId: string, folderId: string | null) {
+  const snap = snapshot;
+  if (!snap) return;
+  const account = snap.accounts.find((a) => a.id === accountId);
+  if (!account || (account.folderId ?? null) === folderId) return;
+  const before = captureOrganize(snap);
+  const folder = folderId ? foldersOf(snap).find((f) => f.id === folderId) : null;
+  await organizeAction(
+    before,
+    folder
+      ? t("accountMovedToFolder", { name: account.name, folder: folder.name })
+      : t("accountMovedNoFolder", { name: account.name }),
+    () => invoke("move_account_to_folder", { accountId, folderId }),
+  );
+}
+
+/** Pointer drag source/target wiring shared by org rows.
+ *  HTML5 drag-and-drop proved unreliable in the Linux webview
+ *  (drag ghost shows, drop never fires), so dragging is plain
+ *  pointer tracking: press, move past a threshold, release over
+ *  a highlighted target. Mouse/pen only — touch keeps native
+ *  list scrolling, and the menu paths remain the accessible
+ *  equivalent of every drag. */
+interface DropTarget {
+  accepts: (payload: NonNullable<typeof dragPayload>) => boolean;
+  onDrop: (payload: NonNullable<typeof dragPayload>) => void;
+}
+const dropTargets = new Map<HTMLElement, DropTarget>();
+let suppressNextClick = false;
+
+function wireDragSource(li: HTMLLIElement, payload: NonNullable<typeof dragPayload>) {
+  li.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch" || event.button !== 0) return;
+    if ((event.target as HTMLElement).closest("button")) return;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let dragging = false;
+    let hovered: HTMLElement | null = null;
+    const onMove = (move: PointerEvent) => {
+      if (!dragging) {
+        if (Math.hypot(move.clientX - startX, move.clientY - startY) < 7) return;
+        dragging = true;
+        dragPayload = payload;
+        li.classList.add("dragging");
+      }
+      const under = document
+        .elementFromPoint(move.clientX, move.clientY)
+        ?.closest<HTMLElement>("li");
+      const target = under && under !== li ? dropTargets.get(under) : undefined;
+      const next = target && dragPayload && target.accepts(dragPayload)
+        ? under
+        : null;
+      if (hovered && hovered !== next) hovered.classList.remove("drop-target");
+      hovered = next ?? null;
+      hovered?.classList.add("drop-target");
+    };
+    const onUp = () => {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", onUp);
+      li.classList.remove("dragging");
+      if (!dragging) return;
+      suppressNextClick = true;
+      window.setTimeout(() => { suppressNextClick = false; }, 250);
+      const targetEl = hovered;
+      hovered?.classList.remove("drop-target");
+      const dropped = dragPayload;
+      dragPayload = null;
+      if (targetEl && dropped) {
+        dropTargets.get(targetEl)?.onDrop(dropped);
+      }
+      if (snapshot) renderAccountHub(snapshot);
+    };
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onUp);
+  });
+  // A drag release must not also click the row underneath.
+  li.addEventListener("click", (event) => {
+    if (suppressNextClick) {
+      event.stopPropagation();
+      event.preventDefault();
+    }
+  }, true);
+}
+
+function wireDropTarget(
+  li: HTMLLIElement,
+  accepts: DropTarget["accepts"],
+  onDrop: DropTarget["onDrop"],
+) {
+  // Rows are rebuilt on render; prune dead targets so the map
+  // cannot grow without bound.
+  if (dropTargets.size > 400) {
+    for (const el of [...dropTargets.keys()]) {
+      if (!el.isConnected) dropTargets.delete(el);
+    }
+  }
+  dropTargets.set(li, { accepts, onDrop });
+}
+
+function orgRowKeys(li: HTMLLIElement, index: number, activate: () => void) {
+  li.tabIndex = 0;
+  li.addEventListener("keydown", (event) => {
+    if (event.target !== li) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      activate();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      focusOrgRow(index + (event.key === "ArrowDown" ? 1 : -1));
+    }
+  });
+}
+
+function buildFolderRow(
+  row: Extract<OrgRow, { kind: "folder" }>,
+  index: number,
+): HTMLLIElement {
+  const snap = snapshot as Snapshot;
+  const { folder, count, agg } = row;
+  const folderIndex = foldersOf(snap).findIndex((f) => f.id === folder.id);
+  const li = document.createElement("li");
+  li.className = "org-head";
+  li.dataset.index = String(index);
+  const statusText = agg ? agentStatusLabel(agg) : t("folderAccounts", { n: count });
+  li.setAttribute("aria-label", t("folderStatus", {
+    name: folder.name, count: t("folderAccounts", { n: count }), status: statusText,
+  }));
+  li.innerHTML = `
+    <button class="org-chevron" type="button" aria-expanded="${!folder.collapsed}"
+      aria-label="${escapeHtml(folder.collapsed ? t("expandFolder", { name: folder.name }) : t("collapseFolder", { name: folder.name }))}"
+      title="${escapeHtml(folder.collapsed ? t("expandFolder", { name: folder.name }) : t("collapseFolder", { name: folder.name }))}">${folder.collapsed ? "›" : "⌄"}</button>
+    <span class="org-icon" aria-hidden="true">📁</span>
+    <span class="org-name">${escapeHtml(folder.name)}</span>
+    ${agg ? `<span class="radar-dot org-radar radar-${agg}" title="${escapeHtml(agentStatusLabel(agg))}" aria-hidden="true"></span>` : ""}
+    <span class="org-count" aria-hidden="true">${count}</span>
+    <button class="account-menu-btn" type="button" aria-haspopup="dialog"
+      aria-label="${escapeHtml(t("folderMenu"))}" title="${escapeHtml(t("folderMenu"))}" ${organizeBusy ? "disabled" : ""}>…</button>`;
+  const toggle = () => void organizeAction(null, null, () =>
+    invoke("set_folder_collapsed", { folderId: folder.id, collapsed: !folder.collapsed }));
+  li.querySelector(".org-chevron")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggle();
+  });
+  li.querySelector(".account-menu-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    folderMenu(folder, folderIndex, foldersOf(snap).length);
+  });
+  li.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    toggle();
+  });
+  orgRowKeys(li, index, toggle);
+  wireDragSource(li, { type: "folder", id: folder.id });
+  wireDropTarget(
+    li,
+    (p) => p.type === "account" || (p.type === "folder" && p.id !== folder.id),
+    (p) => {
+      if (p.type === "account") void dropAccountOnFolder(p.id, folder.id);
+      else void organizeAction(null, null, () =>
+        invoke("move_folder", { folderId: p.id, toIndex: folderIndex }));
+    },
+  );
+  return li;
+}
+
+function buildProjectRow(project: Project, index: number): HTMLLIElement {
+  const snap = snapshot as Snapshot;
+  const projectIndex = projectsOf(snap).findIndex((p) => p.id === project.id);
+  const li = document.createElement("li");
+  li.className = "org-head";
+  li.dataset.index = String(index);
+  li.setAttribute("aria-label",
+    `${project.name} — ${t("projectChats", { n: project.chats.length })}`);
+  li.innerHTML = `
+    <button class="org-chevron" type="button" aria-expanded="${!project.collapsed}"
+      aria-label="${escapeHtml(project.collapsed ? t("expandProject", { name: project.name }) : t("collapseProject", { name: project.name }))}"
+      title="${escapeHtml(project.collapsed ? t("expandProject", { name: project.name }) : t("collapseProject", { name: project.name }))}">${project.collapsed ? "›" : "⌄"}</button>
+    <span class="org-icon" aria-hidden="true">🗂</span>
+    <span class="org-name">${escapeHtml(project.name)}</span>
+    <span class="org-count" aria-hidden="true">${project.chats.length}</span>
+    <button class="account-menu-btn" type="button" aria-haspopup="dialog"
+      aria-label="${escapeHtml(t("projectMenu"))}" title="${escapeHtml(t("projectMenu"))}" ${organizeBusy ? "disabled" : ""}>…</button>`;
+  const toggle = () => void organizeAction(null, null, () =>
+    invoke("set_project_collapsed", { projectId: project.id, collapsed: !project.collapsed }));
+  li.querySelector(".org-chevron")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggle();
+  });
+  li.querySelector(".account-menu-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    projectMenu(project, projectIndex, projectsOf(snap).length);
+  });
+  li.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    toggle();
+  });
+  orgRowKeys(li, index, toggle);
+  wireDragSource(li, { type: "project", id: project.id });
+  wireDropTarget(
+    li,
+    (p) => p.type === "chat" || (p.type === "project" && p.id !== project.id),
+    (p) => {
+      if (p.type === "chat" && p.projectId) {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        void organizeAction(
+          before,
+          t("sideChatMoved", {
+            title: projectsOf(snap).find((x) => x.id === p.projectId)
+              ?.chats.find((c) => c.id === p.id)?.title ?? "",
+            project: project.name,
+          }),
+          () => invoke("move_saved_chat", {
+            fromProjectId: p.projectId, chatId: p.id,
+            toProjectId: project.id, toIndex: project.chats.length,
+          }),
+        );
+      } else {
+        void organizeAction(null, null, () =>
+          invoke("move_project", { projectId: p.id, toIndex: projectIndex }));
+      }
+    },
+  );
+  return li;
+}
+
+function buildChatRow(project: Project, chat: SavedChat, index: number): HTMLLIElement {
+  const snap = snapshot as Snapshot;
+  const account = snap.accounts.find((a) => a.id === chat.accountId);
+  const chatIndex = project.chats.findIndex((c) => c.id === chat.id);
+  const li = document.createElement("li");
+  li.className = `chat-row org-indent${account ? "" : " missing-account"}`;
+  li.dataset.index = String(index);
+  const accountLabel = account ? account.name : t("sideChatMissingAccount");
+  li.setAttribute("aria-label", t("openSideChat", {
+    title: chat.title, account: accountLabel,
+  }));
+  li.title = `${chat.title} — ${accountLabel}\n${chat.url}`;
+  li.innerHTML = `
+    <span class="org-icon" aria-hidden="true">💬</span>
+    <span class="chat-title">${escapeHtml(chat.title)}</span>
+    <span class="chat-account">${escapeHtml(accountLabel)}</span>
+    <button class="account-menu-btn" type="button" aria-haspopup="dialog"
+      aria-label="${escapeHtml(t("sideChatMenu"))}" title="${escapeHtml(t("sideChatMenu"))}" ${organizeBusy ? "disabled" : ""}>…</button>`;
+  li.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    void openSavedChat(project, chat);
+  });
+  li.querySelector(".account-menu-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    chatMenu(project, chat, chatIndex);
+  });
+  orgRowKeys(li, index, () => void openSavedChat(project, chat));
+  wireDragSource(li, { type: "chat", id: chat.id, projectId: project.id });
+  wireDropTarget(
+    li,
+    (p) => p.type === "chat" && p.id !== chat.id,
+    (p) => {
+      if (!p.projectId) return;
+      const before = snapshot ? captureOrganize(snapshot) : null;
+      void organizeAction(
+        before,
+        p.projectId === project.id ? null : t("sideChatMoved", {
+          title: projectsOf(snap).find((x) => x.id === p.projectId)
+            ?.chats.find((c) => c.id === p.id)?.title ?? "",
+          project: project.name,
+        }),
+        () => invoke("move_saved_chat", {
+          fromProjectId: p.projectId, chatId: p.id,
+          toProjectId: project.id, toIndex: chatIndex,
+        }),
+      );
+    },
+  );
+  return li;
+}
+
+function buildOrgRow(row: OrgRow, index: number): HTMLLIElement {
+  const li = document.createElement("li");
+  li.dataset.index = String(index);
+  switch (row.kind) {
+    case "folder":
+      return buildFolderRow(row, index);
+    case "project":
+      return buildProjectRow(row.project, index);
+    case "chat":
+      return buildChatRow(row.project, row.chat, index);
+    case "account":
+      return buildAccountRow(row.account, index, row.inFolder);
+    case "ungrouped": {
+      li.className = "org-head";
+      li.innerHTML = `<span class="org-icon" aria-hidden="true">👥</span>
+        <span class="org-name">${escapeHtml(t("noFolder"))}</span>`;
+      li.setAttribute("aria-label", t("noFolder"));
+      wireDropTarget(li, (p) => p.type === "account",
+        (p) => void dropAccountOnFolder(p.id, null));
+      return li;
+    }
+    case "projects-head": {
+      li.className = "org-head org-projects-head";
+      li.innerHTML = `<span class="org-icon" aria-hidden="true">🗂</span>
+        <span class="org-name">${escapeHtml(t("projects"))}</span>
+        <button class="org-add-btn" type="button"
+          aria-label="${escapeHtml(t("newProject"))}" title="${escapeHtml(t("newProject"))}" ${organizeBusy ? "disabled" : ""}>+</button>`;
+      li.setAttribute("aria-label", t("projects"));
+      li.querySelector(".org-add-btn")?.addEventListener("click", createProjectModal);
+      return li;
+    }
+    case "empty": {
+      li.className = "org-empty";
+      li.textContent = row.text;
+      if (row.dropFolderId !== undefined) {
+        wireDropTarget(li, (p) => p.type === "account",
+          (p) => void dropAccountOnFolder(p.id, row.dropFolderId ?? null));
+      }
+      return li;
+    }
+  }
+}
+
 
 // ------------------------------------------------- decision inbox
 // Lists accounts waiting for approval / possibly stuck. Tapping
@@ -2693,6 +3644,7 @@ function renderAccountSheet() {
   );
   const sig = JSON.stringify([
     uiLanguage(), account.id, account.name, account.sleeping,
+    account.folderId ?? "", foldersOf(snap).map((f) => [f.id, f.name]),
     account.sessionStatus, account.lastActiveAt, account.email,
     pinned, info?.kind ?? "",
     approve.enabled, approve.warned,
@@ -2731,11 +3683,13 @@ function renderAccountSheet() {
       ${detailRow(t("lastActiveLabel"), lastActive)}
       ${detailRow(t("accountEmail"), account.email ?? "—")}
       ${detailRow(t("pinnedLabel"), pinned ? t("filterPinned") : "—")}
+      ${detailRow(t("folderLabel"), folderNameOf(snap, account) ?? t("noFolder"))}
     </div>
     <div class="sheet-group">
       ${actionRow("open", t("openAccount"), "sheet-action-primary")}
       ${actionRow("pin", pinned ? t("unpinAccount") : t("pinAccount"))}
       ${actionRow("sleep", account.sleeping ? t("wakeAccount") : t("sleepAccount"))}
+      ${actionRow("move-folder", t("moveToFolder"))}
     </div>
     <div class="sheet-group">
       ${detailRow(t("autoApprove"), approve.enabled ? t("autoApproveOn") : t("autoApproveOff"))}
@@ -2770,26 +3724,51 @@ function renderAccountSheet() {
     void switchToAccount(target);
   });
   on("pin", () => void setPinned(fresh(), !isPinned(fresh())));
+  on("move-folder", () => {
+    const target = fresh();
+    closeAccountSheet();
+    moveAccountMenu(target);
+  });
   on("sleep", () => void toggleAccountSleeping(fresh()));
   on("auto-approve", () => {
     const target = fresh();
     void setAutoApprove(target, !autoApproveOf(target).enabled);
   });
   on("auto-approve-log-clear", () => {
-    void (async () => {
-      await invoke("clear_auto_approve_log", { accountId: account.id });
-      toast(t("autoApproveLogCleared"));
-    })();
+    closeAccountSheet();
+    showModal({
+      title: t("autoApproveLogClearTitle"),
+      bodyHtml: `<p>${escapeHtml(t("autoApproveLogClearBody"))}</p>`,
+      okLabel: t("autoApproveLogClear"),
+      onOk: async () => {
+        await invoke("clear_auto_approve_log", { accountId: account.id });
+        toast(t("autoApproveLogCleared"));
+      },
+    });
   });
   $("sheet-body")
     .querySelectorAll<HTMLButtonElement>("[data-untrust-kind]")
     .forEach((button) => {
       button.addEventListener("click", () => {
-        void invoke("untrust_auto_approve", {
-          accountId: account.id,
-          kind: button.dataset.untrustKind,
-          value: button.dataset.untrustValue,
-        });
+        const kind = button.dataset.untrustKind ?? "";
+        const value = button.dataset.untrustValue ?? "";
+        button.disabled = true;
+        void (async () => {
+          try {
+            await invoke("untrust_auto_approve", {
+              accountId: account.id, kind, value,
+            });
+            toastUndo(t("trustRemoved", { value }), async () => {
+              await invoke("trust_auto_approve", {
+                accountId: account.id, kind, value,
+              });
+              toast(t("undone"));
+            });
+          } catch (error) {
+            button.disabled = false;
+            fail(error);
+          }
+        })();
       });
     });
   on("email", () => {
@@ -2865,6 +3844,8 @@ function wireAccountHub() {
     $("account-viewport").scrollTop = 0;
     if (snapshot) renderAccountHub(snapshot);
   });
+  $("add-folder").addEventListener("click", createFolderModal);
+  $("add-project").addEventListener("click", createProjectModal);
   $("bulk-sleep").addEventListener("click", () => void bulkSetSleeping(true));
   $("bulk-wake").addEventListener("click", () => void bulkSetSleeping(false));
   $("sleep-idle").addEventListener("click", () => void sleepIdleAccounts());
@@ -3728,9 +4709,22 @@ function renderMediaPermissions(snap: Snapshot) {
     button.onclick = async () => {
       const [accountId, host, kind] = (button.dataset.revoke ?? "").split("|");
       button.disabled = true;
+      const previous = snapshot?.mediaPermissions.find(
+        (perm) => perm.accountId === accountId && perm.host === host && perm.kind === kind,
+      );
       try {
         render(await invoke<Snapshot>("revoke_media_permission", { accountId, host, kind }));
-        toast(t("permissionRevoked"));
+        if (previous) {
+          toastUndo(t("permissionRevoked"), async () => {
+            render(await invoke<Snapshot>("set_media_permission", {
+              accountId, host, kind,
+              decision: previous.decision === "allow" ? "always" : "block",
+            }));
+            toast(t("undone"));
+          });
+        } else {
+          toast(t("permissionRevoked"));
+        }
       } catch {
         button.disabled = false;
         toast(t("revokeFailed"));

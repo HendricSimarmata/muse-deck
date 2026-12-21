@@ -32,7 +32,10 @@ data class Account(
      * bawaan; data lama tanpa field ini = mati, daftar percaya
      * kosong (lihat AutoApprove.kt).
      */
-    var autoApprove: AutoApproveConfig = AutoApproveConfig()
+    var autoApprove: AutoApproveConfig = AutoApproveConfig(),
+    /** Folder pengelompok akun; null = tanpa folder. Hapus
+     *  folder mengosongkan ini, akunnya tidak ikut terhapus. */
+    var folderId: String? = null
 )
 
 /** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
@@ -97,7 +100,8 @@ class Store(context: Context) {
                             trustedChats = jsonStringList(
                                 o.optJSONArray("trustedChats")
                             )
-                        ).sanitized()
+                        ).sanitized(),
+                        o.optString("folderId", "").ifBlank { null }
                     )
                 )
             }
@@ -134,6 +138,7 @@ class Store(context: Context) {
                         "trustedChats",
                         JSONArray(a.autoApprove.trustedChats)
                     )
+                    .put("folderId", a.folderId ?: "")
             )
         }
         prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
@@ -629,6 +634,114 @@ class Store(context: Context) {
         return generator.generateKey()
     }
 
+    // ---------- folder + project (organize) ----------
+    // Hanya metadata tampilan (nama, lipat, judul/link chat,
+    // akun terkait) — tanpa rahasia. Validasi/sanitasi aturan
+    // ada di Organize.kt dan dijalankan saat muat di UI.
+
+    fun loadFolders(): MutableList<AccountFolder> {
+        val raw = prefs.getString(KEY_FOLDERS, null)
+            ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            val result = mutableListOf<AccountFolder>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                if (id.isBlank()) continue
+                result.add(
+                    AccountFolder(
+                        id,
+                        o.optString("name", ""),
+                        o.optBoolean("collapsed", false)
+                    )
+                )
+            }
+            result
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveFolders(folders: List<AccountFolder>) {
+        val arr = JSONArray()
+        for (f in folders) {
+            arr.put(
+                JSONObject()
+                    .put("id", f.id)
+                    .put("name", f.name)
+                    .put("collapsed", f.collapsed)
+            )
+        }
+        prefs.edit().putString(KEY_FOLDERS, arr.toString()).commit()
+    }
+
+    fun loadProjects(): MutableList<Project> {
+        val raw = prefs.getString(KEY_PROJECTS, null)
+            ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            val result = mutableListOf<Project>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                if (id.isBlank()) continue
+                val chats = mutableListOf<SavedChat>()
+                val chatArr = o.optJSONArray("chats")
+                if (chatArr != null) {
+                    for (j in 0 until chatArr.length()) {
+                        val c = chatArr.optJSONObject(j) ?: continue
+                        val chatId = c.optString("id", "")
+                        if (chatId.isBlank()) continue
+                        chats.add(
+                            SavedChat(
+                                chatId,
+                                c.optString("title", ""),
+                                c.optString("url", ""),
+                                c.optString("accountId", "")
+                            )
+                        )
+                    }
+                }
+                result.add(
+                    Project(
+                        id,
+                        o.optString("name", ""),
+                        o.optBoolean("collapsed", false),
+                        chats
+                    )
+                )
+            }
+            result
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveProjects(projects: List<Project>) {
+        val arr = JSONArray()
+        for (project in projects) {
+            val chats = JSONArray()
+            for (chat in project.chats) {
+                chats.put(
+                    JSONObject()
+                        .put("id", chat.id)
+                        .put("title", chat.title)
+                        .put("url", chat.url)
+                        .put("accountId", chat.accountId)
+                )
+            }
+            arr.put(
+                JSONObject()
+                    .put("id", project.id)
+                    .put("name", project.name)
+                    .put("collapsed", project.collapsed)
+                    .put("chats", chats)
+            )
+        }
+        prefs.edit().putString(KEY_PROJECTS, arr.toString()).commit()
+    }
+
     companion object {
         private const val KEY_ALIAS = "musedeck-conf-key"
         private const val KEY_ACCOUNTS = "accounts"
@@ -657,5 +770,7 @@ class Store(context: Context) {
         private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
         private const val KEY_AUTO_APPROVE_LOG = "autoApproveLog"
+        private const val KEY_FOLDERS = "accountFolders"
+        private const val KEY_PROJECTS = "projects"
     }
 }

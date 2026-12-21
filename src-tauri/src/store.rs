@@ -25,6 +25,7 @@
 use crate::autoapprove::{AutoApproveConfig, LogEntry as AutoApproveLogEntry};
 use crate::isolation::IsolationSettings;
 use crate::media::MediaPermission;
+use crate::organize::{AccountFolder, Project};
 use crate::route::RoutePref;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,11 @@ pub struct Account {
     /// empty trust lists (see `autoapprove.rs`).
     #[serde(default)]
     pub auto_approve: AutoApproveConfig,
+    /// Folder this account is grouped under, or None for the
+    /// ungrouped list. Deleting the folder clears this; the
+    /// account itself is never deleted with its folder.
+    #[serde(default)]
+    pub folder_id: Option<String>,
 }
 
 /// Metadata for an optional alternative-route profile (VLESS/VMess
@@ -215,6 +221,13 @@ pub struct State {
     /// asked to be able to review; it never leaves the device.
     #[serde(default)]
     pub auto_approve_log: Vec<AutoApproveLogEntry>,
+    /// Account folders (sidebar groups), in display order.
+    /// Absent in older state files: no folders.
+    #[serde(default)]
+    pub folders: Vec<AccountFolder>,
+    /// Projects with saved side chats, in display order.
+    #[serde(default)]
+    pub projects: Vec<Project>,
 }
 
 /// One activity-log entry. `ts` is unix seconds; `account_id` is
@@ -254,6 +267,40 @@ impl State {
         };
         account.pinned = pinned;
         Ok(())
+    }
+
+    /// Repair folder/project data + references (load, backup,
+    /// undo-restore). See organize::sanitize.
+    pub fn sanitize_organize(&mut self) {
+        let account_ids: std::collections::HashSet<String> =
+            self.accounts.iter().map(|a| a.id.clone()).collect();
+        let mut membership: Vec<(String, Option<String>)> = self
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.folder_id.clone()))
+            .collect();
+        crate::organize::sanitize(
+            &mut self.folders,
+            &mut self.projects,
+            &account_ids,
+            &mut membership,
+        );
+        for (account, (_, folder_id)) in self.accounts.iter_mut().zip(membership) {
+            account.folder_id = folder_id;
+        }
+    }
+
+    /// An account is gone: clear every organize reference to it.
+    /// Saved chats stay (marked account-gone) so the user can fix
+    /// or delete them; nothing keeps pointing at a dead id.
+    pub fn forget_account_references(&mut self, account_id: &str) {
+        for project in &mut self.projects {
+            for chat in &mut project.chats {
+                if chat.account_id == account_id {
+                    chat.account_id = String::new();
+                }
+            }
+        }
     }
 
     /// Append one event, dropping the oldest beyond the cap.
@@ -349,6 +396,8 @@ impl Default for State {
             sidebar_open: true,
             activity: Vec::new(),
             auto_approve_log: Vec::new(),
+            folders: Vec::new(),
+            projects: Vec::new(),
         }
     }
 }
@@ -1210,6 +1259,7 @@ mod tests {
             sleeping: false,
             pinned: false,
             auto_approve: AutoApproveConfig::default(),
+            folder_id: None,
         });
         state.route = RoutePref::Vpn;
         let text = serde_json::to_string(&state).unwrap();
@@ -1230,6 +1280,7 @@ mod tests {
             sleeping: false,
             pinned: false,
             auto_approve: AutoApproveConfig::default(),
+            folder_id: None,
         }
     }
 

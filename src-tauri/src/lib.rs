@@ -14,6 +14,7 @@ mod leak;
 mod lock;
 mod media;
 mod memory;
+mod organize;
 mod radar;
 mod route;
 mod sshroute;
@@ -261,6 +262,10 @@ struct Snapshot {
     activity: Vec<store::ActivityEntry>,
     /// Auto-approve cards waiting for a trust decision, oldest
     /// first. Empty unless an account has auto-approve on.
+    /// Account folders + projects with saved side chats, in
+    /// display order (see organize.rs).
+    folders: Vec<organize::AccountFolder>,
+    projects: Vec<organize::Project>,
     pending_auto_approve: Vec<autoapprove::PendingCard>,
     /// Auto-approve click log, oldest first, capped at 200.
     auto_approve_log: Vec<autoapprove::LogEntry>,
@@ -360,6 +365,7 @@ fn sanitize_loaded_state(state: &mut store::State) {
     state
         .auto_approve_log
         .retain(|entry| account_ids.contains(&entry.account_id));
+    state.sanitize_organize();
 }
 
 fn current_effective(store: &Store) -> isolation::EffectiveIsolation {
@@ -811,6 +817,8 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         notification_sound: store.state.notification_sound,
         sidebar_open: store.state.sidebar_open,
         activity: store.state.activity.clone(),
+        folders: store.state.folders.clone(),
+        projects: store.state.projects.clone(),
         pending_auto_approve,
         auto_approve_log: store.state.auto_approve_log.clone(),
     }
@@ -2417,6 +2425,7 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
             sleeping: false,
             pinned: false,
             auto_approve: autoapprove::AutoApproveConfig::default(),
+            folder_id: None,
         };
         store.state.accounts.push(account.clone());
         store.state.active_account_id = Some(account.id.clone());
@@ -2682,6 +2691,7 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             .state
             .auto_approve_log
             .retain(|entry| entry.account_id != account_id);
+        store.state.forget_account_references(&account_id);
         let _ = store.vault_remove(&cookie::vault_key(&account_id));
         let was_active = store.state.active_account_id.as_deref() == Some(account_id.as_str());
         if was_active {
@@ -2753,6 +2763,509 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
     }
     emit_state(&app);
     Ok(snapshot(&app))
+}
+
+// ------------------------------------------------------ organize
+// Folders group accounts; projects hold saved side chats. Every
+// command validates in organize.rs, persists, and returns the
+// fresh snapshot. Undo is restore_organize with the previous
+// state the shell kept — validated like a backup, never trusted.
+
+fn organize_save(app: &AppHandle) -> Result<Snapshot, String> {
+    emit_state(app);
+    Ok(snapshot(app))
+}
+
+#[tauri::command]
+async fn create_folder(app: AppHandle, name: String) -> Result<Snapshot, String> {
+    let name = organize::clean_name(&name)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if store.state.folders.len() >= organize::MAX_FOLDERS {
+            return Err("That is the maximum number of folders.".to_string());
+        }
+        store.state.folders.push(organize::AccountFolder {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            collapsed: false,
+        });
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn rename_folder(
+    app: AppHandle,
+    folder_id: String,
+    name: String,
+) -> Result<Snapshot, String> {
+    let name = organize::clean_name(&name)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(folder) = store.state.folders.iter_mut().find(|f| f.id == folder_id) else {
+            return Err("That folder no longer exists.".to_string());
+        };
+        folder.name = name;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+/// Deleting a folder never deletes its accounts: they return to
+/// the ungrouped list. The shell confirms first and offers Undo.
+#[tauri::command]
+async fn delete_folder(app: AppHandle, folder_id: String) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(index) = store.state.folders.iter().position(|f| f.id == folder_id) else {
+            return Err("That folder no longer exists.".to_string());
+        };
+        store.state.folders.remove(index);
+        for account in &mut store.state.accounts {
+            if account.folder_id.as_deref() == Some(folder_id.as_str()) {
+                account.folder_id = None;
+            }
+        }
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn set_folder_collapsed(
+    app: AppHandle,
+    folder_id: String,
+    collapsed: bool,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(folder) = store.state.folders.iter_mut().find(|f| f.id == folder_id) else {
+            return Err("That folder no longer exists.".to_string());
+        };
+        folder.collapsed = collapsed;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn move_folder(
+    app: AppHandle,
+    folder_id: String,
+    to_index: usize,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(from) = store.state.folders.iter().position(|f| f.id == folder_id) else {
+            return Err("That folder no longer exists.".to_string());
+        };
+        organize::reorder(&mut store.state.folders, from, to_index)?;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn move_account_to_folder(
+    app: AppHandle,
+    account_id: String,
+    folder_id: Option<String>,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if let Some(id) = &folder_id {
+            if !store.state.folders.iter().any(|f| &f.id == id) {
+                return Err("That folder no longer exists.".to_string());
+            }
+        }
+        let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return Err("That account no longer exists.".to_string());
+        };
+        account.folder_id = folder_id;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn create_project(app: AppHandle, name: String) -> Result<Snapshot, String> {
+    let name = organize::clean_name(&name)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if store.state.projects.len() >= organize::MAX_PROJECTS {
+            return Err("That is the maximum number of projects.".to_string());
+        }
+        store.state.projects.push(organize::Project {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            collapsed: false,
+            chats: Vec::new(),
+        });
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn rename_project(
+    app: AppHandle,
+    project_id: String,
+    name: String,
+) -> Result<Snapshot, String> {
+    let name = organize::clean_name(&name)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        project.name = name;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn delete_project(app: AppHandle, project_id: String) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(index) = store.state.projects.iter().position(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        store.state.projects.remove(index);
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn set_project_collapsed(
+    app: AppHandle,
+    project_id: String,
+    collapsed: bool,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        project.collapsed = collapsed;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn move_project(
+    app: AppHandle,
+    project_id: String,
+    to_index: usize,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(from) = store.state.projects.iter().position(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        organize::reorder(&mut store.state.projects, from, to_index)?;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+fn check_chat_account(store: &Store, account_id: &str) -> Result<(), String> {
+    if account_id.is_empty() || !store.state.accounts.iter().any(|a| a.id == account_id) {
+        return Err("Choose an account that still exists for this side chat.".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn add_saved_chat(
+    app: AppHandle,
+    project_id: String,
+    title: String,
+    url: String,
+    account_id: String,
+) -> Result<Snapshot, String> {
+    let title = organize::clean_title(&title)?;
+    let url = organize::validate_muse_url(&url)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        check_chat_account(&store, &account_id)?;
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        if project.chats.len() >= organize::MAX_CHATS_PER_PROJECT {
+            return Err("That project is full.".to_string());
+        }
+        project.chats.push(organize::SavedChat {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            url,
+            account_id,
+        });
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+/// Save the active account's current page as a side chat. The
+/// link is the account's last muse.ai page (the same value the
+/// app reopens on wake); a sign-in page or a never-opened account
+/// is an honest error, not a saved login link.
+#[tauri::command]
+async fn save_current_chat(
+    app: AppHandle,
+    project_id: String,
+    title: String,
+) -> Result<Snapshot, String> {
+    let title = organize::clean_title(&title)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(active_id) = store.state.active_account_id.clone() else {
+            return Err("Open an account first, then save its chat.".to_string());
+        };
+        let Some(account) = store.state.accounts.iter().find(|a| a.id == active_id) else {
+            return Err("Open an account first, then save its chat.".to_string());
+        };
+        if account.sleeping {
+            return Err(
+                "The active account is sleeping. Wake it and open the chat first.".to_string(),
+            );
+        }
+        let Some(last_url) = account.last_url.clone() else {
+            return Err(
+                "This account has not opened a Muse page yet. Open the chat first.".to_string(),
+            );
+        };
+        if looks_like_sign_in_url(&last_url) {
+            return Err(
+                "This account is on a sign-in page. Sign in and open the chat first.".to_string(),
+            );
+        }
+        let url = organize::validate_muse_url(&last_url).map_err(|_| {
+            "The current page is not a muse.ai chat page, so it cannot be saved.".to_string()
+        })?;
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        if project.chats.len() >= organize::MAX_CHATS_PER_PROJECT {
+            return Err("That project is full.".to_string());
+        }
+        project.chats.push(organize::SavedChat {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            url,
+            account_id: active_id,
+        });
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn update_saved_chat(
+    app: AppHandle,
+    project_id: String,
+    chat_id: String,
+    title: String,
+    url: String,
+    account_id: String,
+) -> Result<Snapshot, String> {
+    let title = organize::clean_title(&title)?;
+    let url = organize::validate_muse_url(&url)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        check_chat_account(&store, &account_id)?;
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        let Some(chat) = project.chats.iter_mut().find(|c| c.id == chat_id) else {
+            return Err("That saved chat no longer exists.".to_string());
+        };
+        chat.title = title;
+        chat.url = url;
+        chat.account_id = account_id;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn delete_saved_chat(
+    app: AppHandle,
+    project_id: String,
+    chat_id: String,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        let Some(index) = project.chats.iter().position(|c| c.id == chat_id) else {
+            return Err("That saved chat no longer exists.".to_string());
+        };
+        project.chats.remove(index);
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+/// Reorder inside one project, or move to another project
+/// (to_index clamped to the target's end).
+#[tauri::command]
+async fn move_saved_chat(
+    app: AppHandle,
+    from_project_id: String,
+    chat_id: String,
+    to_project_id: String,
+    to_index: usize,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if !store.state.projects.iter().any(|p| p.id == to_project_id) {
+            return Err("That project no longer exists.".to_string());
+        }
+        let Some(from_project) = store
+            .state
+            .projects
+            .iter_mut()
+            .find(|p| p.id == from_project_id)
+        else {
+            return Err("That project no longer exists.".to_string());
+        };
+        let Some(from) = from_project.chats.iter().position(|c| c.id == chat_id) else {
+            return Err("That saved chat no longer exists.".to_string());
+        };
+        if from_project_id == to_project_id {
+            organize::reorder(&mut from_project.chats, from, to_index)?;
+        } else {
+            let chat = from_project.chats.remove(from);
+            let target = store
+                .state
+                .projects
+                .iter_mut()
+                .find(|p| p.id == to_project_id)
+                .unwrap();
+            if target.chats.len() >= organize::MAX_CHATS_PER_PROJECT {
+                // Put it back: a failed move must not lose the chat.
+                let source = store
+                    .state
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.id == from_project_id)
+                    .unwrap();
+                source.chats.insert(from, chat);
+                return Err("That project is full.".to_string());
+            }
+            let at = to_index.min(target.chats.len());
+            target.chats.insert(at, chat);
+        }
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+/// Open a saved chat in its linked account: wake/switch to that
+/// account (same fail-closed route + isolation as any switch),
+/// then navigate its own webview. Never the system browser. A
+/// missing account is an honest error; the shell offers fix/delete.
+#[tauri::command]
+async fn open_saved_chat(
+    app: AppHandle,
+    project_id: String,
+    chat_id: String,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    let (account_id, url) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let Some(project) = store.state.projects.iter().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        let Some(chat) = project.chats.iter().find(|c| c.id == chat_id) else {
+            return Err("That saved chat no longer exists.".to_string());
+        };
+        if chat.account_id.is_empty()
+            || !store.state.accounts.iter().any(|a| a.id == chat.account_id)
+        {
+            return Err(
+                "The account for this saved chat no longer exists. Edit it to choose another account, or delete it."
+                    .to_string(),
+            );
+        }
+        // Re-validate at open time: state on disk is not trusted.
+        let url = organize::validate_muse_url(&chat.url)?;
+        (chat.account_id.clone(), url)
+    };
+    switch_account(app.clone(), account_id.clone()).await?;
+    let parsed = Url::parse(&url).map_err(|e| e.to_string())?;
+    match app.get_webview(&account_label(&account_id)) {
+        Some(webview) => {
+            webview
+                .navigate(parsed)
+                .map_err(|e| format!("That chat could not be opened: {e}"))?;
+        }
+        None => {
+            return Err(
+                "That account's page could not be opened yet. Try opening the account first."
+                    .to_string(),
+            );
+        }
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Undo restore: the shell sends back the organize state from
+/// before a delete/move. Validated strictly (like a backup), then
+/// references repaired; account membership only for accounts that
+/// still exist.
+#[tauri::command]
+async fn restore_organize(
+    app: AppHandle,
+    folders: Vec<organize::AccountFolder>,
+    projects: Vec<organize::Project>,
+    account_folders: Vec<(String, Option<String>)>,
+) -> Result<Snapshot, String> {
+    organize::validate_strict(&folders, &projects)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.folders = folders;
+        store.state.projects = projects;
+        for (account_id, folder_id) in &account_folders {
+            if let Some(account) = store
+                .state
+                .accounts
+                .iter_mut()
+                .find(|a| &a.id == account_id)
+            {
+                account.folder_id = folder_id.clone();
+            }
+        }
+        store.state.sanitize_organize();
+        store.save_state()?;
+    }
+    organize_save(&app)
 }
 
 /// Hide account webviews while a shell modal is open (they are native
@@ -3837,6 +4350,7 @@ async fn clear_auto_approve_log(app: AppHandle, account_id: String) -> Result<Sn
             .state
             .auto_approve_log
             .retain(|entry| entry.account_id != account_id);
+        store.state.forget_account_references(&account_id);
         store.save_state()?;
     }
     emit_state(&app);
@@ -4510,6 +5024,7 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
             sleeping: false,
             pinned: false,
             auto_approve: autoapprove::AutoApproveConfig::default(),
+            folder_id: None,
         };
         store.state.active_account_id = Some(account.id.clone());
         store.state.accounts.push(account);
@@ -4873,6 +5388,7 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
                 sleeping: false,
                 pinned: false,
                 auto_approve: autoapprove::AutoApproveConfig::default(),
+                folder_id: None,
             };
             store.state.active_account_id = Some(account.id.clone());
             store.state.accounts.push(account);
@@ -5422,6 +5938,7 @@ pub fn run() {
                     sleeping: false,
                     pinned: false,
                     auto_approve: autoapprove::AutoApproveConfig::default(),
+                    folder_id: None,
                 };
                 store.state.active_account_id = Some(account.id.clone());
                 store.state.accounts.push(account);
@@ -5675,6 +6192,24 @@ pub fn run() {
             set_ui_language,
             set_sidebar_open,
             set_account_pinned,
+            create_folder,
+            rename_folder,
+            delete_folder,
+            set_folder_collapsed,
+            move_folder,
+            move_account_to_folder,
+            create_project,
+            rename_project,
+            delete_project,
+            set_project_collapsed,
+            move_project,
+            add_saved_chat,
+            save_current_chat,
+            update_saved_chat,
+            delete_saved_chat,
+            move_saved_chat,
+            open_saved_chat,
+            restore_organize,
             set_auto_approve,
             trust_auto_approve,
             untrust_auto_approve,

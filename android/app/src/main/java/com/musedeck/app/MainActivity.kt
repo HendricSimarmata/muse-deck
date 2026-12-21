@@ -144,7 +144,74 @@ class MainActivity : AppCompatActivity() {
         }
         store.saveAccounts(snapshot)
     }
+    /** Simpan folder/project + keanggotaan folder akun. */
+    private fun saveOrganize() {
+        store.saveFolders(folders)
+        store.saveProjects(projects)
+        saveAccounts()
+    }
+
+    /** Salinan dalam keadaan organize untuk Urungkan. */
+    private data class OrganizeCapture(
+        val folders: List<AccountFolder>,
+        val projects: List<Project>,
+        val membership: Map<String, String?>
+    )
+
+    private fun captureOrganize(): OrganizeCapture =
+        OrganizeCapture(
+            folders.map { it.copy() },
+            projects.map { project ->
+                Project(
+                    project.id, project.name, project.collapsed,
+                    project.chats.map { it.copy() }.toMutableList()
+                )
+            },
+            accounts.associate { it.id to it.folderId }
+        )
+
+    private fun restoreOrganize(capture: OrganizeCapture) {
+        folders = capture.folders.map { it.copy() }.toMutableList()
+        projects = capture.projects.map { project ->
+            Project(
+                project.id, project.name, project.collapsed,
+                project.chats.map { it.copy() }.toMutableList()
+            )
+        }.toMutableList()
+        accounts.forEach {
+            it.folderId = capture.membership[it.id]
+        }
+        saveOrganize()
+        renderAccounts()
+        toast(s("Sudah diurungkan.", "Undone."))
+    }
+
+    /** Bar Urungkan di layar Akun (toast Android tidak bisa
+     *  diklik): teks + tombol Urungkan + tutup, hilang sendiri. */
+    private fun showUndoBar(
+        text: String,
+        capture: OrganizeCapture
+    ) {
+        hubUndoText?.text = text
+        hubUndoAction = { restoreOrganize(capture) }
+        hubUndoBar?.visibility = View.VISIBLE
+        hubUndoBar?.announceForAccessibility(text)
+        mainHandler.postDelayed({
+            if (hubUndoAction != null) {
+                hubUndoBar?.visibility = View.GONE
+                hubUndoAction = null
+            }
+        }, 9000)
+    }
+
     private var profiles = mutableListOf<VpnProfile>()
+    // Folder akun + project side chat (Organize.kt). Urutan
+    // daftar = urutan tampil; lipat tersimpan per folder/project.
+    private var folders = mutableListOf<AccountFolder>()
+    private var projects = mutableListOf<Project>()
+    // Chat tersimpan yang menunggu rute tidak terblokir
+    // (fail-closed: tidak dimuat sebelum rute terbukti aman).
+    private var pendingChatUrl: Pair<String, String>? = null
     private var activeAccountId: String? = null
     private val webViews = mutableMapOf<String, WebView>()
     private var multiProfileSupported = false
@@ -249,6 +316,9 @@ class MainActivity : AppCompatActivity() {
     private var hubBulkWakeButton: Button? = null
     private var hubSortButton: Button? = null
     private var hubActivityFooter: LinearLayout? = null
+    private var hubUndoBar: LinearLayout? = null
+    private var hubUndoText: TextView? = null
+    private var hubUndoAction: (() -> Unit)? = null
     private var hubQuery: String = ""
     private var hubFilter: HubFilter = HubFilter.ALL
     private var hubSort: HubSort = HubSort.NAME_ASC
@@ -610,6 +680,20 @@ class MainActivity : AppCompatActivity() {
             accounts.firstOrNull()?.id
         }
         profiles = store.loadProfiles()
+        // Folder/project: sanitasi saat muat (id rusak, link
+        // bukan muse.ai, referensi akun hilang) — aturan sama
+        // dengan desktop. Folder akun yang tidak dikenal
+        // dikosongkan, akunnya tetap ada.
+        val (cleanFolders, cleanProjects) = sanitizeOrganize(
+            store.loadFolders(), store.loadProjects(),
+            accounts.map { it.id }.toSet()
+        )
+        folders = cleanFolders.toMutableList()
+        projects = cleanProjects.toMutableList()
+        val folderIds = folders.map { it.id }.toSet()
+        accounts.forEach {
+            if (it.folderId !in folderIds) it.folderId = null
+        }
 
         when (
             onboardingStage(
@@ -6014,12 +6098,15 @@ class MainActivity : AppCompatActivity() {
                 agentStatus = agentTracker.statusFor(
                     account.id, account.sleeping
                 ),
-                manualIndex = index
+                manualIndex = index,
+                folderId = account.folderId
             )
         }
 
     private fun visibleHubAccounts(): List<HubAccount> =
-        filterHubAccounts(hubAccounts(), hubQuery, hubFilter, hubSort)
+        visibleOrgAccounts(
+            hubAccounts(), folders, hubQuery, hubFilter, hubSort
+        )
 
     private fun updateBellBadge() {
         val badge = bellBadge ?: return
@@ -6124,8 +6211,8 @@ class MainActivity : AppCompatActivity() {
         // Cari nama/email — nempel di atas, tidak ikut scroll.
         val search = EditText(this).apply {
             hint = s(
-                "Cari nama atau email akun",
-                "Search account name or email"
+                "Cari akun, folder, project, chat",
+                "Search accounts, folders, projects, chats"
             )
             setText(hubQuery)
             setSelection(text.length)
@@ -6242,6 +6329,47 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         content.addView(hubEmptyText)
+        // Bar Urungkan (hapus/pindah folder/project/chat).
+        hubUndoText = label("", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            isSingleLine = false
+            ellipsize = null
+        }
+        hubUndoBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(fillControl, 10)
+            setPadding(dp(12), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            visibility = View.GONE
+            addView(hubUndoText)
+            addView(smallButton(s("Urungkan", "Undo")) {
+                val action = hubUndoAction
+                hubUndoAction = null
+                hubUndoBar?.visibility = View.GONE
+                action?.invoke()
+            }.apply {
+                minHeight = dp(44)
+                contentDescription = s(
+                    "Urungkan perubahan terakhir",
+                    "Undo the last change"
+                )
+            })
+            addView(smallButton("×") {
+                hubUndoAction = null
+                hubUndoBar?.visibility = View.GONE
+            }.apply {
+                minHeight = dp(44)
+                minWidth = dp(44)
+                contentDescription = s("Tutup", "Dismiss")
+            })
+        }
+        content.addView(hubUndoBar)
         // Footer nempel di bawah: + Tambah akun + Tidurkan
         // idle (akun tampil yang tidak bekerja/menunggu),
         // lalu Bangunkan tampil.
@@ -6275,6 +6403,36 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(6) }
         }
         content.addView(hubBulkWakeButton)
+        val organizeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        organizeRow.addView(
+            smallButton(s("+ Folder", "+ Folder")) {
+                createFolderDialog()
+            }.apply {
+                textSize = 14f
+                minHeight = dp(48)
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { marginEnd = dp(8) }
+            }
+        )
+        organizeRow.addView(
+            smallButton(s("+ Project", "+ Project")) {
+                createProjectDialog()
+            }.apply {
+                textSize = 14f
+                minHeight = dp(48)
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            }
+        )
+        content.addView(organizeRow)
         return content
     }
 
@@ -6361,11 +6519,16 @@ class MainActivity : AppCompatActivity() {
                 View.GONE
             }
         }
-        hubAdapter?.submit(visible)
-        // Fast-scroll A-Z hanya layak pada urutan nama + daftar
-        // panjang; pada urutan lain hurufnya menyesatkan.
+        val orgRows = buildOrgRows(
+            all, folders, projects, hubQuery, hubFilter, hubSort
+        )
+        hubAdapter?.submit(orgRows)
+        // Fast-scroll A-Z hanya layak pada daftar polos urutan
+        // nama + panjang; dengan folder/project hurufnya
+        // menyesatkan.
         val fastScroll =
-            hubSort == HubSort.NAME_ASC && visible.size >= 15
+            hubSort == HubSort.NAME_ASC && visible.size >= 15 &&
+                folders.isEmpty() && projects.isEmpty()
         hubListView?.isFastScrollEnabled = fastScroll
         hubListView?.setFastScrollAlwaysVisible(fastScroll)
         // Rel fast-scroll di tepi kanan: sisakan ruang supaya
@@ -6375,7 +6538,11 @@ class MainActivity : AppCompatActivity() {
             0, 0, if (fastScroll) dp(28) else 0, 0
         )
         hubEmptyText?.apply {
-            visibility = if (visible.isEmpty()) {
+            val hasOrgContent = orgRows.any {
+                it is OrgRow.AccountRow || it is OrgRow.ChatRow ||
+                    it is OrgRow.FolderRow
+            }
+            visibility = if (!hasOrgContent) {
                 View.VISIBLE
             } else {
                 View.GONE
@@ -6389,8 +6556,10 @@ class MainActivity : AppCompatActivity() {
                         "All clear."
                 )
                 hubQuery.isNotBlank() -> s(
-                    "Tidak ada akun cocok dengan pencarian ini.",
-                    "No account matches this search."
+                    "Tidak ada akun, folder, project, atau chat " +
+                        "cocok dengan pencarian ini.",
+                    "No account, folder, project, or chat " +
+                        "matches this search."
                 )
                 else -> s(
                     "Tidak ada akun pada saringan ini.",
@@ -6465,38 +6634,66 @@ class MainActivity : AppCompatActivity() {
      */
     private inner class HubAdapter :
         BaseAdapter(), SectionIndexer {
-        private var rows: List<HubRow> = emptyList()
+        private var rows: List<OrgRow> = emptyList()
         private var sections: List<Pair<String, Int>> = emptyList()
 
-        fun submit(next: List<HubAccount>) {
-            rows = hubRows(next)
-            sections = hubRowSections(rows)
+        fun submit(next: List<OrgRow>) {
+            rows = next
+            // Rel A-Z hanya untuk daftar polos (tanpa folder/
+            // project): huruf pertama akun + blok PIN.
+            sections = if (folders.isEmpty() && projects.isEmpty()) {
+                val out = mutableListOf<Pair<String, Int>>()
+                next.forEachIndexed { index, row ->
+                    if (row is OrgRow.AccountRow) {
+                        val label = hubGroupLabel(row.account)
+                        val shown =
+                            if (label == "PIN") "★" else label
+                        if (out.none { it.first == shown }) {
+                            out.add(shown to index)
+                        }
+                    }
+                }
+                out
+            } else {
+                emptyList()
+            }
             notifyDataSetChanged()
         }
 
         fun itemAt(position: Int): HubAccount? =
-            (rows.getOrNull(position) as? HubRow.AccountRow)?.account
+            (rows.getOrNull(position) as? OrgRow.AccountRow)?.account
 
         override fun getCount(): Int = rows.size
 
-        override fun getItem(position: Int): HubRow = rows[position]
+        override fun getItem(position: Int): OrgRow = rows[position]
 
         override fun getItemId(position: Int): Long =
             when (val row = rows[position]) {
-                is HubRow.Header -> ("header:" + row.label + position)
-                    .hashCode().toLong()
-                is HubRow.AccountRow -> row.account.id.hashCode().toLong()
+                is OrgRow.FolderRow ->
+                    ("folder:" + row.folder.id).hashCode().toLong()
+                is OrgRow.ProjectRow ->
+                    ("project:" + row.project.id).hashCode().toLong()
+                is OrgRow.ChatRow ->
+                    ("chat:" + row.chat.id).hashCode().toLong()
+                is OrgRow.AccountRow ->
+                    row.account.id.hashCode().toLong()
+                else -> ("org:" + position).hashCode().toLong()
             }
 
         override fun hasStableIds(): Boolean = true
 
-        override fun getViewTypeCount(): Int = 2
+        override fun getViewTypeCount(): Int = 4
 
         override fun getItemViewType(position: Int): Int =
-            if (rows[position] is HubRow.Header) 0 else 1
+            when (rows[position]) {
+                is OrgRow.AccountRow -> 1
+                is OrgRow.ChatRow -> 2
+                is OrgRow.EmptyRow -> 3
+                else -> 0
+            }
 
         override fun isEnabled(position: Int): Boolean =
-            rows[position] is HubRow.AccountRow
+            rows[position] !is OrgRow.EmptyRow
 
         override fun areAllItemsEnabled(): Boolean = false
 
@@ -6531,36 +6728,269 @@ class MainActivity : AppCompatActivity() {
             convertView: View?,
             parent: ViewGroup
         ): View = when (val row = rows[position]) {
-            is HubRow.Header -> {
-                val header = (convertView as? TextView) ?: label(
-                    "", 12f, bold = true, color = inkSecondary
-                ).apply {
-                    setPadding(dp(8), dp(12), dp(8), dp(2))
-                    isSingleLine = true
-                }
-                header.text = if (row.label == "PIN") {
-                    "★ PIN"
-                } else {
-                    row.label
-                }
-                header.contentDescription = if (row.label == "PIN") {
-                    s("Grup akun pin", "Pinned accounts group")
-                } else {
-                    s(
-                        "Grup huruf ${row.label}",
-                        "Letter group ${row.label}"
+            is OrgRow.FolderRow -> orgHeaderView(
+                icon = "📁",
+                name = row.folder.name,
+                count = row.count,
+                collapsed = row.folder.collapsed,
+                aggregate = row.aggregate,
+                menuDescription = s(
+                    "Menu folder ${row.folder.name}",
+                    "Folder menu for ${row.folder.name}"
+                ),
+                onToggle = {
+                    row.folder.collapsed = !row.folder.collapsed
+                    saveOrganize()
+                    refreshHub()
+                },
+                onMenu = { folderMenuDialog(row.folder) }
+            )
+            is OrgRow.UngroupedRow -> orgHeaderView(
+                icon = "👥",
+                name = s("Tanpa folder", "No folder"),
+                count = null,
+                collapsed = null,
+                aggregate = null,
+                menuDescription = null,
+                onToggle = null,
+                onMenu = null
+            )
+            is OrgRow.ProjectsHeadRow -> orgHeaderView(
+                icon = "🗂",
+                name = s("Project", "Projects"),
+                count = null,
+                collapsed = null,
+                aggregate = null,
+                menuDescription = s(
+                    "Project baru", "New project"
+                ),
+                menuLabel = "+",
+                onToggle = null,
+                onMenu = { createProjectDialog() }
+            )
+            is OrgRow.ProjectRow -> orgHeaderView(
+                icon = "🗂",
+                name = row.project.name,
+                count = row.project.chats.size,
+                collapsed = row.project.collapsed,
+                aggregate = null,
+                menuDescription = s(
+                    "Menu project ${row.project.name}",
+                    "Project menu for ${row.project.name}"
+                ),
+                onToggle = {
+                    row.project.collapsed =
+                        !row.project.collapsed
+                    saveOrganize()
+                    refreshHub()
+                },
+                onMenu = { projectMenuDialog(row.project) }
+            )
+            is OrgRow.ChatRow -> chatRowView(row.project, row.chat)
+            is OrgRow.EmptyRow -> label(
+                when (row.kind) {
+                    OrgEmptyKind.FOLDER -> s(
+                        "Belum ada akun di sini — pakai Pindah " +
+                            "ke folder di menu akun.",
+                        "No accounts here yet — use Move to " +
+                            "folder in an account menu."
+                    )
+                    OrgEmptyKind.PROJECT -> s(
+                        "Belum ada chat tersimpan — tambah dari " +
+                            "menu project.",
+                        "No saved chats yet — add one from the " +
+                            "project menu."
+                    )
+                    OrgEmptyKind.PROJECTS -> s(
+                        "Belum ada project. Project menyimpan " +
+                            "side chat dari akun-akunmu di satu " +
+                            "tempat.",
+                        "No projects yet. A project keeps saved " +
+                            "side chats from your accounts in " +
+                            "one place."
+                    )
+                },
+                13f, color = inkSecondary
+            ).apply {
+                setPadding(dp(28), dp(8), dp(12), dp(8))
+                isSingleLine = false
+                ellipsize = null
+                minimumHeight = dp(44)
+            }
+            is OrgRow.AccountRow -> accountView(
+                row.account, convertView, row.inFolder
+            )
+        }
+
+        /** Header folder/project: lipat, ikon, nama, badge radar
+         *  agregat (folder), jumlah, menu. Target >= 44dp. */
+        private fun orgHeaderView(
+            icon: String,
+            name: String,
+            count: Int?,
+            collapsed: Boolean?,
+            aggregate: AgentStatus?,
+            menuDescription: String?,
+            menuLabel: String = "…",
+            onToggle: (() -> Unit)?,
+            onMenu: (() -> Unit)?
+        ): View {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBg(fillControl, 10)
+                setPadding(dp(6), dp(2), dp(2), dp(2))
+                minimumHeight = dp(48)
+            }
+            if (collapsed != null && onToggle != null) {
+                row.addView(smallButton(
+                    if (collapsed) "›" else "⌄"
+                ) { onToggle() }.apply {
+                    textSize = 18f
+                    minWidth = dp(44)
+                    minHeight = dp(44)
+                    background =
+                        roundedBg(Color.TRANSPARENT, 10)
+                    contentDescription = if (collapsed) {
+                        s("Buka $name", "Expand $name")
+                    } else {
+                        s("Lipat $name", "Collapse $name")
+                    }
+                })
+            }
+            row.addView(label(icon, 15f).apply {
+                setPadding(dp(2), 0, dp(6), 0)
+            })
+            row.addView(label(name, 15f, bold = true).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                isSingleLine = true
+                ellipsize =
+                    android.text.TextUtils.TruncateAt.END
+            })
+            if (aggregate != null) {
+                row.addView(label("", 10f).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        dp(10), dp(10)
+                    ).apply { marginEnd = dp(6) }
+                    background = roundedBg(
+                        radarDotColor(aggregate), 980
+                    )
+                    contentDescription =
+                        agentStatusLabel(aggregate)
+                })
+            }
+            if (count != null) {
+                row.addView(label(
+                    String.format(Locale.US, "%d", count),
+                    12f, bold = true, color = inkSecondary
+                ).apply { setPadding(dp(4), 0, dp(4), 0) })
+            }
+            if (onMenu != null) {
+                row.addView(smallButton(menuLabel) {
+                    onMenu()
+                }.apply {
+                    textSize = 20f
+                    minWidth = dp(44)
+                    minHeight = dp(44)
+                    background =
+                        roundedBg(Color.TRANSPARENT, 10)
+                    contentDescription = menuDescription
+                })
+            }
+            if (onToggle != null) {
+                row.setOnClickListener { onToggle() }
+            }
+            row.contentDescription = buildString {
+                append(name)
+                if (count != null) {
+                    append(
+                        s(", $count isi", ", $count items")
                     )
                 }
-                header
+                agentStatusLabel(
+                    aggregate ?: AgentStatus.IDLE
+                )?.let { append(", $it") }
             }
-            is HubRow.AccountRow -> accountView(
-                row.account, convertView
+            return row
+        }
+
+        /** Baris side chat tersimpan: ketuk membuka di akun
+         *  terkait (bangun bila tidur), menu untuk edit/pindah/
+         *  hapus. Akun hilang ditandai jujur. */
+        private fun chatRowView(
+            project: Project,
+            chat: SavedChat
+        ): View {
+            val account = accounts.firstOrNull {
+                it.id == chat.accountId
+            }
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(28), dp(2), dp(2), dp(2))
+                minimumHeight = dp(48)
+            }
+            row.addView(label("💬", 14f).apply {
+                setPadding(0, 0, dp(8), 0)
+            })
+            val main = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                addView(label(chat.title, 15f).apply {
+                    isSingleLine = true
+                    ellipsize =
+                        android.text.TextUtils.TruncateAt.END
+                })
+                addView(label(
+                    account?.name ?: s(
+                        "Akun sudah hilang",
+                        "Account gone"
+                    ),
+                    12f,
+                    color = if (account == null) {
+                        danger
+                    } else {
+                        inkSecondary
+                    }
+                ).apply {
+                    isSingleLine = true
+                    ellipsize =
+                        android.text.TextUtils.TruncateAt.END
+                })
+            }
+            row.addView(main)
+            row.addView(smallButton("…") {
+                chatMenuDialog(project, chat)
+            }.apply {
+                textSize = 20f
+                minWidth = dp(44)
+                minHeight = dp(44)
+                background = roundedBg(Color.TRANSPARENT, 10)
+                contentDescription = s(
+                    "Menu chat tersimpan ${chat.title}",
+                    "Saved chat menu for ${chat.title}"
+                )
+            })
+            row.setOnClickListener {
+                openSavedChat(project, chat)
+            }
+            row.contentDescription = s(
+                "Buka chat tersimpan ${chat.title} di " +
+                    (account?.name ?: "akun yang sudah hilang"),
+                "Open saved chat ${chat.title} in " +
+                    (account?.name ?: "a missing account")
             )
+            return row
         }
 
         private fun accountView(
             item: HubAccount,
-            convertView: View?
+            convertView: View?,
+            inFolder: Boolean = false
         ): View {
             val holder: Holder
             val row: FrameLayout
@@ -6638,7 +7068,10 @@ class MainActivity : AppCompatActivity() {
                     addView(menu)
                 }
                 row = FrameLayout(this@MainActivity).apply {
-                    setPadding(dp(2), dp(1), dp(2), dp(1))
+                    setPadding(
+                        if (inFolder) dp(22) else dp(2),
+                        dp(1), dp(2), dp(1)
+                    )
                     addView(
                         inner,
                         FrameLayout.LayoutParams(
@@ -6655,6 +7088,10 @@ class MainActivity : AppCompatActivity() {
             } else {
                 row = convertView as FrameLayout
                 holder = row.tag as Holder
+                row.setPadding(
+                    if (inFolder) dp(22) else dp(2),
+                    dp(1), dp(2), dp(1)
+                )
             }
             bindHolder(holder, item)
             return row
@@ -6825,6 +7262,796 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         )
+    }
+
+    // ---------------- Folder + project + side chat ----------------
+
+    /** Dialog nama folder/project: kosong = error jujur, dialog
+     *  tetap terbuka (tidak mengarang nama bawaan). */
+    private fun orgNameDialog(
+        title: String,
+        initial: String,
+        onOk: (String) -> Unit
+    ) {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            setText(initial)
+            setSelection(text.length)
+            hint = s("Nama", "Name")
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val name = cleanOrgName(input.text.toString())
+                if (name == null) {
+                    input.error = s(
+                        "Tulis namanya dulu.",
+                        "Write a name first."
+                    )
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                onOk(name)
+            }
+    }
+
+    private fun createFolderDialog() {
+        if (folders.size >= MAX_FOLDERS) {
+            toast(
+                s(
+                    "Sudah jumlah folder maksimum.",
+                    "That is the maximum number of folders."
+                )
+            )
+            return
+        }
+        orgNameDialog(
+            s("Folder baru", "New folder"), ""
+        ) { name ->
+            folders.add(
+                AccountFolder(
+                    UUID.randomUUID().toString(), name
+                )
+            )
+            saveOrganize()
+            renderAccounts()
+            toast(
+                s(
+                    "Folder “$name” dibuat. Pindahkan akun " +
+                        "lewat menu akun → Pindah ke folder.",
+                    "Folder “$name” created. Move accounts " +
+                        "via account menu → Move to folder."
+                )
+            )
+        }
+    }
+
+    private fun createProjectDialog() {
+        if (projects.size >= MAX_PROJECTS) {
+            toast(
+                s(
+                    "Sudah jumlah project maksimum.",
+                    "That is the maximum number of projects."
+                )
+            )
+            return
+        }
+        orgNameDialog(
+            s("Project baru", "New project"), ""
+        ) { name ->
+            projects.add(
+                Project(UUID.randomUUID().toString(), name)
+            )
+            saveOrganize()
+            renderAccounts()
+            toast(
+                s(
+                    "Project “$name” dibuat. Tambah side chat " +
+                        "dari menunya.",
+                    "Project “$name” created. Add a side chat " +
+                        "from its menu."
+                )
+            )
+        }
+    }
+
+    private fun folderMenuDialog(folder: AccountFolder) {
+        val index = folders.indexOfFirst { it.id == folder.id }
+        if (index < 0) return
+        val count = accounts.count { it.folderId == folder.id }
+        val choices = mutableListOf(
+            s("Ganti nama folder", "Rename folder")
+        )
+        if (index > 0) {
+            choices.add(s("Pindah lebih awal", "Move earlier"))
+        }
+        if (index < folders.size - 1) {
+            choices.add(s("Pindah lebih akhir", "Move later"))
+        }
+        choices.add(s("Hapus folder", "Delete folder"))
+        choiceDialog(
+            title = folder.name,
+            message = s(
+                "$count akun di folder ini.",
+                "$count account(s) in this folder."
+            ),
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            when (choices[which]) {
+                s("Ganti nama folder", "Rename folder") ->
+                    orgNameDialog(
+                        s("Ganti nama folder", "Rename folder"),
+                        folder.name
+                    ) { name ->
+                        folder.name = name
+                        saveOrganize()
+                        renderAccounts()
+                    }
+                s("Pindah lebih awal", "Move earlier") -> {
+                    folders.removeAt(index)
+                    folders.add(index - 1, folder)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                s("Pindah lebih akhir", "Move later") -> {
+                    folders.removeAt(index)
+                    folders.add(index + 1, folder)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                else -> {
+                    val capture = captureOrganize()
+                    AlertDialog.Builder(this)
+                        .setTitle(
+                            s(
+                                "Hapus folder “${folder.name}”?",
+                                "Delete folder “${folder.name}”?"
+                            )
+                        )
+                        .setMessage(
+                            s(
+                                "$count akun di dalamnya tidak " +
+                                    "ikut terhapus — mereka " +
+                                    "kembali ke daftar tanpa " +
+                                    "folder.",
+                                "The $count account(s) inside " +
+                                    "are not deleted — they move " +
+                                    "back to the ungrouped list."
+                            )
+                        )
+                        .setPositiveButton(
+                            s("Hapus", "Delete")
+                        ) { _, _ ->
+                            folders.removeAll { it.id == folder.id }
+                            accounts.forEach {
+                                if (it.folderId == folder.id) {
+                                    it.folderId = null
+                                }
+                            }
+                            saveOrganize()
+                            renderAccounts()
+                            showUndoBar(
+                                s(
+                                    "Folder “${folder.name}” " +
+                                        "dihapus. Akunnya " +
+                                        "sekarang tanpa folder.",
+                                    "Folder “${folder.name}” " +
+                                        "deleted. Its accounts " +
+                                        "are ungrouped now."
+                                ),
+                                capture
+                            )
+                        }
+                        .setNegativeButton(
+                            s("Batal", "Cancel"), null
+                        )
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun projectMenuDialog(project: Project) {
+        val index = projects.indexOfFirst { it.id == project.id }
+        if (index < 0) return
+        val choices = mutableListOf(
+            s("Simpan chat saat ini…", "Save current chat…"),
+            s(
+                "Tambah side chat (tempel link)…",
+                "Add side chat (paste link)…"
+            ),
+            s("Ganti nama project", "Rename project")
+        )
+        if (index > 0) {
+            choices.add(s("Pindah lebih awal", "Move earlier"))
+        }
+        if (index < projects.size - 1) {
+            choices.add(s("Pindah lebih akhir", "Move later"))
+        }
+        choices.add(s("Hapus project", "Delete project"))
+        choiceDialog(
+            title = project.name,
+            message = s(
+                "${project.chats.size} chat tersimpan.",
+                "${project.chats.size} saved chat(s)."
+            ),
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            when (choices[which]) {
+                s("Simpan chat saat ini…", "Save current chat…") ->
+                    saveCurrentChatDialog(project)
+                s(
+                    "Tambah side chat (tempel link)…",
+                    "Add side chat (paste link)…"
+                ) -> sideChatDialog(project, null)
+                s("Ganti nama project", "Rename project") ->
+                    orgNameDialog(
+                        s("Ganti nama project", "Rename project"),
+                        project.name
+                    ) { name ->
+                        project.name = name
+                        saveOrganize()
+                        renderAccounts()
+                    }
+                s("Pindah lebih awal", "Move earlier") -> {
+                    projects.removeAt(index)
+                    projects.add(index - 1, project)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                s("Pindah lebih akhir", "Move later") -> {
+                    projects.removeAt(index)
+                    projects.add(index + 1, project)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                else -> {
+                    val capture = captureOrganize()
+                    AlertDialog.Builder(this)
+                        .setTitle(
+                            s(
+                                "Hapus project “${project.name}”?",
+                                "Delete project “${project.name}”?"
+                            )
+                        )
+                        .setMessage(
+                            s(
+                                "${project.chats.size} side " +
+                                    "chat tersimpan di dalamnya " +
+                                    "ikut terhapus. Akun dan " +
+                                    "chat aslinya di Muse tidak " +
+                                    "disentuh.",
+                                "Its ${project.chats.size} " +
+                                    "saved side chat(s) are " +
+                                    "deleted too. The accounts " +
+                                    "and real chats in Muse are " +
+                                    "not touched."
+                            )
+                        )
+                        .setPositiveButton(
+                            s("Hapus", "Delete")
+                        ) { _, _ ->
+                            projects.removeAll {
+                                it.id == project.id
+                            }
+                            saveOrganize()
+                            renderAccounts()
+                            showUndoBar(
+                                s(
+                                    "Project “${project.name}” " +
+                                        "dihapus.",
+                                    "Project “${project.name}” " +
+                                        "deleted."
+                                ),
+                                capture
+                            )
+                        }
+                        .setNegativeButton(
+                            s("Batal", "Cancel"), null
+                        )
+                        .show()
+                }
+            }
+        }
+    }
+
+    /** Simpan halaman akun aktif saat ini sebagai side chat. */
+    private fun saveCurrentChatDialog(project: Project) {
+        val active = accounts.firstOrNull {
+            it.id == activeAccountId
+        }
+        val url = activeWebView()?.url
+        if (active == null || active.sleeping || url == null ||
+            !isValidMuseChatUrl(url) ||
+            url.contains("/login") || url.contains("/signin")
+        ) {
+            toast(
+                s(
+                    "Buka akun dan chat muse.ai-nya dulu, " +
+                        "baru simpan di sini.",
+                    "Open an account and its muse.ai chat " +
+                        "first, then save it here."
+                )
+            )
+            return
+        }
+        if (project.chats.size >= MAX_CHATS_PER_PROJECT) {
+            toast(s("Project ini penuh.", "That project is full."))
+            return
+        }
+        orgNameDialog(
+            s(
+                "Simpan chat saat ini ke “${project.name}”",
+                "Save current chat to “${project.name}”"
+            ),
+            ""
+        ) { title ->
+            project.chats.add(
+                SavedChat(
+                    UUID.randomUUID().toString(),
+                    cleanChatTitle(title) ?: title,
+                    url,
+                    active.id
+                )
+            )
+            saveOrganize()
+            renderAccounts()
+            toast(
+                s(
+                    "Side chat “$title” tersimpan.",
+                    "Side chat “$title” saved."
+                )
+            )
+        }
+    }
+
+    /** Tambah (chat=null) / edit side chat: judul, link
+     *  muse.ai, akun terkait. Error tetap di dialog. */
+    private fun sideChatDialog(project: Project, chat: SavedChat?) {
+        if (isFinishing || isDestroyed) return
+        if (chat == null &&
+            project.chats.size >= MAX_CHATS_PER_PROJECT
+        ) {
+            toast(s("Project ini penuh.", "That project is full."))
+            return
+        }
+        var chosenAccountId = chat?.accountId
+            ?.takeIf { id -> accounts.any { it.id == id } }
+            ?: activeAccountId
+            ?: accounts.firstOrNull()?.id
+            ?: ""
+        val titleInput = EditText(this).apply {
+            setText(chat?.title ?: "")
+            hint = s(
+                "Judul, mis. Thread rencana launching",
+                "Title, e.g. Launch plan thread"
+            )
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
+        val urlInput = EditText(this).apply {
+            setText(chat?.url ?: "")
+            hint = "https://muse.ai/…"
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType
+                    .TYPE_TEXT_VARIATION_URI
+        }
+        lateinit var accountButton: Button
+        accountButton = smallButton("") {
+            choiceDialog(
+                title = s(
+                    "Akun yang membukanya",
+                    "Account that opens it"
+                ),
+                message = s(
+                    "Chat dibuka di WebView akun ini.",
+                    "The chat opens in this account's WebView."
+                ),
+                choices = accounts.map { it.name },
+                negativeLabel = s("Batal", "Cancel")
+            ) { which ->
+                chosenAccountId = accounts[which].id
+                accountButton.text = s(
+                    "Akun: ${accounts[which].name}",
+                    "Account: ${accounts[which].name}"
+                )
+            }
+        }.apply {
+            minHeight = dp(52)
+            textSize = 15f
+            val name = accounts.firstOrNull {
+                it.id == chosenAccountId
+            }?.name ?: s("pilih akun", "choose account")
+            text = s("Akun: $name", "Account: $name")
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(label(s("Judul", "Title"), 13f, bold = true))
+            addView(titleInput)
+            addView(
+                label(s("Link muse.ai", "muse.ai link"), 13f, bold = true)
+                    .apply { setPadding(0, dp(10), 0, 0) }
+            )
+            addView(urlInput)
+            addView(
+                label(
+                    s("Akun yang membukanya", "Account that opens it"),
+                    13f, bold = true
+                ).apply { setPadding(0, dp(10), 0, dp(4)) }
+            )
+            addView(accountButton)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                if (chat == null) {
+                    s("Tambah side chat", "Add side chat")
+                } else {
+                    s("Edit side chat", "Edit side chat")
+                }
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val title = cleanChatTitle(
+                    titleInput.text.toString()
+                )
+                if (title == null) {
+                    titleInput.error = s(
+                        "Tulis judulnya dulu.",
+                        "Write a title first."
+                    )
+                    return@setOnClickListener
+                }
+                val url = urlInput.text.toString().trim()
+                if (!isValidMuseChatUrl(url)) {
+                    urlInput.error = s(
+                        "Hanya link https://muse.ai yang " +
+                            "bisa disimpan.",
+                        "Only https://muse.ai links can " +
+                            "be saved."
+                    )
+                    return@setOnClickListener
+                }
+                if (accounts.none { it.id == chosenAccountId }) {
+                    toast(
+                        s(
+                            "Pilih akunnya dulu.",
+                            "Choose an account first."
+                        )
+                    )
+                    return@setOnClickListener
+                }
+                if (chat == null) {
+                    project.chats.add(
+                        SavedChat(
+                            UUID.randomUUID().toString(),
+                            title, url, chosenAccountId
+                        )
+                    )
+                } else {
+                    chat.title = title
+                    chat.url = url
+                    chat.accountId = chosenAccountId
+                }
+                saveOrganize()
+                renderAccounts()
+                dialog.dismiss()
+                toast(
+                    s(
+                        "Side chat “$title” tersimpan.",
+                        "Side chat “$title” saved."
+                    )
+                )
+            }
+    }
+
+    private fun chatMenuDialog(project: Project, chat: SavedChat) {
+        val index = project.chats.indexOfFirst { it.id == chat.id }
+        if (index < 0) return
+        val choices = mutableListOf(
+            s("Edit side chat…", "Edit side chat…")
+        )
+        if (index > 0) {
+            choices.add(s("Pindah lebih awal", "Move earlier"))
+        }
+        if (index < project.chats.size - 1) {
+            choices.add(s("Pindah lebih akhir", "Move later"))
+        }
+        if (projects.size > 1) {
+            choices.add(
+                s("Pindah ke project…", "Move to project…")
+            )
+        }
+        choices.add(s("Hapus side chat", "Delete side chat"))
+        choiceDialog(
+            title = chat.title,
+            message = chat.url,
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            when (choices[which]) {
+                s("Edit side chat…", "Edit side chat…") ->
+                    sideChatDialog(project, chat)
+                s("Pindah lebih awal", "Move earlier") -> {
+                    project.chats.removeAt(index)
+                    project.chats.add(index - 1, chat)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                s("Pindah lebih akhir", "Move later") -> {
+                    project.chats.removeAt(index)
+                    project.chats.add(index + 1, chat)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                s("Pindah ke project…", "Move to project…") -> {
+                    val targets = projects.filter {
+                        it.id != project.id
+                    }
+                    val capture = captureOrganize()
+                    choiceDialog(
+                        title = s(
+                            "Pindah “${chat.title}” ke project",
+                            "Move “${chat.title}” to project"
+                        ),
+                        message = s(
+                            "Pilih project tujuan.",
+                            "Choose the target project."
+                        ),
+                        choices = targets.map { it.name },
+                        negativeLabel = s("Batal", "Cancel")
+                    ) { targetIndex ->
+                        val target = targets[targetIndex]
+                        if (target.chats.size >=
+                            MAX_CHATS_PER_PROJECT
+                        ) {
+                            toast(
+                                s(
+                                    "Project itu penuh.",
+                                    "That project is full."
+                                )
+                            )
+                            return@choiceDialog
+                        }
+                        project.chats.removeAll { it.id == chat.id }
+                        target.chats.add(chat)
+                        saveOrganize()
+                        renderAccounts()
+                        showUndoBar(
+                            s(
+                                "“${chat.title}” dipindah ke " +
+                                    "project “${target.name}”.",
+                                "“${chat.title}” moved to " +
+                                    "project “${target.name}”."
+                            ),
+                            capture
+                        )
+                    }
+                }
+                else -> {
+                    val capture = captureOrganize()
+                    AlertDialog.Builder(this)
+                        .setTitle(
+                            s(
+                                "Hapus chat tersimpan " +
+                                    "“${chat.title}”?",
+                                "Delete saved chat " +
+                                    "“${chat.title}”?"
+                            )
+                        )
+                        .setMessage(
+                            s(
+                                "Hanya shortcut tersimpannya " +
+                                    "yang dihapus. Chat aslinya " +
+                                    "di Muse tetap ada.",
+                                "Only the saved shortcut is " +
+                                    "deleted. The real chat in " +
+                                    "Muse stays."
+                            )
+                        )
+                        .setPositiveButton(
+                            s("Hapus", "Delete")
+                        ) { _, _ ->
+                            project.chats.removeAll {
+                                it.id == chat.id
+                            }
+                            saveOrganize()
+                            renderAccounts()
+                            showUndoBar(
+                                s(
+                                    "Chat tersimpan " +
+                                        "“${chat.title}” dihapus.",
+                                    "Saved chat “${chat.title}” " +
+                                        "deleted."
+                                ),
+                                capture
+                            )
+                        }
+                        .setNegativeButton(
+                            s("Batal", "Cancel"), null
+                        )
+                        .show()
+                }
+            }
+        }
+    }
+
+    /** Buka side chat di akun terkait: bangunkan bila tidur,
+     *  muat link di WebView akun itu. Rute terblokir =
+     *  fail-closed, link menunggu rute aman (tidak dibuka di
+     *  browser sistem, tidak bocor direct). */
+    private fun openSavedChat(project: Project, chat: SavedChat) {
+        val account = accounts.firstOrNull {
+            it.id == chat.accountId
+        }
+        if (account == null) {
+            AlertDialog.Builder(this)
+                .setTitle(
+                    s(
+                        "Akun chat ini sudah hilang",
+                        "This chat's account is gone"
+                    )
+                )
+                .setMessage(
+                    s(
+                        "“${chat.title}” terhubung ke akun " +
+                            "yang sudah tidak ada, jadi tidak " +
+                            "bisa dibuka. Edit untuk memilih " +
+                            "akun lain, atau hapus shortcut-nya.",
+                        "“${chat.title}” was linked to an " +
+                            "account that no longer exists, " +
+                            "so it cannot be opened. Edit it " +
+                            "to choose another account, or " +
+                            "delete the shortcut."
+                    )
+                )
+                .setPositiveButton(
+                    s("Edit side chat…", "Edit side chat…")
+                ) { _, _ -> sideChatDialog(project, chat) }
+                .setNeutralButton(
+                    s("Hapus side chat", "Delete side chat")
+                ) { _, _ ->
+                    val capture = captureOrganize()
+                    project.chats.removeAll { it.id == chat.id }
+                    saveOrganize()
+                    renderAccounts()
+                    showUndoBar(
+                        s(
+                            "Chat tersimpan “${chat.title}” " +
+                                "dihapus.",
+                            "Saved chat “${chat.title}” deleted."
+                        ),
+                        capture
+                    )
+                }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .show()
+            return
+        }
+        if (!isValidMuseChatUrl(chat.url)) {
+            toast(
+                s(
+                    "Link chat ini bukan muse.ai, jadi tidak " +
+                        "dibuka. Edit atau hapus shortcut-nya.",
+                    "This chat's link is not muse.ai, so it " +
+                        "was not opened. Edit or delete the " +
+                        "shortcut."
+                )
+            )
+            return
+        }
+        // switchAccount membangunkan akun tidur + menutup hub.
+        switchAccount(account.id)
+        if (activeAccountId != account.id) return
+        if (vpnState.blocked) {
+            pendingChatUrl = account.id to chat.url
+            toast(
+                s(
+                    "Rute sedang terblokir (fail-closed). " +
+                        "Chat dibuka begitu rute aman.",
+                    "The route is blocked (fail-closed). " +
+                        "The chat opens once the route is safe."
+                )
+            )
+            return
+        }
+        pendingChatUrl = null
+        webViews[account.id]?.loadUrl(chat.url)
+    }
+
+    /** Menu Pindah ke folder dari menu akun (aksesibel, tanpa
+     *  drag): Tanpa folder + semua folder, tanda yang sekarang. */
+    private fun moveAccountToFolderDialog(account: Account) {
+        val capture = captureOrganize()
+        val labels = mutableListOf(
+            s("Tanpa folder", "No folder") +
+                if (account.folderId == null) {
+                    s(" ✓ sekarang", " ✓ current")
+                } else {
+                    ""
+                }
+        )
+        folders.forEach { folder ->
+            labels.add(
+                folder.name +
+                    if (account.folderId == folder.id) {
+                        s(" ✓ sekarang", " ✓ current")
+                    } else {
+                        ""
+                    }
+            )
+        }
+        choiceDialog(
+            title = s(
+                "Pindah “${account.name}” ke folder",
+                "Move “${account.name}” to folder"
+            ),
+            message = if (folders.isEmpty()) {
+                s(
+                    "Belum ada folder. Buat dulu lewat tombol " +
+                        "+ Folder di layar Akun.",
+                    "No folders yet. Create one with the " +
+                        "+ Folder button on the Accounts screen."
+                )
+            } else {
+                s("Pilih folder tujuan.", "Choose a folder.")
+            },
+            choices = labels,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            val target = if (which == 0) {
+                null
+            } else {
+                folders[which - 1]
+            }
+            if (account.folderId == target?.id) return@choiceDialog
+            account.folderId = target?.id
+            saveOrganize()
+            renderAccounts()
+            showUndoBar(
+                if (target == null) {
+                    s(
+                        "“${account.name}” dikeluarkan dari " +
+                            "foldernya.",
+                        "“${account.name}” moved out of " +
+                            "its folder."
+                    )
+                } else {
+                    s(
+                        "“${account.name}” dipindah ke " +
+                            "folder “${target.name}”.",
+                        "“${account.name}” moved to folder " +
+                            "“${target.name}”."
+                    )
+                },
+                capture
+            )
+        }
     }
 
     private fun recordActivity(
@@ -10787,6 +12014,7 @@ class MainActivity : AppCompatActivity() {
                 s("Tidurkan akun (hemat RAM)", "Sleep account (save RAM)")
             }
         )
+        items.add(s("Pindah ke folder…", "Move to folder…"))
         if (index > 0) items.add(s("Pindah lebih awal", "Move earlier"))
         if (index in 0 until accounts.size - 1) {
             items.add(s("Pindah lebih akhir", "Move later"))
@@ -10821,6 +12049,8 @@ class MainActivity : AppCompatActivity() {
                     s("Tidurkan akun (hemat RAM)", "Sleep account (save RAM)") ->
                         sleepAccount(account)
                     s("Bangunkan akun", "Wake account") -> wakeAccount(account)
+                    s("Pindah ke folder…", "Move to folder…") ->
+                        moveAccountToFolderDialog(account)
                     s("Pindah lebih awal", "Move earlier") ->
                         moveAccount(account, -1)
                     s("Pindah lebih akhir", "Move later") ->
@@ -11194,9 +12424,16 @@ class MainActivity : AppCompatActivity() {
             .setMessage(
                 s(
                     "Data login akun ini di Muse Deck ikut hilang. " +
-                        "Akun Muse-nya sendiri tidak terhapus.",
-                    "This account's login data in Muse Deck will be removed. " +
-                        "The Muse account itself is not deleted."
+                        "Akun Muse-nya sendiri tidak terhapus. " +
+                        "Side chat tersimpan yang terhubung ke " +
+                        "akun ini tetap ada, ditandai akun " +
+                        "hilang, supaya bisa diperbaiki/dihapus.",
+                    "This account's login data in Muse Deck " +
+                        "will be removed. The Muse account " +
+                        "itself is not deleted. Saved side " +
+                        "chats linked to it stay, marked " +
+                        "account-gone, so you can fix or " +
+                        "delete them."
                 )
             )
             .setPositiveButton(s("Hapus", "Delete")) { _, _ -> deleteAccount(account) }
@@ -11245,6 +12482,17 @@ class MainActivity : AppCompatActivity() {
         }
         store.saveActivityLog(activityLog)
         forcedSleepingOriginal.remove(account.id)
+        // Referensi organize dibersihkan: chat tersimpan tetap
+        // ada, ditandai akun hilang (perbaiki/hapus), tidak
+        // menunjuk id mati.
+        projects.forEach { project ->
+            project.chats.forEach { chat ->
+                if (chat.accountId == account.id) {
+                    chat.accountId = ""
+                }
+            }
+        }
+        store.saveProjects(projects)
         accounts.removeAll { it.id == account.id }
         if (accounts.isEmpty()) {
             accounts.add(Account(UUID.randomUUID().toString(), s("Akun 1", "Account 1")))
@@ -13164,6 +14412,15 @@ class MainActivity : AppCompatActivity() {
             blockedOverlay.bringToFront()
         } else {
             blockedOverlay.visibility = View.GONE
+            // Side chat yang menunggu rute aman: muat sekarang
+            // di WebView akun terkaitnya.
+            val pending = pendingChatUrl
+            if (pending != null &&
+                pending.first == activeAccountId
+            ) {
+                pendingChatUrl = null
+                webViews[pending.first]?.loadUrl(pending.second)
+            }
         }
     }
 

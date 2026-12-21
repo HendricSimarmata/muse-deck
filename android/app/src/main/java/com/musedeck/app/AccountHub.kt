@@ -86,7 +86,9 @@ data class HubAccount(
     val sessionStatus: SessionStatus,
     val agentStatus: AgentStatus,
     /** Posisi susunan manual pengguna (indeks di daftar akun). */
-    val manualIndex: Int
+    val manualIndex: Int,
+    /** Folder pengelompok akun, null = tanpa folder. */
+    val folderId: String? = null
 )
 
 /** Angka chip ringkasan hub. Semua dihitung, tidak ada yang dikarang. */
