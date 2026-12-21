@@ -95,22 +95,16 @@ class OrganizeTest {
     }
 
     @Test
-    fun rowsGroupSearchAndCollapse() {
+    fun accountRowsHaveFoldersButNoProjects() {
         val folder = AccountFolder("f1", "Work", collapsed = true)
-        val project = Project(
-            "p1", "Launch",
-            chats = mutableListOf(
-                SavedChat("c1", "Plan", "https://muse.ai/chat/1", "a1")
-            )
-        )
         val accounts = listOf(
             account("a1", "Alpha", folderId = "f1"),
             account("a2", "Beta")
         )
-        // Collapsed folder hides its account; project + chat show.
-        val rows = buildOrgRows(
-            accounts, listOf(folder), listOf(project),
-            "", HubFilter.ALL, HubSort.NAME_ASC
+        // Collapsed folder hides its account; ungrouped shows.
+        val rows = buildAccountRows(
+            accounts, listOf(folder), "",
+            HubFilter.ALL, HubSort.NAME_ASC
         )
         assertTrue(rows.any { it is OrgRow.FolderRow })
         assertFalse(
@@ -118,32 +112,189 @@ class OrganizeTest {
                 it is OrgRow.AccountRow && it.account.id == "a1"
             }
         )
-        assertTrue(rows.any { it is OrgRow.ChatRow })
+        assertTrue(
+            rows.any {
+                it is OrgRow.AccountRow && it.account.id == "a2"
+            }
+        )
+        // Projects/chats never render in the account list.
+        assertFalse(rows.any { it is OrgRow.ProjectRow })
+        assertFalse(rows.any { it is OrgRow.ChatRow })
         // Search by folder name reveals the collapsed account.
-        val byFolder = buildOrgRows(
-            accounts, listOf(folder), listOf(project),
-            "work", HubFilter.ALL, HubSort.NAME_ASC
+        val byFolder = buildAccountRows(
+            accounts, listOf(folder), "work",
+            HubFilter.ALL, HubSort.NAME_ASC
         )
         assertTrue(
             byFolder.any {
                 it is OrgRow.AccountRow && it.account.id == "a1"
             }
         )
-        // Search by chat title finds the chat, not other accounts.
-        val byChat = buildOrgRows(
-            accounts, listOf(folder), listOf(project),
-            "plan", HubFilter.ALL, HubSort.NAME_ASC
-        )
-        assertTrue(byChat.any { it is OrgRow.ChatRow })
-        assertFalse(byChat.any { it is OrgRow.AccountRow })
         // Filter chips still filter accounts inside folders.
-        val sleeping = buildOrgRows(
+        val sleeping = buildAccountRows(
             accounts, listOf(folder.copy(collapsed = false)),
-            listOf(project), "", HubFilter.SLEEPING,
-            HubSort.NAME_ASC
+            "", HubFilter.SLEEPING, HubSort.NAME_ASC
         )
         assertFalse(sleeping.any { it is OrgRow.AccountRow })
-        assertTrue(sleeping.any { it is OrgRow.ProjectRow })
+        assertTrue(sleeping.any { it is OrgRow.FolderRow })
+    }
+
+    @Test
+    fun projectRowsSearchCollapseAndActions() {
+        val project = Project(
+            "p1", "Launch",
+            chats = mutableListOf(
+                SavedChat("c1", "Plan", "https://muse.ai/chat/1", "a1")
+            )
+        )
+        val accounts = listOf(account("a1", "Alpha"))
+        val rows = buildProjectRows(
+            listOf(project), accounts, ""
+        )
+        assertTrue(rows.any { it is OrgRow.ProjectRow })
+        assertTrue(rows.any { it is OrgRow.ProjectActionsRow })
+        assertTrue(rows.any { it is OrgRow.ChatRow })
+        assertFalse(rows.any { it is OrgRow.AccountRow })
+        // Search by chat title finds the chat; by account too.
+        assertTrue(
+            buildProjectRows(listOf(project), accounts, "plan")
+                .any { it is OrgRow.ChatRow }
+        )
+        assertTrue(
+            buildProjectRows(listOf(project), accounts, "alpha")
+                .any { it is OrgRow.ChatRow }
+        )
+        // No match = empty rows (page shows no-match + clear).
+        assertTrue(
+            buildProjectRows(listOf(project), accounts, "zzz")
+                .isEmpty()
+        )
+        // Collapsed project hides actions + chats until searched.
+        val collapsed = project.copy(collapsed = true)
+        val collapsedRows = buildProjectRows(
+            listOf(collapsed), accounts, ""
+        )
+        assertFalse(
+            collapsedRows.any { it is OrgRow.ChatRow }
+        )
+        assertFalse(
+            collapsedRows.any {
+                it is OrgRow.ProjectActionsRow
+            }
+        )
+        assertTrue(
+            buildProjectRows(listOf(collapsed), accounts, "plan")
+                .any { it is OrgRow.ChatRow }
+        )
+        // No projects at all = the PROJECTS empty row.
+        val empty = buildProjectRows(emptyList(), accounts, "")
+        assertEquals(1, empty.size)
+        assertTrue(
+            (empty[0] as OrgRow.EmptyRow).kind ==
+                OrgEmptyKind.PROJECTS
+        )
+        // Empty project = actions + PROJECT empty row.
+        val bare = buildProjectRows(
+            listOf(Project("p2", "Bare")), accounts, ""
+        )
+        assertTrue(bare.any { it is OrgRow.ProjectActionsRow })
+        assertTrue(
+            bare.any {
+                it is OrgRow.EmptyRow &&
+                    it.kind == OrgEmptyKind.PROJECT
+            }
+        )
+    }
+
+    @Test
+    fun captureCandidateAcceptsChatShapedNewUrls() {
+        val baseline = listOf(
+            "https://muse.ai",
+            "https://muse.ai/",
+            "https://muse.ai/chat/old-main"
+        )
+        assertEquals(
+            "https://muse.ai/chat/abc-123",
+            captureCandidate(
+                "https://muse.ai/chat/abc-123", baseline
+            )
+        )
+        // Fragment is stripped from the saved link.
+        assertEquals(
+            "https://muse.ai/c/xyz",
+            captureCandidate("https://muse.ai/c/xyz#frag", baseline)
+        )
+        // One long id-like segment counts; a short word does not.
+        assertTrue(
+            captureCandidate(
+                "https://muse.ai/78d5af70-be3f-44b8", baseline
+            ) != null
+        )
+        assertNull(
+            captureCandidate("https://muse.ai/explore", baseline)
+        )
+    }
+
+    @Test
+    fun captureCandidateRejectsBaselineAndNonChatPages() {
+        val baseline = listOf(
+            "https://muse.ai/",
+            "https://muse.ai/chat/old-main/"
+        )
+        for (seen in listOf(
+            "https://muse.ai/",
+            "https://muse.ai",
+            // Baseline, modulo trailing slash/fragment.
+            "https://muse.ai/chat/old-main#top",
+            "https://muse.ai/chat/old-main",
+            // New-chat page spellings and section pages.
+            "https://muse.ai/chat",
+            "https://muse.ai/chat/new",
+            "https://muse.ai/new",
+            "https://muse.ai/settings/profile",
+            "https://muse.ai/login",
+            "https://muse.ai/auth/callback",
+            "https://muse.ai/s/share-slug",
+            "https://muse.ai/__muse-deck-agent/working",
+            // Foreign / look-alike hosts never capture.
+            "https://evil.example/chat/abc",
+            "https://muse.ai.evil.example/chat/abc",
+            "http://muse.ai/chat/abc",
+            "https://user:pass@muse.ai/chat/abc"
+        )) {
+            assertNull("captured $seen", captureCandidate(seen, baseline))
+        }
+    }
+
+    @Test
+    fun signInUrlsAndSameChatUrl() {
+        assertTrue(looksLikeSignInUrl("https://muse.ai/login"))
+        assertTrue(
+            looksLikeSignInUrl("https://muse.ai/auth/callback")
+        )
+        assertTrue(
+            looksLikeSignInUrl(
+                "https://accounts.google.com/signin"
+            )
+        )
+        assertFalse(
+            looksLikeSignInUrl("https://muse.ai/chat/abc-123")
+        )
+        assertFalse(looksLikeSignInUrl("not a url"))
+        assertTrue(
+            sameChatUrl(
+                "https://muse.ai/chat/abc#top",
+                "https://muse.ai/chat/abc/"
+            )
+        )
+        assertFalse(
+            sameChatUrl(
+                "https://muse.ai/chat/abc",
+                "https://muse.ai/chat/def"
+            )
+        )
+        assertEquals(600_000L, NEW_CHAT_TRACKING_MS)
+        assertEquals(4_000L, NEW_CHAT_SETTLE_MS)
     }
 
     @Test

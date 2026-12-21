@@ -180,6 +180,13 @@ struct AppState {
     /// activity log records route *changes* — not the startup
     /// restore or same-kind auto-reconnects.
     last_applied_route_kind: Mutex<Option<&'static str>>,
+    /// One in-flight "new side chat" capture (memory only): the
+    /// account was opened on the new-chat page and a poll task
+    /// watches its webview URL until the created chat's URL
+    /// appears, the user cancels, or it times out. Never
+    /// persisted — after a restart nothing is being tracked and
+    /// the shell must not claim otherwise.
+    new_chat_tracking: Mutex<Option<NewChatTracking>>,
     /// Identical Windows browser args for every webview, built once
     /// at startup (includes --accept-lang from isolation settings).
     #[cfg(target_os = "windows")]
@@ -215,6 +222,44 @@ struct AccountSnapshot {
     /// Unix seconds when the current agent status began; null
     /// while unknown.
     status_since: Option<u64>,
+}
+
+/// The in-flight new-side-chat capture, as the shell banner
+/// needs it. Names are resolved at start time so the banner
+/// stays readable even if the project/account is renamed (or
+/// deleted — the poll then ends with an honest error event).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewChatTracking {
+    /// Poll-task identity; a stale task whose id no longer
+    /// matches must never capture into a newer tracking.
+    #[serde(skip)]
+    id: String,
+    project_id: String,
+    account_id: String,
+    title: String,
+    project_name: String,
+    account_name: String,
+    /// Unix seconds when tracking gives up (timeout event).
+    expires_at: u64,
+}
+
+/// Outcome of a new-side-chat capture, emitted as
+/// "new-side-chat" so the shell can toast it in the UI language.
+/// `message` is a machine code ("account-gone", "project-gone",
+/// "account-sleeping", "project-full", "save-failed"), never
+/// prose — the shell owns the wording.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewChatEvent {
+    /// "captured" | "already-saved" | "timeout" | "error"
+    status: String,
+    project_id: String,
+    chat_id: Option<String>,
+    title: String,
+    project_name: String,
+    account_name: String,
+    message: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -266,6 +311,10 @@ struct Snapshot {
     /// display order (see organize.rs).
     folders: Vec<organize::AccountFolder>,
     projects: Vec<organize::Project>,
+    /// In-flight new-side-chat capture, if any (see
+    /// NewChatTracking). The shell shows a cancel banner while
+    /// this is set.
+    new_chat_tracking: Option<NewChatTracking>,
     pending_auto_approve: Vec<autoapprove::PendingCard>,
     /// Auto-approve click log, oldest first, capped at 200.
     auto_approve_log: Vec<autoapprove::LogEntry>,
@@ -744,6 +793,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
     let radar = state.agent_radar.lock().unwrap();
     let pending_auto_approve = state.auto_approve_pending.lock().unwrap().clone();
     let now = now_secs();
+    let new_chat_tracking = state.new_chat_tracking.lock().unwrap().clone();
     let store = state.store.lock().unwrap();
     Snapshot {
         accounts: store
@@ -819,6 +869,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         activity: store.state.activity.clone(),
         folders: store.state.folders.clone(),
         projects: store.state.projects.clone(),
+        new_chat_tracking,
         pending_auto_approve,
         auto_approve_log: store.state.auto_approve_log.clone(),
     }
@@ -3230,6 +3281,302 @@ async fn open_saved_chat(
                     .to_string(),
             );
         }
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// How long a new-side-chat capture waits for the created chat's
+/// URL before giving up honestly. Long enough to sign in, think,
+/// and write a first message; the banner counts it down and
+/// Cancel ends it sooner.
+const NEW_CHAT_TRACKING_SECS: u64 = 10 * 60;
+/// After opening the new-chat page (and after a sign-in detour),
+/// URLs seen during this settle window join the baseline instead
+/// of capturing: muse.ai may redirect home to the main chat,
+/// and filing that as the new side chat would be a wrong save.
+const NEW_CHAT_SETTLE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// End the in-flight capture (only if `id` is still the current
+/// one) and tell the shell how it ended.
+fn finish_new_side_chat(
+    app: &AppHandle,
+    id: &str,
+    status: &str,
+    chat_id: Option<String>,
+    message: Option<&str>,
+) {
+    let tracking = {
+        let state = app.state::<AppState>();
+        let mut slot = state.new_chat_tracking.lock().unwrap();
+        match slot.as_ref() {
+            Some(current) if current.id == id => slot.take(),
+            _ => None,
+        }
+    };
+    let Some(tracking) = tracking else {
+        return; // cancelled or superseded; that path already spoke
+    };
+    let _ = app.emit(
+        "new-side-chat",
+        NewChatEvent {
+            status: status.to_string(),
+            project_id: tracking.project_id.clone(),
+            chat_id,
+            title: tracking.title.clone(),
+            project_name: tracking.project_name.clone(),
+            account_name: tracking.account_name.clone(),
+            message: message.map(str::to_string),
+        },
+    );
+    emit_state(app);
+}
+
+/// Poll the tracked account's webview URL until the created
+/// chat's URL appears (stable across two polls), the deadline
+/// passes, or the project/account goes away. The capture rule
+/// itself is organize::capture_candidate (unit-tested); this
+/// loop only owns timing, baseline growth, and persistence.
+async fn poll_new_side_chat(app: AppHandle, id: String, mut baseline: Vec<String>) {
+    let mut settle_until = std::time::Instant::now() + NEW_CHAT_SETTLE;
+    let mut candidate: Option<(String, u32)> = None;
+    let mut sign_in_seen = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let tracking = {
+            let state = app.state::<AppState>();
+            let current = state.new_chat_tracking.lock().unwrap().clone();
+            current
+        };
+        let Some(tracking) = tracking.filter(|t| t.id == id) else {
+            return; // cancelled / superseded / already finished
+        };
+        if now_secs() >= tracking.expires_at {
+            finish_new_side_chat(&app, &id, "timeout", None, None);
+            return;
+        }
+        // The project or account can be deleted/slept mid-wait;
+        // end honestly instead of capturing into nothing.
+        let gone = {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            if !store
+                .state
+                .projects
+                .iter()
+                .any(|p| p.id == tracking.project_id)
+            {
+                Some("project-gone")
+            } else {
+                match store
+                    .state
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == tracking.account_id)
+                {
+                    None => Some("account-gone"),
+                    Some(account) if account.sleeping => Some("account-sleeping"),
+                    Some(_) => None,
+                }
+            }
+        };
+        if let Some(code) = gone {
+            finish_new_side_chat(&app, &id, "error", None, Some(code));
+            return;
+        }
+        // While locked the page is hidden and unreachable; do
+        // not file a capture behind the lock screen. The
+        // deadline still runs, so a long lock ends in timeout.
+        if *app.state::<AppState>().locked.lock().unwrap() {
+            candidate = None;
+            continue;
+        }
+        let Some(webview) = app.get_webview(&account_label(&tracking.account_id)) else {
+            continue; // still being created; deadline still applies
+        };
+        let Ok(url) = webview.url() else {
+            continue;
+        };
+        let url = url.to_string();
+        if looks_like_sign_in_url(&url) {
+            // Sign-in detour: whatever page follows it is the
+            // landing page, not the created chat — re-settle.
+            sign_in_seen = true;
+            candidate = None;
+            if !baseline.contains(&url) {
+                baseline.push(url);
+            }
+            settle_until = std::time::Instant::now() + NEW_CHAT_SETTLE;
+            continue;
+        }
+        if sign_in_seen || std::time::Instant::now() < settle_until {
+            sign_in_seen = false;
+            if !baseline.contains(&url) {
+                baseline.push(url);
+            }
+            continue;
+        }
+        let Some(found) = organize::capture_candidate(&url, &baseline, test_home_active()) else {
+            candidate = None;
+            continue;
+        };
+        // Require the same URL twice in a row: a redirect chain
+        // must not file its first hop.
+        let stable = match &candidate {
+            Some((seen, count)) if *seen == found => *count + 1,
+            _ => 1,
+        };
+        if stable < 2 {
+            candidate = Some((found, stable));
+            continue;
+        }
+        // Capture: re-validate and persist exactly like a pasted
+        // link. Same URL already in this project = already-saved,
+        // never a duplicate.
+        let outcome = {
+            let state = app.state::<AppState>();
+            let mut store = state.store.lock().unwrap();
+            match store
+                .state
+                .projects
+                .iter_mut()
+                .find(|p| p.id == tracking.project_id)
+            {
+                None => Err("project-gone"),
+                Some(project) => {
+                    if let Some(existing) = project.chats.iter().find(|c| c.url == found) {
+                        Ok(("already-saved", Some(existing.id.clone())))
+                    } else if project.chats.len() >= organize::MAX_CHATS_PER_PROJECT {
+                        Err("project-full")
+                    } else {
+                        let chat_id = uuid::Uuid::new_v4().to_string();
+                        project.chats.push(organize::SavedChat {
+                            id: chat_id.clone(),
+                            title: tracking.title.clone(),
+                            url: found,
+                            account_id: tracking.account_id.clone(),
+                        });
+                        match store.save_state() {
+                            Ok(()) => Ok(("captured", Some(chat_id))),
+                            Err(_) => Err("save-failed"),
+                        }
+                    }
+                }
+            }
+        };
+        match outcome {
+            Ok((status, chat_id)) => finish_new_side_chat(&app, &id, status, chat_id, None),
+            Err(code) => finish_new_side_chat(&app, &id, "error", None, Some(code)),
+        }
+        return;
+    }
+}
+
+/// Start a new side chat for a project: wake/switch to the chosen
+/// account, open the muse.ai new-chat page (home) in its own
+/// webview, and track that webview's URL until the created
+/// chat's URL appears — then file {title, link, account} into
+/// the project with no pasting. One capture at a time; Cancel
+/// and the 10-minute timeout end it honestly. Fail-closed route
+/// rules are untouched: while the route is blocked the page
+/// simply does not load, and tracking waits or times out.
+#[tauri::command]
+async fn start_new_side_chat(
+    app: AppHandle,
+    project_id: String,
+    account_id: String,
+    title: String,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    let title = organize::clean_title(&title)?;
+    if app
+        .state::<AppState>()
+        .new_chat_tracking
+        .lock()
+        .unwrap()
+        .is_some()
+    {
+        return Err(
+            "A new side chat is already being tracked. Cancel it first, or finish it.".to_string(),
+        );
+    }
+    let (project_name, account_name, last_url) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        check_chat_account(&store, &account_id)?;
+        let Some(project) = store.state.projects.iter().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        if project.chats.len() >= organize::MAX_CHATS_PER_PROJECT {
+            return Err("That project is full.".to_string());
+        }
+        let account = store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .expect("checked above");
+        (
+            project.name.clone(),
+            account.name.clone(),
+            account.last_url.clone(),
+        )
+    };
+    // Wake/switch first (same path as opening a saved chat), so
+    // the webview exists and the fail-closed visibility applies.
+    switch_account(app.clone(), account_id.clone()).await?;
+    let Some(webview) = app.get_webview(&account_label(&account_id)) else {
+        return Err(
+            "That account's page could not be opened yet. Try opening the account first."
+                .to_string(),
+        );
+    };
+    // Baseline: where the account was, plus the new-chat home.
+    // The settle window in the poll adds wherever it lands.
+    let mut baseline = vec![home_url(), HOME_URL.to_string()];
+    if let Ok(url) = webview.url() {
+        baseline.push(url.to_string());
+    }
+    if let Some(last_url) = last_url {
+        baseline.push(last_url);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    {
+        let state = app.state::<AppState>();
+        *state.new_chat_tracking.lock().unwrap() = Some(NewChatTracking {
+            id: id.clone(),
+            project_id,
+            account_id,
+            title,
+            project_name,
+            account_name,
+            expires_at: now_secs() + NEW_CHAT_TRACKING_SECS,
+        });
+    }
+    let home = Url::parse(&home_url()).map_err(|e| e.to_string())?;
+    if let Err(error) = webview.navigate(home) {
+        // Nothing to track if the page never opens: clear the
+        // slot so the banner cannot claim a dead capture.
+        let state = app.state::<AppState>();
+        *state.new_chat_tracking.lock().unwrap() = None;
+        emit_state(&app);
+        return Err(format!("The new-chat page could not be opened: {error}"));
+    }
+    tauri::async_runtime::spawn(poll_new_side_chat(app.clone(), id, baseline));
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Cancel the in-flight capture. The account page stays where it
+/// is; nothing is filed. No event: the shell that asked to
+/// cancel shows its own confirmation.
+#[tauri::command]
+async fn cancel_new_side_chat(app: AppHandle) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        *state.new_chat_tracking.lock().unwrap() = None;
     }
     emit_state(&app);
     Ok(snapshot(&app))
@@ -6002,6 +6349,7 @@ pub fn run() {
                 auto_approve_clicked: Mutex::new(std::collections::HashSet::new()),
                 auto_approve_approved: Mutex::new(std::collections::HashMap::new()),
                 last_applied_route_kind: Mutex::new(None),
+                new_chat_tracking: Mutex::new(None),
                 #[cfg(target_os = "windows")]
                 browser_args: browser_args.clone(),
             });
@@ -6209,6 +6557,8 @@ pub fn run() {
             delete_saved_chat,
             move_saved_chat,
             open_saved_chat,
+            start_new_side_chat,
+            cancel_new_side_chat,
             restore_organize,
             set_auto_approve,
             trust_auto_approve,

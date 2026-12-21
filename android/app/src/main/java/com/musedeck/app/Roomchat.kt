@@ -367,6 +367,42 @@ fun roomClosedFromInfo(obj: JSONObject?): Boolean {
     return false
 }
 
+/**
+ * Room actions whose RPCs only exist in the newest schema.sql:
+ * close/reopen/delete/leave, rename room, member rotate/rename/
+ * remove, task edit/delete. On an old schema these buttons must
+ * explain the re-Run at click time; letting them confirm-then-404
+ * into a status banner at the top of a long page reads as a dead
+ * button. Create/join/add-member/set-mode/post/check/task-create/
+ * task-update exist in the old schema and stay ungated.
+ */
+val NEW_SCHEMA_ROOM_ACTIONS = setOf(
+    "close", "reopen", "delete", "leave", "rename_room",
+    "rotate_token", "rename_member", "remove_member",
+    "task_edit", "task_delete"
+)
+
+/** True when [action] cannot work until schema.sql is re-Run. */
+fun oldSchemaBlocks(action: String, oldSchema: Boolean): Boolean =
+    oldSchema && action in NEW_SCHEMA_ROOM_ACTIONS
+
+/**
+ * Our own role as presence reports it, or null when presence
+ * does not name us. Presence knows the real role even on the
+ * old schema; without deriving it, a stale stored role (e.g.
+ * "agent" from before a re-join as owner) hides the owner
+ * buttons forever, because room_info is the only other source
+ * and it is exactly what 404s there. Same fix as desktop.
+ */
+fun roleFromPresence(
+    members: List<Pair<String, String>>,
+    myName: String
+): String? {
+    if (myName.isBlank()) return null
+    return members.firstOrNull { it.first == myName }
+        ?.second?.takeIf { it.isNotBlank() }
+}
+
 /** Relay modes the server enforces in roomchat_post. */
 val ROOM_MODES = listOf("parallel", "chain", "single")
 

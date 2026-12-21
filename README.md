@@ -100,7 +100,14 @@ from this repository's releases page, and check the file against
   VLESS/VMess link, or an SSH tunnel to your own VPS, under
   **Other route options** with the same protection. WireGuard
   stays the simple default.
-- **Folders + projects** — group accounts into collapsible folders and keep saved side chats in projects; clicking a saved chat wakes its account and opens the chat there.
+- **Folders + projects** — group accounts into collapsible
+  folders, and keep side chats in projects on their own full
+  page (its own menu entry / tab, with its own search). Start a
+  **new side chat** from a project: pick the account, send your
+  first message, and the chat is filed into the project by
+  itself — no link to copy (pasting a muse.ai link still
+  works). Clicking a saved chat wakes its account and opens the
+  chat there.
 - **Comforts** — sign-in e-mail autofill (never a stored
   password), optional session-cookie import, custom download
   folder, notifications with sound on by default, encrypted

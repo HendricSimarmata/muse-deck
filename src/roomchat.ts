@@ -254,6 +254,27 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   const isClosed = () => info?.closed ?? active()?.closed ?? false;
   const status = (m: string) => { $("room-status").textContent = m; };
   const saveStatus = (m: string) => { $("room-save-status").textContent = m; };
+  /** Action outcomes must be visible where the user clicked: the
+   *  status line sits at the top of a long page, far from the
+   *  danger row, so a failure written only there reads as a dead
+   *  button. Toast it as well. */
+  const announce = (m: string) => { status(m); toast(m); };
+  /** Close/reopen/delete/leave/rename/member-admin/task-edit RPCs
+   *  only exist in the newest schema.sql. On an old schema those
+   *  buttons must say so at click time instead of opening a confirm
+   *  modal whose RPC then 404s into the off-screen status line. */
+  const schemaGate = (): boolean => {
+    if (!schemaOutdated) return false;
+    announce(t("roomSchemaOutdated"));
+    return true;
+  };
+  /** A gated action that still 404s (schema state was unknown or
+   *  stale) flips the known state so the next click is gated and
+   *  the warning banner shows. */
+  const noteActionError = (e: unknown) => {
+    if (isSchemaOutdated(e)) { schemaOutdated = true; renderAll(); }
+    announce(friendly(e));
+  };
   const roleLabel = (r: string) =>
     t(r === "owner" ? "roomRoleOwner" : r === "agent" ? "roomRoleAgent"
       : r === "observer" ? "roomRoleObserver" : "roomRoleUnknown");
@@ -309,6 +330,19 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     title: string; body: string; confirmLabel: string;
     danger?: boolean; inputLabel?: string; inputValue?: string; inputMax?: number;
   }): Promise<string | null> {
+    // A second ask while one is open must settle the first as
+    // cancelled; overwriting modalResolve left its handler awaiting
+    // forever, which read as a dead button.
+    if (modalResolve) closeModal(null);
+    // The backdrop lives inside #app in index.html, and main.ts
+    // makes #app inert while any other overlay (tour, inbox,
+    // sheet, lock, picker) is open — an inert room modal is
+    // visible but unclickable. Portal it to <body>, like every
+    // other overlay, so it can never be trapped that way.
+    const backdrop = $("room-modal-backdrop");
+    if (backdrop.parentElement !== document.body) {
+      document.body.appendChild(backdrop);
+    }
     modalOpener = document.activeElement as HTMLElement;
     $("room-modal-title").textContent = opts.title;
     $("room-modal-body").textContent = opts.body;
@@ -322,10 +356,15 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const confirm = $("room-modal-confirm") as HTMLButtonElement;
     confirm.textContent = opts.confirmLabel;
     confirm.className = `btn ${opts.danger ? "btn-danger" : "btn-primary"}`;
-    $("room-modal-backdrop").classList.remove("hidden");
+    // Register the resolver before showing/focusing: a focus or
+    // key handler firing in between must find a live modal.
+    const promise = new Promise<string | null>((resolve) => {
+      modalResolve = resolve;
+    });
+    backdrop.classList.remove("hidden");
     (opts.inputLabel ? input("room-modal-input") : confirm).focus();
     if (opts.inputLabel) input("room-modal-input").select();
-    return new Promise((resolve) => { modalResolve = resolve; });
+    return promise;
   }
   $("room-modal-cancel").addEventListener("click", () => closeModal(null));
   $("room-modal-confirm").addEventListener("click", () =>
@@ -741,13 +780,14 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     persist();
     resetRoomView();
     renderAll();
-    status(message);
+    announce(message);
     void poll(true);
   }
 
   $("room-rename-btn").addEventListener("click", async () => {
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
+    if (schemaGate()) return;
     const title = input("room-rename-input").value.trim().slice(0, 200);
     busy("room-rename-btn", true, t("roomWorking"));
     try {
@@ -757,8 +797,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       persist();
       roomListSig = "";
       renderAll();
-      status(t("roomRenamed", { title: displayTitle(entry) }));
-    } catch (e) { status(friendly(e)); }
+      announce(t("roomRenamed", { title: displayTitle(entry) }));
+    } catch (e) { noteActionError(e); }
     finally { busy("room-rename-btn", false, t("roomRenameBtn")); renderCurrent(); }
   });
 
@@ -785,6 +825,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   $("room-close-btn").addEventListener("click", async () => {
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
+    if (schemaGate()) return;
     const yes = await askModal({
       title: t("roomConfirmCloseTitle"), body: t("roomConfirmCloseBody"),
       confirmLabel: t("roomCloseBtn"),
@@ -797,13 +838,14 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       persist();
       roomListSig = ""; tasksSig = "";
       renderAll();
-      status(t("roomClosedDone"));
-    } catch (e) { status(friendly(e)); }
+      announce(t("roomClosedDone"));
+    } catch (e) { noteActionError(e); }
   });
 
   $("room-reopen-btn").addEventListener("click", async () => {
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
+    if (schemaGate()) return;
     busy("room-reopen-btn", true, t("roomWorking"));
     try {
       await rpc(store, "roomchat_reopen_room", auth(entry));
@@ -812,15 +854,16 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       persist();
       roomListSig = ""; tasksSig = "";
       renderAll();
-      status(t("roomReopenedDone"));
+      announce(t("roomReopenedDone"));
       void poll(true);
-    } catch (e) { status(friendly(e)); }
+    } catch (e) { noteActionError(e); }
     finally { busy("room-reopen-btn", false, t("roomReopenBtn")); renderCurrent(); }
   });
 
   $("room-delete-btn").addEventListener("click", async () => {
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
+    if (schemaGate()) return;
     const title = displayTitle(entry);
     const yes = await askModal({
       title: t("roomConfirmDeleteTitle"),
@@ -831,12 +874,13 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     try {
       await rpc(store, "roomchat_delete_room", auth(entry));
       await removeActiveLocally(t("roomDeletedDone", { title }));
-    } catch (e) { status(friendly(e)); }
+    } catch (e) { noteActionError(e); }
   });
 
   $("room-leave-btn").addEventListener("click", async () => {
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
+    if (schemaGate()) return;
     const title = displayTitle(entry);
     const yes = await askModal({
       title: t("roomConfirmLeaveTitle"),
@@ -847,7 +891,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     try {
       await rpc(store, "roomchat_leave", auth(entry));
       await removeActiveLocally(t("roomLeftDone", { title }));
-    } catch (e) { status(friendly(e)); }
+    } catch (e) { noteActionError(e); }
   });
 
   // ---- members ------------------------------------------------------
@@ -912,6 +956,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (!btn || !entry) return;
     const name = btn.dataset.member ?? "";
     const action = btn.dataset.memberAction;
+    // Copy works on any schema; rotate/rename/remove are new RPCs.
+    if (action !== "copy" && schemaGate()) return;
     try {
       if (action === "copy") {
         const link = entry.links[name];
@@ -991,9 +1037,11 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      status(/already exists/i.test(msg)
-        ? t("roomNameTaken", { name: input("room-modal-input").value.trim() || name })
-        : friendly(e));
+      if (/already exists/i.test(msg)) {
+        announce(t("roomNameTaken", { name: input("room-modal-input").value.trim() || name }));
+      } else {
+        noteActionError(e);
+      }
     }
   });
 
@@ -1043,6 +1091,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (!entry) return;
     const editBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-task-edit]");
     const delBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-task-delete]");
+    if ((editBtn || delBtn) && schemaGate()) return;
     try {
       if (editBtn) {
         const task = tasks.find((x) => x.id === Number(editBtn.dataset.taskEdit));
@@ -1076,10 +1125,10 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         tasks = tasks.filter((x) => x.id !== task.id);
         tasksSig = "";
         renderTasks();
-        status(t("roomTaskDeleted"));
+        announce(t("roomTaskDeleted"));
         void poll(true);
       }
-    } catch (e) { status(friendly(e)); }
+    } catch (e) { noteActionError(e); }
   });
 
   // ---- chat stream + polling -----------------------------------------
@@ -1271,6 +1320,17 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
             members = (pres.members || []).map((m) => ({
               name: m.name, role: m.role || "", online: !!m.online, revoked: false,
             }));
+            // Presence knows our own role even on the old schema.
+            // Without this, a stale stored role (e.g. "agent" from
+            // before a re-join as owner) disabled the owner buttons
+            // forever, because room_info is the only other source
+            // and it is exactly what 404s here.
+            const self = members.find((m) => m.name === entry.name);
+            if (self?.role && self.role !== entry.role) {
+              entry.role = self.role;
+              persist();
+              roomListSig = "";
+            }
           } else throw e;
         }
       }

@@ -7,8 +7,9 @@ import java.net.URI
  *
  * Modul murni (tanpa Android) supaya aturannya bisa di-unit-test
  * dan sama dengan desktop (src-tauri/src/organize.rs): folder
- * mengelompokkan akun (hapus folder tidak menghapus akun),
- * project berisi side chat {judul, link muse.ai, akun terkait}.
+ * mengelompokkan akun (hapus folder tidak menghapus akun, tetap
+ * di layar Akun), project berisi side chat {judul, link
+ * muse.ai, akun terkait} di layar Project sendiri.
  * Link hanya https://muse.ai — subdomain, kredensial, port
  * lain, dan host mirip (muse.ai.evil.example) ditolak, supaya
  * chat tersimpan tidak pernah jadi jalan memuat halaman asing
@@ -164,8 +165,10 @@ sealed interface OrgRow {
         val inFolder: Boolean
     ) : OrgRow
 
-    data object ProjectsHeadRow : OrgRow
     data class ProjectRow(val project: Project) : OrgRow
+
+    /** Tombol "+ Side chat baru" + "Tempel link…" per project. */
+    data class ProjectActionsRow(val project: Project) : OrgRow
     data class ChatRow(
         val project: Project,
         val chat: SavedChat
@@ -201,17 +204,16 @@ fun visibleOrgAccounts(
 }
 
 /**
- * Susun baris hub: folder (urutan tersimpan) + akunnya, akun
- * tanpa folder, lalu seksi Project + chat tersimpan. Mencari
- * membuka lipatan secara visual (keadaan lipat tersimpan tidak
- * diubah) dan mencakup nama folder/project, judul/link chat,
- * dan nama akun terkait. Filter chip menyaring akun saja;
- * project tetap tampil.
+ * Susun baris layar Akun: folder (urutan tersimpan) + akunnya,
+ * lalu akun tanpa folder. Project TIDAK di sini lagi — project
+ * punya layar sendiri (buildProjectRows), sama seperti desktop.
+ * Mencari membuka lipatan secara visual (keadaan lipat
+ * tersimpan tidak diubah) dan mencakup nama folder. Filter
+ * chip menyaring akun saja.
  */
-fun buildOrgRows(
+fun buildAccountRows(
     accounts: List<HubAccount>,
     folders: List<AccountFolder>,
-    projects: List<Project>,
     query: String,
     filter: HubFilter,
     sort: HubSort
@@ -264,9 +266,27 @@ fun buildOrgRows(
     ungrouped.forEach {
         rows.add(OrgRow.AccountRow(it, inFolder = false))
     }
+    return rows
+}
 
+/**
+ * Susun baris layar Project: project (urutan tersimpan) +
+ * tombol aksi + chat tersimpan. Mencari membuka lipatan
+ * secara visual dan mencakup nama project, judul/link chat,
+ * dan nama akun terkait. Tanpa project sama sekali = baris
+ * kosong PROJECTS (halaman menampilkan penjelasan + tombol
+ * buat); pencarian tanpa hasil = daftar kosong (halaman
+ * menampilkan "tidak ada yang cocok" + hapus pencarian).
+ */
+fun buildProjectRows(
+    projects: List<Project>,
+    accounts: List<HubAccount>,
+    query: String
+): List<OrgRow> {
+    val q = query.trim().lowercase()
+    val searching = q.isNotEmpty()
     val accountName = accounts.associate { it.id to it.name }
-    val projectRows = mutableListOf<OrgRow>()
+    val rows = mutableListOf<OrgRow>()
     for (project in projects) {
         val projectMatches = searching &&
             project.name.lowercase().contains(q)
@@ -280,21 +300,148 @@ fun buildOrgRows(
         if (searching && !projectMatches && chats.isEmpty()) {
             continue
         }
-        projectRows.add(OrgRow.ProjectRow(project))
+        rows.add(OrgRow.ProjectRow(project))
         if (project.collapsed && !searching) continue
+        rows.add(OrgRow.ProjectActionsRow(project))
         chats.forEach {
-            projectRows.add(OrgRow.ChatRow(project, it))
+            rows.add(OrgRow.ChatRow(project, it))
         }
         if (chats.isEmpty() && !searching) {
-            projectRows.add(OrgRow.EmptyRow(OrgEmptyKind.PROJECT))
+            rows.add(OrgRow.EmptyRow(OrgEmptyKind.PROJECT))
         }
     }
-    if (!searching || projectRows.isNotEmpty()) {
-        rows.add(OrgRow.ProjectsHeadRow)
-        rows.addAll(projectRows)
-        if (!searching && projects.isEmpty()) {
-            rows.add(OrgRow.EmptyRow(OrgEmptyKind.PROJECTS))
-        }
+    if (!searching && projects.isEmpty()) {
+        rows.add(OrgRow.EmptyRow(OrgEmptyKind.PROJECTS))
     }
     return rows
+}
+
+// ---------------- Side chat baru: pelacakan URL ----------------
+
+/** Berapa lama pelacakan side chat baru menunggu (10 menit,
+ *  sama dengan desktop NEW_CHAT_TRACKING_SECS). */
+const val NEW_CHAT_TRACKING_MS = 10L * 60L * 1000L
+
+/** Jendela tenang sesudah halaman chat baru dibuka: URL yang
+ *  mendarat di jendela ini masuk baseline, bukan tertangkap
+ *  (desktop NEW_CHAT_SETTLE). */
+const val NEW_CHAT_SETTLE_MS = 4_000L
+
+/** Jeda poll URL WebView akun yang dilacak. */
+const val NEW_CHAT_POLL_MS = 800L
+
+/** Segmen pertama yang jelas bukan chat: login, setelan/akun,
+ *  bantuan, snapshot share, jalur sinyal aplikasi sendiri.
+ *  Sama dengan desktop NON_CHAT_FIRST_SEGMENTS. */
+private val NON_CHAT_FIRST_SEGMENTS = setOf(
+    "login", "signin", "sign-in", "auth", "settings", "account",
+    "accounts", "profile", "help", "support", "pricing",
+    "download", "explore", "home", "main", "chats", "s", "share",
+    "leak"
+)
+
+private fun parseUri(raw: String): URI? = try {
+    URI(raw.trim())
+} catch (e: Exception) {
+    null
+}
+
+private fun pathSegments(uri: URI): List<String> =
+    (uri.path ?: "").split('/')
+        .filter { it.isNotEmpty() }
+        .map { it.lowercase() }
+
+/** Kunci perbandingan URL: fragment + garis miring akhir tidak
+ *  membuat chat berbeda. */
+private fun chatUrlKey(raw: String): String? {
+    val uri = parseUri(raw) ?: return null
+    val path = (uri.rawPath ?: "").removeSuffix("/")
+    val query = uri.rawQuery?.let { "?$it" } ?: ""
+    return "${uri.scheme?.lowercase()}://" +
+        "${uri.host?.lowercase()}$path$query"
+}
+
+/** Dua link menunjuk chat yang sama (fragment/slash diabaikan)? */
+fun sameChatUrl(a: String, b: String): Boolean {
+    val ka = chatUrlKey(a)
+    return ka != null && ka == chatUrlKey(b)
+}
+
+/**
+ * URL ini halaman login (detour sign-in)? Sesudah login,
+ * halaman pendaratannya bukan chat yang baru dibuat, jadi
+ * pelacakan harus tenang ulang. Mencakup segmen login di
+ * muse.ai (aturan desktop looks_like_sign_in_url) dan host
+ * login eksternal yang memang dibuka di dalam WebView akun.
+ */
+fun looksLikeSignInUrl(raw: String): Boolean {
+    val uri = parseUri(raw) ?: return false
+    val host = uri.host?.lowercase() ?: return false
+    if (host in setOf(
+            "accounts.google.com", "appleid.apple.com",
+            "login.microsoftonline.com"
+        )
+    ) {
+        return true
+    }
+    return pathSegments(uri).any {
+        it in setOf("login", "signin", "sign-in", "auth")
+    }
+}
+
+/**
+ * Putuskan apakah URL akun saat ini adalah side chat baru yang
+ * diminta dilacak. Bentuk URL chat muse.ai bukan kontrak
+ * terdokumentasi, jadi aturannya berbasis bentuk, bukan pola
+ * persis (sama dengan desktop capture_candidate):
+ *
+ * - https di muse.ai persis (aturan link tempel yang sama);
+ * - bukan salah satu URL baseline (halaman asal akun, beranda
+ *   chat baru, dan tempat mendarat sesudah dibuka);
+ * - path yang tampak seperti chat tertentu: minimal dua
+ *   segmen (mis. /chat/<id>), atau satu segmen panjang mirip
+ *   id. Halaman seksi polos (/chat, /chat/new, /settings, …)
+ *   dan halaman login tidak pernah dihitung.
+ *
+ * Mengembalikan URL yang disimpan (fragment dibuang), atau
+ * null untuk terus menunggu. Tebakan salah akan mengarsipkan
+ * chat yang salah, jadi yang ambigu terus menunggu dan
+ * pemanggil timeout dengan jujur.
+ */
+fun captureCandidate(
+    raw: String,
+    baseline: List<String>
+): String? {
+    if (!isValidMuseChatUrl(raw)) return null
+    val uri = parseUri(raw) ?: return null
+    val segments = pathSegments(uri)
+    val first = segments.firstOrNull() ?: return null
+    if (first in NON_CHAT_FIRST_SEGMENTS ||
+        first.startsWith("__muse-deck")
+    ) {
+        return null
+    }
+    // Halaman chat baru itu sendiri, bagaimanapun ejaannya.
+    if (segments.size == 1 &&
+        first in setOf("chat", "new", "new-chat", "c")
+    ) {
+        return null
+    }
+    if (segments.size == 2 &&
+        segments[1] in setOf("new", "new-chat") &&
+        first in setOf("chat", "c")
+    ) {
+        return null
+    }
+    val chatShaped = segments.size >= 2 ||
+        (segments.size == 1 && first.length >= 12 &&
+            first.all {
+                (it.isLetterOrDigit() && it.code < 128) ||
+                    it == '-' || it == '_'
+            })
+    if (!chatShaped) return null
+    val key = chatUrlKey(raw) ?: return null
+    if (baseline.any { chatUrlKey(it) == key }) return null
+    val query = uri.rawQuery?.let { "?$it" } ?: ""
+    return "https://muse.ai${uri.rawPath ?: ""}$query"
 }

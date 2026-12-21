@@ -254,4 +254,41 @@ class RoomchatTest {
         assertEquals("2.0 MB", formatMediaBytes(2L * 1024 * 1024))
         assertEquals(512 * 1024, MEDIA_CHUNK_BYTES)
     }
+
+    @Test
+    fun `old schema blocks only new-schema room actions`() {
+        // Field report a031e30: close/leave/delete buttons looked
+        // dead on an old schema (RPCs do not exist there yet).
+        // They must be gated at tap time with an explanation.
+        for (action in listOf(
+            "close", "reopen", "delete", "leave", "rename_room",
+            "rotate_token", "rename_member", "remove_member",
+            "task_edit", "task_delete"
+        )) {
+            assertTrue(action, oldSchemaBlocks(action, oldSchema = true))
+            assertFalse(action, oldSchemaBlocks(action, oldSchema = false))
+        }
+        // Actions that already existed in the old schema stay usable.
+        for (action in listOf(
+            "create", "join", "add_member", "set_mode", "post",
+            "check", "task_create", "task_update", "presence"
+        )) {
+            assertFalse(action, oldSchemaBlocks(action, oldSchema = true))
+        }
+    }
+
+    @Test
+    fun `own role derives from presence on old schema`() {
+        // Stale stored role + old schema (room_info 404s) hid
+        // the owner buttons forever; presence knows the truth.
+        val members = listOf(
+            "Dre" to "owner", "Bot" to "agent", "Ghost" to ""
+        )
+        assertEquals("owner", roleFromPresence(members, "Dre"))
+        assertEquals("agent", roleFromPresence(members, "Bot"))
+        assertNull(roleFromPresence(members, "Ghost"))
+        assertNull(roleFromPresence(members, "Nobody"))
+        assertNull(roleFromPresence(members, ""))
+        assertNull(roleFromPresence(emptyList(), "Dre"))
+    }
 }

@@ -272,6 +272,36 @@ the provider config are always forwarded to wireproxy.
   a Tauri sidecar (`externalBin`).
 - Names are sanitized against path traversal and control characters.
 
+## Projects page, side-chat tracking, room schema gate
+
+- Projects are a full page on both platforms (desktop: rail
+  entry, the account column hides like the Room page; Android:
+  its own bottom tab). Folders stay with the account list; the
+  account search no longer covers projects/chats — the Projects
+  page carries its own search, create button, and Undo bar.
+- New-side-chat tracking is a bounded poll of the chosen
+  account's own webview URL (desktop: backend task in
+  `src-tauri/src/lib.rs`; Android: `NewChatTracking` in
+  MainActivity). The capture decision is pure and shared by
+  shape (`capture_candidate` in `organize.rs`, Kotlin twin in
+  `Organize.kt`): baseline URLs, section/sign-in/settings/
+  share/app-signal pages, and non-muse.ai hosts never capture;
+  only a new chat-shaped URL files the chat (fragment
+  stripped, duplicates suppressed). Timeout, cancel, deleted
+  account/project, slept account, or a full project all end
+  tracking with nothing saved and a plain-language reason.
+  State is in-memory only — a restart ends tracking, and the
+  paste-link path remains the durable fallback.
+- Room actions split by schema generation: create/join/
+  add-member/set-mode/post/check/task-create/task-update work
+  on the old schema; close/reopen/delete/leave, rename room,
+  member rotate/rename/remove, and task edit/delete need the
+  newest `schema.sql`. Both platforms retain the old-schema
+  verdict (`schemaOutdated` / `oldSchema`) and gate those
+  buttons at click time with the re-Run explanation; a surprise
+  404 flips the verdict. Presence supplies the user's own role
+  when `room_info` is the RPC that 404s.
+
 ## Build & release
 
 - CI (`.github/workflows/ci.yml`): typecheck + frontend build, `cargo

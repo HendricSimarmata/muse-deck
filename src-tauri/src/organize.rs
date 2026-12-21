@@ -261,6 +261,102 @@ pub fn reorder<T>(items: &mut Vec<T>, from: usize, to: usize) -> Result<(), Stri
     Ok(())
 }
 
+/// Compare URLs for capture purposes: fragment and a trailing
+/// slash do not make a different chat.
+fn url_key(url: &url::Url) -> String {
+    let mut key = url.clone();
+    key.set_fragment(None);
+    let text = key.to_string();
+    text.strip_suffix('/').unwrap_or(&text).to_string()
+}
+
+/// First path segments that are plainly not a chat: sign-in,
+/// settings/account pages, help, share snapshots, and this app's
+/// own signal paths. Unknown single-word pages are also rejected
+/// by the shape rule in `capture_candidate` below.
+const NON_CHAT_FIRST_SEGMENTS: &[&str] = &[
+    "login", "signin", "sign-in", "auth", "settings", "account", "accounts", "profile", "help",
+    "support", "pricing", "download", "explore", "home", "main", "chats", "s", "share", "leak",
+];
+
+/// Decide whether the account page's current URL is the newly
+/// created side chat the user asked us to track. The exact
+/// muse.ai chat URL shape is not a documented contract, so the
+/// rule is deliberately shape-based, not pattern-based:
+///
+/// - https on muse.ai itself (the same rule as a pasted link),
+///   or — only while the loopback smoke home is active — http on
+///   127.0.0.1/localhost, so the flow can be smoke-tested locally;
+/// - not one of the baseline URLs (the page the account was on,
+///   the new-chat home, and whatever it settled on after opening);
+/// - a path that looks like a specific chat: at least two
+///   segments (e.g. /chat/<id>), or one long id-like segment.
+///   Bare section pages (/chat, /chat/new, /settings, …) and
+///   sign-in pages never count.
+///
+/// Returns the URL to save (fragment stripped), or None to keep
+/// waiting. A wrong guess here would file the wrong chat, so
+/// anything ambiguous keeps waiting and the caller times out
+/// honestly instead.
+pub fn capture_candidate(raw: &str, baseline: &[String], allow_loopback: bool) -> Option<String> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let loopback = allow_loopback
+        && url.scheme() == "http"
+        && matches!(host.as_str(), "127.0.0.1" | "localhost");
+    if !loopback {
+        // Real captures obey exactly the saved-link rule.
+        validate_muse_url(raw).ok()?;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|parts| {
+            parts
+                .filter(|part| !part.is_empty())
+                .map(|part| part.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let first = segments.first()?;
+    if NON_CHAT_FIRST_SEGMENTS.contains(&first.as_str()) || first.starts_with("__muse-deck") {
+        return None;
+    }
+    // The new-chat page itself, however it is spelled.
+    if segments.len() == 1 && matches!(first.as_str(), "chat" | "new" | "new-chat" | "c") {
+        return None;
+    }
+    if segments.len() == 2
+        && matches!(segments[1].as_str(), "new" | "new-chat")
+        && matches!(first.as_str(), "chat" | "c")
+    {
+        return None;
+    }
+    let chat_shaped = segments.len() >= 2
+        || (segments.len() == 1
+            && first.len() >= 12
+            && first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    if !chat_shaped {
+        return None;
+    }
+    let key = url_key(&url);
+    let in_baseline = baseline.iter().any(|seen| {
+        url::Url::parse(seen)
+            .map(|seen| url_key(&seen) == key)
+            .unwrap_or(false)
+    });
+    if in_baseline {
+        return None;
+    }
+    let mut saved = url.clone();
+    saved.set_fragment(None);
+    Some(saved.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +464,68 @@ mod tests {
         reorder(&mut items, 2, 99).unwrap();
         assert_eq!(items, ["b", "c", "a"]);
         assert!(reorder(&mut items, 9, 0).is_err());
+    }
+
+    #[test]
+    fn capture_candidate_accepts_chat_shaped_new_urls() {
+        let baseline = vec![
+            "https://muse.ai/".to_string(),
+            "https://muse.ai/chat/old-main".to_string(),
+        ];
+        assert_eq!(
+            capture_candidate("https://muse.ai/chat/abc-123", &baseline, false).as_deref(),
+            Some("https://muse.ai/chat/abc-123")
+        );
+        assert_eq!(
+            capture_candidate("https://muse.ai/c/xyz#frag", &baseline, false).as_deref(),
+            Some("https://muse.ai/c/xyz")
+        );
+        // One long id-like segment counts; a short word does not.
+        assert!(
+            capture_candidate("https://muse.ai/78d5af70-be3f-44b8", &baseline, false).is_some()
+        );
+        assert!(capture_candidate("https://muse.ai/explore", &baseline, false).is_none());
+    }
+
+    #[test]
+    fn capture_candidate_rejects_baseline_and_non_chat_pages() {
+        let baseline = vec![
+            "https://muse.ai/".to_string(),
+            "https://muse.ai/chat/old-main/".to_string(),
+        ];
+        for seen in [
+            "https://muse.ai/",
+            "https://muse.ai",
+            // Baseline, modulo trailing slash/fragment.
+            "https://muse.ai/chat/old-main#top",
+            // New-chat page spellings and section pages.
+            "https://muse.ai/chat",
+            "https://muse.ai/chat/new",
+            "https://muse.ai/new",
+            "https://muse.ai/settings/profile",
+            "https://muse.ai/login",
+            "https://muse.ai/auth/callback",
+            "https://muse.ai/s/share-slug",
+            "https://muse.ai/__muse-deck-agent/working",
+            // Foreign / look-alike hosts never capture.
+            "https://evil.example/chat/abc",
+            "https://muse.ai.evil.example/chat/abc",
+            "http://muse.ai/chat/abc",
+        ] {
+            assert!(
+                capture_candidate(seen, &baseline, false).is_none(),
+                "captured {seen}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_candidate_loopback_only_for_smoke_home() {
+        let baseline = vec!["http://127.0.0.1:8765/".to_string()];
+        assert!(capture_candidate("http://127.0.0.1:8765/chat/smoke-1", &baseline, true).is_some());
+        assert!(
+            capture_candidate("http://127.0.0.1:8765/chat/smoke-1", &baseline, false).is_none()
+        );
     }
 
     #[test]

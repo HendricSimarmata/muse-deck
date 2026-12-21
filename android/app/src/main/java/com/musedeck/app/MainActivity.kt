@@ -186,22 +186,77 @@ class MainActivity : AppCompatActivity() {
         toast(s("Sudah diurungkan.", "Undone."))
     }
 
-    /** Bar Urungkan di layar Akun (toast Android tidak bisa
-     *  diklik): teks + tombol Urungkan + tutup, hilang sendiri. */
+    /** Bar Urungkan (toast Android tidak bisa diklik): teks +
+     *  tombol Urungkan + tutup, hilang sendiri. Tampil di layar
+     *  Akun DAN Project — menghapus project dari layar Project
+     *  tidak boleh menyembunyikan Urungkannya di layar Akun. */
     private fun showUndoBar(
         text: String,
         capture: OrganizeCapture
     ) {
         hubUndoText?.text = text
+        projectsUndoText?.text = text
         hubUndoAction = { restoreOrganize(capture) }
         hubUndoBar?.visibility = View.VISIBLE
+        projectsUndoBar?.visibility = View.VISIBLE
         hubUndoBar?.announceForAccessibility(text)
         mainHandler.postDelayed({
             if (hubUndoAction != null) {
-                hubUndoBar?.visibility = View.GONE
+                hideUndoBars()
                 hubUndoAction = null
             }
         }, 9000)
+    }
+
+    private fun hideUndoBars() {
+        hubUndoBar?.visibility = View.GONE
+        projectsUndoBar?.visibility = View.GONE
+    }
+
+    /** Bangun satu bar Urungkan; dipakai layar Akun + Project. */
+    private fun buildUndoBar(
+        onText: (TextView) -> Unit
+    ): LinearLayout {
+        val text = label("", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            isSingleLine = false
+            ellipsize = null
+        }
+        onText(text)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(fillControl, 10)
+            setPadding(dp(12), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            visibility = View.GONE
+            addView(text)
+            addView(smallButton(s("Urungkan", "Undo")) {
+                val action = hubUndoAction
+                hubUndoAction = null
+                hideUndoBars()
+                action?.invoke()
+            }.apply {
+                minHeight = dp(44)
+                contentDescription = s(
+                    "Urungkan perubahan terakhir",
+                    "Undo the last change"
+                )
+            })
+            addView(smallButton("×") {
+                hubUndoAction = null
+                hideUndoBars()
+            }.apply {
+                minHeight = dp(44)
+                minWidth = dp(44)
+                contentDescription = s("Tutup", "Dismiss")
+            })
+        }
     }
 
     private var profiles = mutableListOf<VpnProfile>()
@@ -212,6 +267,41 @@ class MainActivity : AppCompatActivity() {
     // Chat tersimpan yang menunggu rute tidak terblokir
     // (fail-closed: tidak dimuat sebelum rute terbukti aman).
     private var pendingChatUrl: Pair<String, String>? = null
+
+    /**
+     * Satu pelacakan "side chat baru" yang sedang jalan (hanya
+     * di memori, seperti desktop): akun dibuka ke halaman chat
+     * baru muse.ai, URL WebView-nya di-poll, dan chat yang
+     * tercipta didaftarkan ke project sendiri. Restart app =
+     * tidak ada yang dilacak; banner tidak boleh mengklaim
+     * pelacakan mati.
+     */
+    private class NewChatTracking(
+        val id: String,
+        val projectId: String,
+        val projectName: String,
+        val accountId: String,
+        val accountName: String,
+        val title: String,
+        val expiresAtMs: Long,
+        val baseline: MutableList<String>,
+        var settleUntilMs: Long,
+        var homeLoadPending: Boolean
+    ) {
+        var candidateUrl: String? = null
+        var candidateCount: Int = 0
+        var signInSeen: Boolean = false
+    }
+
+    private var newChatTracking: NewChatTracking? = null
+    // Banner pelacakan tampil di Chat (tempat pesan pertama
+    // dikirim) dan di Project; sesudah tertangkap/timeout ia
+    // berubah jadi tawaran Urungkan / Tempel link sebentar.
+    private var trackingBanners = mutableListOf<LinearLayout>()
+    private var trackingBannerTexts = mutableListOf<TextView>()
+    private var trackingBannerButtons = mutableListOf<Button>()
+    private var trackingBannerAction: (() -> Unit)? = null
+    private var trackingBannerToken: Int = 0
     private var activeAccountId: String? = null
     private val webViews = mutableMapOf<String, WebView>()
     private var multiProfileSupported = false
@@ -282,13 +372,18 @@ class MainActivity : AppCompatActivity() {
     private var hubPendingContainer: LinearLayout? = null
     private var lastHubPendingSig: String = ""
 
-    // Views + navigasi bawah 5 tab (Chat/Akun/File/Privasi/
-    // Setelan). Tidak ada drawer lagi: tiap tab layar penuh,
-    // chat tetap hidup di belakang tab lain.
-    private enum class DeckTab { CHAT, ACCOUNTS, FILES, PRIVACY, SETTINGS }
+    // Views + navigasi bawah 6 tab (Chat/Akun/Project/File/
+    // Privasi/Setelan). Tidak ada drawer lagi: tiap tab layar
+    // penuh, chat tetap hidup di belakang tab lain. Project
+    // menu sendiri, keluar dari daftar Akun (folder tetap di
+    // Akun) — sama seperti halaman Project desktop.
+    private enum class DeckTab {
+        CHAT, ACCOUNTS, PROJECTS, FILES, PRIVACY, SETTINGS
+    }
     private var currentTab: DeckTab = DeckTab.CHAT
     private var chatPage: LinearLayout? = null
     private var accountsPage: LinearLayout? = null
+    private var projectsPage: LinearLayout? = null
     private var filesPage: ScrollView? = null
     private var privacyPage: ScrollView? = null
     private var settingsPage: ScrollView? = null
@@ -296,6 +391,7 @@ class MainActivity : AppCompatActivity() {
     private val navIcons = mutableMapOf<DeckTab, TextView>()
     private val navLabels = mutableMapOf<DeckTab, TextView>()
     private var accountsBadge: TextView? = null
+    private var projectsBadge: TextView? = null
     private var activeAvatar: TextView? = null
     private lateinit var activeAccountLabel: TextView
     private var routeChip: TextView? = null
@@ -320,6 +416,16 @@ class MainActivity : AppCompatActivity() {
     private var hubUndoText: TextView? = null
     private var hubUndoAction: (() -> Unit)? = null
     private var hubQuery: String = ""
+    // Layar Project full-screen: daftar recycle project + chat
+    // tersimpan + cari sendiri (terpisah dari cari Akun).
+    private var projectsAdapter: HubAdapter? = null
+    private var projectsTitleText: TextView? = null
+    private var projectsEmptyText: TextView? = null
+    private var projectsClearSearchButton: Button? = null
+    private var projectsSearchInput: EditText? = null
+    private var projectsUndoBar: LinearLayout? = null
+    private var projectsUndoText: TextView? = null
+    private var projectsQuery: String = ""
     private var hubFilter: HubFilter = HubFilter.ALL
     private var hubSort: HubSort = HubSort.NAME_ASC
     private val agentTracker = AgentTracker()
@@ -1003,8 +1109,9 @@ class MainActivity : AppCompatActivity() {
         }
 
     /**
-     * Navigasi bawah 5 tab: Chat / Akun / File / Privasi /
-     * Setelan (ikon+label, badge jumlah akun di Akun). Chat
+     * Navigasi bawah 6 tab: Chat / Akun / Project / File /
+     * Privasi / Setelan (ikon+label, badge jumlah di Akun dan
+     * Project). Chat
      * layar penuh: header akun aktif + chip rute yang SELALU
      * kelihatan di atas halaman, WebView memenuhi sisa layar.
      * Tab lain layar penuh sendiri; WebView/sesi/VPN tidak
@@ -1014,6 +1121,12 @@ class MainActivity : AppCompatActivity() {
         navItems.clear()
         navIcons.clear()
         navLabels.clear()
+        // Banner pelacakan dibangun ulang bersama shell (ganti
+        // bahasa/tema/font): instance lama lepas dari pohon
+        // view, jangan ditumpuk/diperbarui lagi.
+        trackingBanners.clear()
+        trackingBannerTexts.clear()
+        trackingBannerButtons.clear()
         val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(canvas)
@@ -1025,12 +1138,13 @@ class MainActivity : AppCompatActivity() {
         }
         chatPage = buildChatPage()
         accountsPage = buildHubSheet()
+        projectsPage = buildProjectsPage()
         filesPage = buildFilesPage()
         privacyPage = buildPrivacyPage()
         settingsPage = buildSettingsPage()
         for (page in listOf(
-            chatPage, accountsPage, filesPage, privacyPage,
-            settingsPage
+            chatPage, accountsPage, projectsPage, filesPage,
+            privacyPage, settingsPage
         )) {
             pages.addView(
                 page,
@@ -1061,6 +1175,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(frame)
         updateActiveAccountLabel()
         showTab(currentTab)
+        // Pelacakan yang sedang jalan harus tetap kelihatan
+        // sesudah shell dibangun ulang.
+        if (newChatTracking != null) refreshTrackingBanner()
     }
 
     /** Bar navigasi bawah: ikon+label, target sentuh >= 56dp. */
@@ -1077,6 +1194,7 @@ class MainActivity : AppCompatActivity() {
         val items = listOf(
             Triple(DeckTab.CHAT, "💬", s("Chat", "Chat")),
             Triple(DeckTab.ACCOUNTS, "👥", s("Akun", "Accounts")),
+            Triple(DeckTab.PROJECTS, "🗂", s("Project", "Projects")),
             Triple(DeckTab.FILES, "📁", s("File", "Files")),
             Triple(DeckTab.PRIVACY, "🛡", s("Privasi", "Privacy")),
             Triple(DeckTab.SETTINGS, "⚙", s("Setelan", "Settings"))
@@ -1085,7 +1203,9 @@ class MainActivity : AppCompatActivity() {
             val iconView = label(icon, 20f).apply {
                 gravity = Gravity.CENTER
             }
-            val labelView = label(text, 11f, bold = true).apply {
+            // 6 tab: label sedikit lebih kecil supaya
+            // "Setelan"/"Settings" tetap utuh di HP sempit.
+            val labelView = label(text, 10.5f, bold = true).apply {
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 ellipsize = null
@@ -1114,9 +1234,11 @@ class MainActivity : AppCompatActivity() {
                 )
                 setOnClickListener { showTab(tab) }
             }
-            if (tab == DeckTab.ACCOUNTS) {
-                // Badge jumlah akun di tab Akun.
-                accountsBadge = label(
+            if (tab == DeckTab.ACCOUNTS ||
+                tab == DeckTab.PROJECTS
+            ) {
+                // Badge jumlah di tab Akun dan Project.
+                val badge = label(
                     "", 11f, bold = true, color = Color.WHITE
                 ).apply {
                     gravity = Gravity.CENTER
@@ -1129,7 +1251,12 @@ class MainActivity : AppCompatActivity() {
                         Gravity.TOP or Gravity.END
                     )
                 }
-                item.addView(accountsBadge)
+                if (tab == DeckTab.ACCOUNTS) {
+                    accountsBadge = badge
+                } else {
+                    projectsBadge = badge
+                }
+                item.addView(badge)
             }
             navItems[tab] = item
             navIcons[tab] = iconView
@@ -1146,6 +1273,8 @@ class MainActivity : AppCompatActivity() {
             if (tab == DeckTab.CHAT) View.VISIBLE else View.GONE
         accountsPage?.visibility =
             if (tab == DeckTab.ACCOUNTS) View.VISIBLE else View.GONE
+        projectsPage?.visibility =
+            if (tab == DeckTab.PROJECTS) View.VISIBLE else View.GONE
         filesPage?.visibility =
             if (tab == DeckTab.FILES) View.VISIBLE else View.GONE
         privacyPage?.visibility =
@@ -1171,6 +1300,7 @@ class MainActivity : AppCompatActivity() {
         when (tab) {
             DeckTab.CHAT -> updateRouteChip()
             DeckTab.ACCOUNTS -> refreshHub()
+            DeckTab.PROJECTS -> refreshProjects()
             DeckTab.FILES -> refreshFiles()
             DeckTab.PRIVACY -> refreshPrivacy()
             DeckTab.SETTINGS -> Unit
@@ -1258,6 +1388,158 @@ class MainActivity : AppCompatActivity() {
             "Rute internet: $text. Ketuk untuk membuka Privasi.",
             "Internet route: $text. Tap to open Privacy."
         )
+    }
+
+
+    /**
+     * Banner pelacakan side chat baru: teks + satu tombol aksi
+     * (Batalkan pelacakan / Urungkan / Tempel link…) + tutup.
+     * Satu instance di Chat, satu di Project, selalu sinkron —
+     * pengguna mengirim pesan pertama di Chat, tapi mungkin
+     * kembali menengok Project selagi menunggu.
+     */
+    private fun buildTrackingBanner(): LinearLayout {
+        val text = label("", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            isSingleLine = false
+            ellipsize = null
+        }
+        val action = smallButton("") {
+            trackingBannerAction?.invoke()
+        }.apply {
+            minHeight = dp(44)
+            textSize = 14f
+        }
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(
+                Color.argb(38, 0, 113, 227), 12
+            )
+            setPadding(dp(12), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(12), dp(2), dp(12), dp(6)) }
+            visibility = View.GONE
+            addView(label("●", 12f, color = accent).apply {
+                setPadding(0, 0, dp(8), 0)
+            })
+            addView(text)
+            addView(action)
+            addView(smallButton("×") {
+                // Menutup banner saat melacak = batalkan juga;
+                // banner hilang tapi pelacakan jalan terus akan
+                // mengarsipkan chat tanpa sepengetahuan pengguna.
+                if (newChatTracking != null) {
+                    cancelNewSideChatTracking()
+                } else {
+                    hideTrackingBanner()
+                }
+            }.apply {
+                minHeight = dp(44)
+                minWidth = dp(44)
+                background = roundedBg(Color.TRANSPARENT, 10)
+                contentDescription = s("Tutup", "Dismiss")
+            })
+        }
+        trackingBanners.add(banner)
+        trackingBannerTexts.add(text)
+        trackingBannerButtons.add(action)
+        return banner
+    }
+
+    private fun showTrackingBanner(
+        text: String,
+        actionLabel: String,
+        announce: Boolean = true,
+        action: () -> Unit
+    ) {
+        trackingBannerToken++
+        trackingBannerAction = action
+        trackingBannerTexts.forEach { it.text = text }
+        trackingBannerButtons.forEach {
+            it.text = actionLabel
+            it.contentDescription = actionLabel
+        }
+        trackingBanners.forEach {
+            it.visibility = View.VISIBLE
+            // Poll menyegarkan sisa waktu tiap 800ms; mengumumkan
+            // tiap kali akan membanjiri pembaca layar.
+            if (announce) it.announceForAccessibility(text)
+        }
+    }
+
+    private fun hideTrackingBanner() {
+        trackingBannerToken++
+        trackingBannerAction = null
+        trackingBanners.forEach { it.visibility = View.GONE }
+    }
+
+    /** Banner sesudah pelacakan selesai (tertangkap/timeout):
+     *  tawaran aksi sebentar, lalu hilang sendiri. */
+    private fun showTrackingResultBanner(
+        text: String,
+        actionLabel: String,
+        action: () -> Unit
+    ) {
+        showTrackingBanner(text, actionLabel) {
+            hideTrackingBanner()
+            action()
+        }
+        val token = trackingBannerToken
+        mainHandler.postDelayed({
+            if (trackingBannerToken == token &&
+                newChatTracking == null
+            ) {
+                hideTrackingBanner()
+            }
+        }, 12_000)
+    }
+
+    /** Segarkan teks banner pelacakan + sisa waktu (dipanggil
+     *  tiap poll). Banner hasil tidak ditimpa. */
+    private fun refreshTrackingBanner() {
+        val tracking = newChatTracking ?: return
+        val leftMs = (tracking.expiresAtMs -
+            System.currentTimeMillis()).coerceAtLeast(0)
+        val left = String.format(
+            Locale.US, "%d:%02d",
+            leftMs / 60_000, (leftMs % 60_000) / 1000
+        )
+        val text = if (tracking.homeLoadPending) {
+            s(
+                "Rute sedang terblokir (fail-closed), halaman " +
+                    "chat baru ${tracking.accountName} belum " +
+                    "dimuat. Pelacakan ke project " +
+                    "“${tracking.projectName}” menunggu rute " +
+                    "aman. Sisa $left.",
+                "The route is blocked (fail-closed), so " +
+                    "${tracking.accountName}'s new-chat page " +
+                    "has not loaded yet. Tracking into project " +
+                    "“${tracking.projectName}” waits for a safe " +
+                    "route. $left left."
+            )
+        } else {
+            s(
+                "Menunggu side chat barumu di " +
+                    "${tracking.accountName} → project " +
+                    "“${tracking.projectName}”. Kirim pesan " +
+                    "pertama; chat-nya tersimpan sendiri. " +
+                    "Sisa $left.",
+                "Waiting for your new side chat in " +
+                    "${tracking.accountName} → project " +
+                    "“${tracking.projectName}”. Send the first " +
+                    "message; it saves itself. $left left."
+            )
+        }
+        showTrackingBanner(
+            text,
+            s("Batalkan pelacakan", "Cancel tracking"),
+            announce = false
+        ) { cancelNewSideChatTracking() }
     }
 
     /** Layar Chat: header akun + chip rute + halaman Muse. */
@@ -1388,6 +1670,9 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showTab(DeckTab.PRIVACY) }
         }
         content.addView(routeChip)
+        // Banner pelacakan side chat baru, di atas halaman:
+        // kelihatan selagi pengguna mengetik pesan pertama.
+        content.addView(buildTrackingBanner())
 
         // Coba lagi hanya tampil saat VPN gagal: satu baris penuh.
         retryButton = smallButton(
@@ -2024,6 +2309,11 @@ class MainActivity : AppCompatActivity() {
         private var busy: Boolean = false
         private var loading: Boolean = false
         private var oldSchemaWarned: Boolean = false
+        // Retained (not just warned once): new-schema-only buttons
+        // check this at click time. Reset when another room opens;
+        // refreshDetail re-derives it from room_info vs the join
+        // fallback on every load.
+        private var oldSchema: Boolean = false
         private var lastHeartbeatMs: Long = 0L
 
         // Detail-screen data (for the currently open room only).
@@ -2604,6 +2894,25 @@ class MainActivity : AppCompatActivity() {
             "✗ This feature does not exist in your Supabase yet (HTTP 404) — the roomchat schema there is an older version or was never run. Open Supabase → SQL Editor, re-Run the latest roomchat schema.sql file, then try again here."
         )
 
+        /**
+         * True when [action] needs the newest schema.sql and the
+         * server is still on the old one. Says so where the user
+         * tapped (toast) plus the full instruction in the status
+         * banner, instead of confirm-then-404 into a banner at the
+         * top of a long page — that read as a dead button.
+         */
+        private fun blockedByOldSchema(action: String): Boolean {
+            if (!oldSchemaBlocks(action, oldSchema)) return false
+            setStatus(oldSchemaMessage(), error = true)
+            toast(
+                s(
+                    "✗ Belum bisa: schema roomchat di Supabase masih versi lama. Run ulang schema.sql terbaru dulu (detail di banner atas).",
+                    "✗ Not yet: the roomchat schema in your Supabase is the old version. Re-Run the latest schema.sql first (details in the banner above)."
+                )
+            )
+            return true
+        }
+
         /** Plain-language error for a failed RPC; never a bare code. */
         private fun rpcErrorMessage(code: Int, raw: String): String {
             val info = classifyRpcError(code, raw)
@@ -2667,9 +2976,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        /**
+         * Action outcome the user can actually see: the status
+         * banner sits at the top of a long page, far from the
+         * Manage-room buttons, so banner-only feedback read as a
+         * dead button. Toast it too.
+         */
+        private fun announce(message: String, error: Boolean = false) {
+            setStatus(message, error = error)
+            if (message.isNotEmpty()) toast(message)
+        }
+
         private fun beginBusy(): Boolean {
             if (busy) {
-                setStatus(
+                announce(
                     s(
                         "Sebentar, proses sebelumnya masih jalan…",
                         "One moment, the previous action is still running…"
@@ -2745,6 +3065,7 @@ class MainActivity : AppCompatActivity() {
             mediaProgress = ""
             detailLoaded = false
             oldSchemaWarned = false
+            oldSchema = false
             lastInviteName = ""
             lastInviteLink = ""
             persistAll()
@@ -4014,6 +4335,9 @@ class MainActivity : AppCompatActivity() {
             if (room.myRole == "owner" || room.myRole.isBlank()) {
                 content.addView(
                     fullButton(s("Ganti judul room", "Rename room")) {
+                        if (blockedByOldSchema("rename_room")) {
+                            return@fullButton
+                        }
                         promptDialog(
                             s("Ganti judul room", "Rename room"),
                             s(
@@ -4032,6 +4356,9 @@ class MainActivity : AppCompatActivity() {
                             s("Buka room lagi", "Reopen room"),
                             primary = true
                         ) {
+                            if (blockedByOldSchema("reopen")) {
+                                return@fullButton
+                            }
                             confirmDialog(
                                 s("Buka room lagi?", "Reopen the room?"),
                                 s(
@@ -4045,6 +4372,9 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     content.addView(
                         fullButton(s("Tutup room sementara", "Close room for now")) {
+                            if (blockedByOldSchema("close")) {
+                                return@fullButton
+                            }
                             confirmDialog(
                                 s("Tutup room?", "Close the room?"),
                                 s(
@@ -4061,6 +4391,9 @@ class MainActivity : AppCompatActivity() {
                         s("Hapus room permanen", "Delete room permanently"),
                         dangerButton = true
                     ) {
+                        if (blockedByOldSchema("delete")) {
+                            return@fullButton
+                        }
                         confirmDialog(
                             s(
                                 "Hapus room \"${room.displayTitle()}\"?",
@@ -4085,11 +4418,26 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             } else {
+            if (room.myRole.isNotBlank()) {
+                // Owner-only buttons are absent for members; say why,
+                // or their absence reads as a broken page.
+                content.addView(
+                    wrapLabel(
+                        s(
+                            "Kamu bukan pemilik room ini, jadi tombol tutup/buka/hapus room hanya ada di pemilik. Kamu bisa keluar dari room di bawah ini.",
+                            "You are not this room's owner, so the close/reopen/delete buttons only exist for the owner. You can leave the room below."
+                        )
+                    )
+                )
+            }
             content.addView(
                 fullButton(
                     s("Keluar dari room", "Leave room"),
                     dangerButton = true
                 ) {
+                    if (blockedByOldSchema("leave")) {
+                        return@fullButton
+                    }
                     val ownerNote = ""
                     confirmDialog(
                         s(
@@ -4321,6 +4669,12 @@ class MainActivity : AppCompatActivity() {
                         fullButton(
                             s("Ganti nama $name", "Rename $name")
                         ) {
+                            if (blockedByOldSchema(
+                                    "rename_member"
+                                )
+                            ) {
+                                return@fullButton
+                            }
                             promptDialog(
                                 s("Ganti nama anggota", "Rename member"),
                                 s(
@@ -4342,6 +4696,12 @@ class MainActivity : AppCompatActivity() {
                                 "Replace $name's token (old link dies)"
                             )
                         ) {
+                            if (blockedByOldSchema(
+                                    "rotate_token"
+                                )
+                            ) {
+                                return@fullButton
+                            }
                             confirmDialog(
                                 s(
                                     "Ganti token $name?",
@@ -4362,6 +4722,12 @@ class MainActivity : AppCompatActivity() {
                             s("Hapus $name dari room", "Remove $name from room"),
                             dangerButton = true
                         ) {
+                            if (blockedByOldSchema(
+                                    "remove_member"
+                                )
+                            ) {
+                                return@fullButton
+                            }
                             confirmDialog(
                                 s(
                                     "Hapus $name dari room?",
@@ -4455,6 +4821,9 @@ class MainActivity : AppCompatActivity() {
                     }
                     card.addView(
                         fullButton(s("Ubah tugas", "Edit task")) {
+                            if (blockedByOldSchema("task_edit")) {
+                                return@fullButton
+                            }
                             editTaskDialog(room, task)
                         }
                     )
@@ -4463,6 +4832,12 @@ class MainActivity : AppCompatActivity() {
                             s("Hapus tugas", "Delete task"),
                             dangerButton = true
                         ) {
+                            if (blockedByOldSchema(
+                                    "task_delete"
+                                )
+                            ) {
+                                return@fullButton
+                            }
                             confirmDialog(
                                 s("Hapus tugas ini?", "Delete this task?"),
                                 "\"$title\"\n\n" + s(
@@ -4547,13 +4922,14 @@ class MainActivity : AppCompatActivity() {
             refresh: Boolean = true
         ) {
             endBusy()
+            if (code == 404) oldSchema = true
             if (code in 200..299) {
-                setStatus(successMessage)
+                announce(successMessage)
                 if (refresh) {
                     refreshDetail(room, silent = true, initial = false)
                 }
             } else if (code != 0) {
-                setStatus(rpcErrorMessage(code, raw), error = true)
+                announce(rpcErrorMessage(code, raw), error = true)
             }
         }
 
@@ -5210,6 +5586,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             if (newName == oldName) return
+            if (blockedByOldSchema("rename_member")) return
             if (!beginBusy()) return
             setStatus(s("Mengganti nama…", "Renaming…"))
             val started = rpcRoom(
@@ -5270,6 +5647,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun rotateToken(room: SavedRoom, name: String) {
+            if (blockedByOldSchema("rotate_token")) return
             if (!beginBusy()) return
             setStatus(
                 s("Mengganti token $name…", "Replacing $name's token…")
@@ -5329,6 +5707,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun removeMember(room: SavedRoom, name: String) {
+            if (blockedByOldSchema("remove_member")) return
             if (!beginBusy()) return
             setStatus(s("Menghapus $name…", "Removing $name…"))
             val started = rpcRoom(
@@ -5450,6 +5829,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
+            if (blockedByOldSchema("task_edit")) return
             if (!beginBusy()) return
             setStatus(s("Menyimpan tugas…", "Saving the task…"))
             val started = rpcRoom(
@@ -5481,6 +5861,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun deleteTask(room: SavedRoom, taskId: Long) {
+            if (blockedByOldSchema("task_delete")) return
             if (!beginBusy()) return
             setStatus(s("Menghapus tugas…", "Deleting the task…"))
             val started = rpcRoom(
@@ -5553,6 +5934,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
+            if (blockedByOldSchema("rename_room")) return
             if (!beginBusy()) return
             setStatus(s("Mengganti judul room…", "Renaming the room…"))
             val started = rpcRoom(
@@ -5588,6 +5970,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun setRoomClosed(room: SavedRoom, closed: Boolean) {
+            if (blockedByOldSchema(if (closed) "close" else "reopen")) return
             if (!beginBusy()) return
             setStatus(
                 if (closed) {
@@ -5608,7 +5991,7 @@ class MainActivity : AppCompatActivity() {
                     room.closed = closed
                     persistAll()
                     endBusy()
-                    setStatus(
+                    announce(
                         if (closed) {
                             s(
                                 "✓ Room ditutup. Riwayat tetap bisa dibaca; buka lagi kapan saja di Kelola room.",
@@ -5631,6 +6014,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun deleteRoom(room: SavedRoom) {
+            if (blockedByOldSchema("delete")) return
             if (!beginBusy()) return
             setStatus(s("Menghapus room…", "Deleting the room…"))
             val title = room.displayTitle()
@@ -5639,12 +6023,13 @@ class MainActivity : AppCompatActivity() {
                 listOf(variant(room, "roomchat_delete_room"))
             ) { code, _, raw ->
                 endBusy()
+                if (code == 404) oldSchema = true
                 if (code in 200..299) {
                     rooms.remove(room)
                     openSlug = null
                     pollHandler.removeCallbacks(pollRunnable)
                     persistAll()
-                    setStatus(
+                    announce(
                         s(
                             "✓ Room \"$title\" dihapus permanen.",
                             "✓ Room \"$title\" permanently deleted."
@@ -5652,13 +6037,14 @@ class MainActivity : AppCompatActivity() {
                     )
                     render(scrollTop = true)
                 } else if (code != 0) {
-                    setStatus(rpcErrorMessage(code, raw), error = true)
+                    announce(rpcErrorMessage(code, raw), error = true)
                 }
             }
             if (!started) endBusy()
         }
 
         private fun leaveRoom(room: SavedRoom) {
+            if (blockedByOldSchema("leave")) return
             if (!beginBusy()) return
             setStatus(s("Keluar dari room…", "Leaving the room…"))
             val title = room.displayTitle()
@@ -5670,12 +6056,13 @@ class MainActivity : AppCompatActivity() {
                 )
             ) { code, _, raw ->
                 endBusy()
+                if (code == 404) oldSchema = true
                 if (code in 200..299) {
                     rooms.remove(room)
                     openSlug = null
                     pollHandler.removeCallbacks(pollRunnable)
                     persistAll()
-                    setStatus(
+                    announce(
                         s(
                             "✓ Kamu sudah keluar dari room \"$title\".",
                             "✓ You have left room \"$title\"."
@@ -5683,7 +6070,7 @@ class MainActivity : AppCompatActivity() {
                     )
                     render(scrollTop = true)
                 } else if (code != 0) {
-                    setStatus(
+                    announce(
                         rpcErrorMessage(code, raw) + "\n" + s(
                             "Room masih tersimpan di HP ini. Bila memang mau hilang dari HP saja, pakai \"Hapus dari HP ini saja\".",
                             "The room is still saved on this phone. If you only want it gone from this phone, use \"Remove from this phone only\"."
@@ -5900,6 +6287,11 @@ class MainActivity : AppCompatActivity() {
                     val prevRole = room.myRole
                     val prevTitle = room.title
                     val prevClosed = room.closed
+                    // Retain the schema verdict for click-time
+                    // gating (the local shadows the field here).
+                    if (newInfo != null) {
+                        this@RoomPage.oldSchema = oldSchema
+                    }
                     if (newInfo != null) {
                         info = newInfo
                         val title = optStringAny(
@@ -5937,6 +6329,34 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (!stillOpen) return@runOnUiThread
                     if (newMembers != null) members = newMembers
+                    // Presence knows our own role even on the
+                    // old schema (room_info 404s there). Derive
+                    // it, or a stale stored role hides the
+                    // owner buttons forever. Same fix as
+                    // desktop; prevRole comparison below then
+                    // rebuilds the owner sections.
+                    val presencePairs = mutableListOf<
+                        Pair<String, String>
+                    >()
+                    for (i in 0 until members.length()) {
+                        val member = members.optJSONObject(i)
+                            ?: continue
+                        if (member.optBoolean("revoked", false)) {
+                            continue
+                        }
+                        presencePairs.add(
+                            member.optString("name") to
+                                member.optString("role")
+                        )
+                    }
+                    roleFromPresence(
+                        presencePairs, room.myName
+                    )?.let { derived ->
+                        if (derived != room.myRole) {
+                            room.myRole = derived
+                            persistAll()
+                        }
+                    }
                     if (newTasks != null) tasks = newTasks
                     if (fetched.isNotEmpty()) {
                         if (wantInitial) {
@@ -6049,6 +6469,13 @@ class MainActivity : AppCompatActivity() {
         accountsBadge?.contentDescription = s(
             "${accounts.size} akun", "${accounts.size} accounts"
         )
+        projectsBadge?.text =
+            String.format(Locale.US, "%d", projects.size)
+        projectsBadge?.visibility =
+            if (projects.isEmpty()) View.GONE else View.VISIBLE
+        projectsBadge?.contentDescription = s(
+            "${projects.size} project", "${projects.size} projects"
+        )
     }
 
     // ---------------- Akun & WebView ----------------
@@ -6065,6 +6492,7 @@ class MainActivity : AppCompatActivity() {
         updateActiveAccountLabel()
         updateBellBadge()
         refreshHub()
+        refreshProjects()
         if (currentTab == DeckTab.PRIVACY) refreshPrivacy()
     }
 
@@ -6131,9 +6559,14 @@ class MainActivity : AppCompatActivity() {
         showTab(DeckTab.ACCOUNTS)
     }
 
-    /** Tutup layar Akun = kembali ke Chat. */
+    /** Tutup layar Akun/Project = kembali ke Chat (membuka
+     *  akun/chat tersimpan selalu mendarat di halamannya). */
     private fun closeHub() {
-        if (currentTab == DeckTab.ACCOUNTS) showTab(DeckTab.CHAT)
+        if (currentTab == DeckTab.ACCOUNTS ||
+            currentTab == DeckTab.PROJECTS
+        ) {
+            showTab(DeckTab.CHAT)
+        }
     }
 
     private fun hubChip(
@@ -6211,8 +6644,8 @@ class MainActivity : AppCompatActivity() {
         // Cari nama/email — nempel di atas, tidak ikut scroll.
         val search = EditText(this).apply {
             hint = s(
-                "Cari akun, folder, project, chat",
-                "Search accounts, folders, projects, chats"
+                "Cari akun atau folder",
+                "Search accounts or folders"
             )
             setText(hubQuery)
             setSelection(text.length)
@@ -6329,46 +6762,9 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         content.addView(hubEmptyText)
-        // Bar Urungkan (hapus/pindah folder/project/chat).
-        hubUndoText = label("", 14f).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            )
-            isSingleLine = false
-            ellipsize = null
-        }
-        hubUndoBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(fillControl, 10)
-            setPadding(dp(12), dp(6), dp(6), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-            visibility = View.GONE
-            addView(hubUndoText)
-            addView(smallButton(s("Urungkan", "Undo")) {
-                val action = hubUndoAction
-                hubUndoAction = null
-                hubUndoBar?.visibility = View.GONE
-                action?.invoke()
-            }.apply {
-                minHeight = dp(44)
-                contentDescription = s(
-                    "Urungkan perubahan terakhir",
-                    "Undo the last change"
-                )
-            })
-            addView(smallButton("×") {
-                hubUndoAction = null
-                hubUndoBar?.visibility = View.GONE
-            }.apply {
-                minHeight = dp(44)
-                minWidth = dp(44)
-                contentDescription = s("Tutup", "Dismiss")
-            })
-        }
+        // Bar Urungkan (hapus/pindah folder/project/chat);
+        // kembarannya ada di layar Project.
+        hubUndoBar = buildUndoBar { hubUndoText = it }
         content.addView(hubUndoBar)
         // Footer nempel di bawah: + Tambah akun + Tidurkan
         // idle (akun tampil yang tidak bekerja/menunggu),
@@ -6403,36 +6799,20 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(6) }
         }
         content.addView(hubBulkWakeButton)
-        val organizeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        }
-        organizeRow.addView(
+        // Folder tetap di Akun; project punya tab sendiri,
+        // jadi tidak ada tombol + Project di sini lagi.
+        content.addView(
             smallButton(s("+ Folder", "+ Folder")) {
                 createFolderDialog()
             }.apply {
                 textSize = 14f
                 minHeight = dp(48)
                 layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                ).apply { marginEnd = dp(8) }
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
             }
         )
-        organizeRow.addView(
-            smallButton(s("+ Project", "+ Project")) {
-                createProjectDialog()
-            }.apply {
-                textSize = 14f
-                minHeight = dp(48)
-                layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                )
-            }
-        )
-        content.addView(organizeRow)
         return content
     }
 
@@ -6519,16 +6899,15 @@ class MainActivity : AppCompatActivity() {
                 View.GONE
             }
         }
-        val orgRows = buildOrgRows(
-            all, folders, projects, hubQuery, hubFilter, hubSort
+        val orgRows = buildAccountRows(
+            all, folders, hubQuery, hubFilter, hubSort
         )
         hubAdapter?.submit(orgRows)
         // Fast-scroll A-Z hanya layak pada daftar polos urutan
-        // nama + panjang; dengan folder/project hurufnya
-        // menyesatkan.
+        // nama + panjang; dengan folder hurufnya menyesatkan.
         val fastScroll =
             hubSort == HubSort.NAME_ASC && visible.size >= 15 &&
-                folders.isEmpty() && projects.isEmpty()
+                folders.isEmpty()
         hubListView?.isFastScrollEnabled = fastScroll
         hubListView?.setFastScrollAlwaysVisible(fastScroll)
         // Rel fast-scroll di tepi kanan: sisakan ruang supaya
@@ -6539,8 +6918,7 @@ class MainActivity : AppCompatActivity() {
         )
         hubEmptyText?.apply {
             val hasOrgContent = orgRows.any {
-                it is OrgRow.AccountRow || it is OrgRow.ChatRow ||
-                    it is OrgRow.FolderRow
+                it is OrgRow.AccountRow || it is OrgRow.FolderRow
             }
             visibility = if (!hasOrgContent) {
                 View.VISIBLE
@@ -6556,10 +6934,12 @@ class MainActivity : AppCompatActivity() {
                         "All clear."
                 )
                 hubQuery.isNotBlank() -> s(
-                    "Tidak ada akun, folder, project, atau chat " +
-                        "cocok dengan pencarian ini.",
-                    "No account, folder, project, or chat " +
-                        "matches this search."
+                    "Tidak ada akun atau folder cocok dengan " +
+                        "pencarian ini. Project dan chat " +
+                        "tersimpan ada di tab Project.",
+                    "No account or folder matches this search. " +
+                        "Projects and saved chats live in the " +
+                        "Projects tab."
                 )
                 else -> s(
                     "Tidak ada akun pada saringan ini.",
@@ -6568,6 +6948,164 @@ class MainActivity : AppCompatActivity() {
             }
         }
         refreshActivityFooter()
+    }
+
+
+    /**
+     * Layar Project full-screen (tab sendiri, keluar dari
+     * daftar Akun): judul+jumlah, penjelasan, cari project/
+     * chat nempel di atas, daftar recycle project + chat
+     * tersimpan, banner pelacakan, bar Urungkan, tombol
+     * + Project nempel di bawah.
+     */
+    private fun buildProjectsPage(): LinearLayout {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(canvas)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        projectsTitleText = label("", 24f, bold = true).apply {
+            isSingleLine = false
+            ellipsize = null
+        }
+        content.addView(projectsTitleText)
+        content.addView(
+            label(
+                s(
+                    "Side chat dari semua akunmu, " +
+                        "dikelompokkan per project. Buka satu, " +
+                        "langsung dimuat di akun yang benar.",
+                    "Side chats from all your accounts, " +
+                        "grouped by project. Open one and it " +
+                        "loads in the right account."
+                ),
+                14f, color = inkSecondary
+            ).apply {
+                isSingleLine = false
+                ellipsize = null
+                setPadding(0, dp(2), 0, dp(4))
+            }
+        )
+        content.addView(buildTrackingBanner().apply {
+            // Banner halaman ini tidak pakai margin samping
+            // halaman Chat (padding halaman sudah ada).
+            (layoutParams as LinearLayout.LayoutParams)
+                .setMargins(0, dp(4), 0, dp(4))
+        })
+        val search = EditText(this).apply {
+            hint = s(
+                "Cari project atau chat…",
+                "Search projects or chats…"
+            )
+            setText(projectsQuery)
+            setSelection(text.length)
+            isSingleLine = true
+            textSize = 15f
+            setTextColor(ink)
+            setHintTextColor(inkSecondary)
+            background = roundedBg(fillControl, 10)
+            minHeight = dp(48)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?, start: Int, count: Int,
+                    after: Int
+                ) = Unit
+
+                override fun onTextChanged(
+                    s: CharSequence?, start: Int, before: Int,
+                    count: Int
+                ) = Unit
+
+                override fun afterTextChanged(s: Editable?) {
+                    projectsQuery = s?.toString().orEmpty()
+                    refreshProjects()
+                }
+            })
+        }
+        projectsSearchInput = search
+        content.addView(search)
+        val adapter = HubAdapter()
+        projectsAdapter = adapter
+        val list = ListView(this).apply {
+            setBackgroundColor(canvas)
+            divider = ColorDrawable(hairline)
+            dividerHeight = maxOf(1, dp(1) / 2)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            this.adapter = adapter
+        }
+        content.addView(list)
+        projectsEmptyText = label("", 15f, color = inkSecondary)
+            .apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(18), dp(20), dp(8))
+                isSingleLine = false
+                ellipsize = null
+                visibility = View.GONE
+            }
+        content.addView(projectsEmptyText)
+        projectsClearSearchButton = smallButton(
+            s("Hapus pencarian", "Clear search")
+        ) {
+            projectsQuery = ""
+            projectsSearchInput?.setText("")
+            refreshProjects()
+        }.apply {
+            minHeight = dp(48)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        content.addView(projectsClearSearchButton)
+        projectsUndoBar = buildUndoBar { projectsUndoText = it }
+        content.addView(projectsUndoBar)
+        content.addView(
+            smallButton(s("+ Project", "+ Project")) {
+                createProjectDialog()
+            }.apply {
+                textSize = 16f
+                minHeight = dp(52)
+                setPadding(dp(16), dp(6), dp(16), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+        )
+        return content
+    }
+
+    /** Segarkan isi layar Project tanpa membangun ulang. */
+    private fun refreshProjects() {
+        if (projectsAdapter == null) return
+        projectsTitleText?.text = s(
+            "Project (${projects.size})",
+            "Projects (${projects.size})"
+        )
+        val rows = buildProjectRows(
+            projects, hubAccounts(), projectsQuery
+        )
+        projectsAdapter?.submit(rows)
+        val noMatch = projectsQuery.isNotBlank() && rows.isEmpty()
+        projectsEmptyText?.apply {
+            visibility = if (noMatch) View.VISIBLE else View.GONE
+            text = s(
+                "Tidak ada yang cocok dengan " +
+                    "“${projectsQuery.trim()}”.",
+                "Nothing matches “${projectsQuery.trim()}”."
+            )
+        }
+        projectsClearSearchButton?.visibility =
+            if (noMatch) View.VISIBLE else View.GONE
     }
 
     private fun hubSortLabel(sort: HubSort): String = when (sort) {
@@ -6639,9 +7177,10 @@ class MainActivity : AppCompatActivity() {
 
         fun submit(next: List<OrgRow>) {
             rows = next
-            // Rel A-Z hanya untuk daftar polos (tanpa folder/
-            // project): huruf pertama akun + blok PIN.
-            sections = if (folders.isEmpty() && projects.isEmpty()) {
+            // Rel A-Z hanya untuk daftar akun polos (tanpa
+            // folder): huruf pertama akun + blok PIN. Daftar
+            // Project tidak punya baris akun, jadi kosong.
+            sections = if (folders.isEmpty()) {
                 val out = mutableListOf<Pair<String, Int>>()
                 next.forEachIndexed { index, row ->
                     if (row is OrgRow.AccountRow) {
@@ -6673,6 +7212,9 @@ class MainActivity : AppCompatActivity() {
                     ("folder:" + row.folder.id).hashCode().toLong()
                 is OrgRow.ProjectRow ->
                     ("project:" + row.project.id).hashCode().toLong()
+                is OrgRow.ProjectActionsRow ->
+                    ("project-actions:" + row.project.id)
+                        .hashCode().toLong()
                 is OrgRow.ChatRow ->
                     ("chat:" + row.chat.id).hashCode().toLong()
                 is OrgRow.AccountRow ->
@@ -6755,19 +7297,6 @@ class MainActivity : AppCompatActivity() {
                 onToggle = null,
                 onMenu = null
             )
-            is OrgRow.ProjectsHeadRow -> orgHeaderView(
-                icon = "🗂",
-                name = s("Project", "Projects"),
-                count = null,
-                collapsed = null,
-                aggregate = null,
-                menuDescription = s(
-                    "Project baru", "New project"
-                ),
-                menuLabel = "+",
-                onToggle = null,
-                onMenu = { createProjectDialog() }
-            )
             is OrgRow.ProjectRow -> orgHeaderView(
                 icon = "🗂",
                 name = row.project.name,
@@ -6782,10 +7311,12 @@ class MainActivity : AppCompatActivity() {
                     row.project.collapsed =
                         !row.project.collapsed
                     saveOrganize()
-                    refreshHub()
+                    refreshProjects()
                 },
                 onMenu = { projectMenuDialog(row.project) }
             )
+            is OrgRow.ProjectActionsRow ->
+                projectActionsView(row.project)
             is OrgRow.ChatRow -> chatRowView(row.project, row.chat)
             is OrgRow.EmptyRow -> label(
                 when (row.kind) {
@@ -6796,18 +7327,24 @@ class MainActivity : AppCompatActivity() {
                             "folder in an account menu."
                     )
                     OrgEmptyKind.PROJECT -> s(
-                        "Belum ada chat tersimpan — tambah dari " +
-                            "menu project.",
-                        "No saved chats yet — add one from the " +
-                            "project menu."
+                        "Belum ada chat tersimpan. Mulai side " +
+                            "chat baru dan chat-nya masuk ke " +
+                            "sini sendiri — atau tempel link.",
+                        "No saved chats yet. Start a new side " +
+                            "chat and it lands here by itself — " +
+                            "or paste a link."
                     )
                     OrgEmptyKind.PROJECTS -> s(
                         "Belum ada project. Project menyimpan " +
                             "side chat dari akun-akunmu di satu " +
-                            "tempat.",
-                        "No projects yet. A project keeps saved " +
-                            "side chats from your accounts in " +
-                            "one place."
+                            "tempat, biar gampang ketemu lagi. " +
+                            "Buat project pertamamu dengan " +
+                            "tombol + Project di bawah.",
+                        "No projects yet. A project keeps side " +
+                            "chats from your accounts in one " +
+                            "place, so you can find them again " +
+                            "fast. Create your first with the " +
+                            "+ Project button below."
                     )
                 },
                 13f, color = inkSecondary
@@ -6913,6 +7450,50 @@ class MainActivity : AppCompatActivity() {
                     aggregate ?: AgentStatus.IDLE
                 )?.let { append(", $it") }
             }
+            return row
+        }
+
+        /** Tombol aksi per project: jalan utama (side chat
+         *  baru, terlacak otomatis) + cadangan (tempel link),
+         *  selalu kelihatan — tidak terkubur di menu …. */
+        private fun projectActionsView(project: Project): View {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(28), dp(4), dp(2), dp(4))
+            }
+            row.addView(
+                smallButton(
+                    s("+ Side chat baru", "+ New side chat")
+                ) { newSideChatDialog(project) }.apply {
+                    textSize = 14f
+                    minHeight = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f
+                    ).apply { marginEnd = dp(8) }
+                    contentDescription = s(
+                        "Side chat baru di project ${project.name}",
+                        "New side chat in project ${project.name}"
+                    )
+                }
+            )
+            row.addView(
+                smallButton(s("Tempel link…", "Paste link…")) {
+                    sideChatDialog(project, null)
+                }.apply {
+                    textSize = 14f
+                    minHeight = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                    contentDescription = s(
+                        "Tempel link side chat ke project " +
+                            project.name,
+                        "Paste a side chat link into project " +
+                            project.name
+                    )
+                }
+            )
             return row
         }
 
@@ -7357,13 +7938,18 @@ class MainActivity : AppCompatActivity() {
                 Project(UUID.randomUUID().toString(), name)
             )
             saveOrganize()
+            // Mendarat di layar Project dengan project baru
+            // kelihatan (pencarian lama dibersihkan).
+            projectsQuery = ""
+            projectsSearchInput?.setText("")
             renderAccounts()
+            showTab(DeckTab.PROJECTS)
             toast(
                 s(
-                    "Project “$name” dibuat. Tambah side chat " +
-                        "dari menunya.",
-                    "Project “$name” created. Add a side chat " +
-                        "from its menu."
+                    "Project “$name” dibuat. Mulai side chat " +
+                        "baru, atau tempel link.",
+                    "Project “$name” created. Start a new " +
+                        "side chat, or paste a link."
                 )
             )
         }
@@ -7470,6 +8056,7 @@ class MainActivity : AppCompatActivity() {
         val index = projects.indexOfFirst { it.id == project.id }
         if (index < 0) return
         val choices = mutableListOf(
+            s("Side chat baru…", "New side chat…"),
             s("Simpan chat saat ini…", "Save current chat…"),
             s(
                 "Tambah side chat (tempel link)…",
@@ -7494,6 +8081,8 @@ class MainActivity : AppCompatActivity() {
             negativeLabel = s("Batal", "Cancel")
         ) { which ->
             when (choices[which]) {
+                s("Side chat baru…", "New side chat…") ->
+                    newSideChatDialog(project)
                 s("Simpan chat saat ini…", "Save current chat…") ->
                     saveCurrentChatDialog(project)
                 s(
@@ -7571,6 +8160,534 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+
+    /**
+     * Side chat baru per project: pilih akun (+ judul opsional),
+     * akun dibuka ke halaman chat baru muse.ai, URL WebView
+     * dilacak otomatis, chat yang tercipta didaftarkan ke
+     * project — tanpa menyalin link. Tempel link tetap ada
+     * sebagai cadangan di tombol/menu project.
+     */
+    private fun newSideChatDialog(project: Project) {
+        if (isFinishing || isDestroyed) return
+        if (projects.none { it.id == project.id }) return
+        if (newChatTracking != null) {
+            toast(
+                s(
+                    "Side chat baru lain masih dilacak. " +
+                        "Selesaikan atau batalkan dulu (lihat " +
+                        "banner).",
+                    "Another new side chat is still being " +
+                        "tracked. Finish or cancel it first " +
+                        "(see the banner)."
+                )
+            )
+            return
+        }
+        if (accounts.isEmpty()) {
+            toast(
+                s(
+                    "Tambah akun dulu — side chat tinggal di " +
+                        "salah satu akunmu.",
+                    "Add an account first — a side chat lives " +
+                        "in one of your accounts."
+                )
+            )
+            return
+        }
+        if (project.chats.size >= MAX_CHATS_PER_PROJECT) {
+            toast(s("Project ini penuh.", "That project is full."))
+            return
+        }
+        var chosenAccountId = activeAccountId
+            ?.takeIf { id -> accounts.any { it.id == id } }
+            ?: accounts.first().id
+        val titleInput = EditText(this).apply {
+            hint = s(
+                "Judul (opsional — bisa diganti nanti)",
+                "Title (optional — you can rename it later)"
+            )
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
+        lateinit var accountButton: Button
+        fun accountLabel(account: Account): String =
+            account.name + if (account.sleeping) {
+                s(" (tidur, akan dibangunkan)",
+                    " (sleeping, will wake)")
+            } else {
+                ""
+            }
+        accountButton = smallButton("") {
+            choiceDialog(
+                title = s("Akun", "Account"),
+                message = s(
+                    "Chat baru dibuka di WebView akun ini.",
+                    "The new chat opens in this account's WebView."
+                ),
+                choices = accounts.map { accountLabel(it) },
+                negativeLabel = s("Batal", "Cancel")
+            ) { which ->
+                chosenAccountId = accounts[which].id
+                accountButton.text = s(
+                    "Akun: ${accountLabel(accounts[which])}",
+                    "Account: ${accountLabel(accounts[which])}"
+                )
+            }
+        }.apply {
+            minHeight = dp(52)
+            textSize = 15f
+            val chosen = accounts.first { it.id == chosenAccountId }
+            text = s(
+                "Akun: ${accountLabel(chosen)}",
+                "Account: ${accountLabel(chosen)}"
+            )
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(
+                label(
+                    s(
+                        "Pilih akunnya. Muse Deck membuka " +
+                            "halaman chat baru akun itu; kirim " +
+                            "pesan pertamamu di sana dan " +
+                            "chat-nya tersimpan ke project ini " +
+                            "sendiri — tanpa menyalin link. " +
+                            "Jangan buka chat lama selagi " +
+                            "menunggu, nanti chat itu yang " +
+                            "tersimpan.",
+                        "Pick the account. Muse Deck opens " +
+                            "its new-chat page; send your " +
+                            "first message there and the chat " +
+                            "is saved into this project by " +
+                            "itself — no link to copy. Please " +
+                            "do not open an old chat while " +
+                            "waiting, or that one gets saved " +
+                            "instead."
+                    ),
+                    14f, color = inkSecondary
+                ).apply {
+                    isSingleLine = false
+                    ellipsize = null
+                }
+            )
+            addView(
+                label(s("Akun", "Account"), 13f, bold = true)
+                    .apply { setPadding(0, dp(12), 0, dp(4)) }
+            )
+            addView(accountButton)
+            addView(
+                label(
+                    s(
+                        "Judul (opsional — bisa diganti nanti)",
+                        "Title (optional — you can rename it later)"
+                    ),
+                    13f, bold = true
+                ).apply { setPadding(0, dp(12), 0, 0) }
+            )
+            addView(titleInput)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Side chat baru di “${project.name}”",
+                    "New side chat in “${project.name}”"
+                )
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(
+                s("Buka chat baru", "Open new chat"), null
+            )
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val account = accounts.firstOrNull {
+                    it.id == chosenAccountId
+                }
+                if (account == null) {
+                    toast(
+                        s(
+                            "Pilih akunnya dulu.",
+                            "Choose an account first."
+                        )
+                    )
+                    return@setOnClickListener
+                }
+                val typed = cleanChatTitle(
+                    titleInput.text.toString()
+                )
+                val date = java.text.SimpleDateFormat(
+                    "d MMM HH:mm",
+                    if (uiLang == UiLanguage.INDONESIAN) {
+                        java.util.Locale("id", "ID")
+                    } else {
+                        java.util.Locale.UK
+                    }
+                ).format(java.util.Date())
+                val title = typed ?: s(
+                    "Side chat $date", "Side chat $date"
+                )
+                dialog.dismiss()
+                startNewSideChatTracking(project, account, title)
+            }
+    }
+
+    /** Mulai pelacakan: bangunkan/pindah akun, buka beranda
+     *  chat baru di WebView-nya, poll URL sampai chat tercipta,
+     *  timeout, atau dibatalkan. Rute terblokir = fail-closed,
+     *  halaman tidak dimuat sampai rute aman. */
+    private fun startNewSideChatTracking(
+        project: Project,
+        account: Account,
+        title: String
+    ) {
+        if (newChatTracking != null) {
+            toast(
+                s(
+                    "Side chat baru lain masih dilacak. " +
+                        "Selesaikan atau batalkan dulu (lihat " +
+                        "banner).",
+                    "Another new side chat is still being " +
+                        "tracked. Finish or cancel it first " +
+                        "(see the banner)."
+                )
+            )
+            return
+        }
+        val liveProject = projects.firstOrNull {
+            it.id == project.id
+        }
+        if (liveProject == null) {
+            toast(
+                s(
+                    "Pelacakan berhenti: project itu sudah " +
+                        "tidak ada. Tidak ada yang tersimpan.",
+                    "Tracking stopped: that project no longer " +
+                        "exists. Nothing was saved."
+                )
+            )
+            return
+        }
+        if (liveProject.chats.size >= MAX_CHATS_PER_PROJECT) {
+            toast(s("Project ini penuh.", "That project is full."))
+            return
+        }
+        // Baseline sebelum pindah: tempat akun berada sekarang
+        // + beranda chat baru. Jendela tenang di poll menambah
+        // tempat mendaratnya.
+        val baseline = mutableListOf(HOME_URL, "$HOME_URL/")
+        webViews[account.id]?.url?.let { baseline.add(it) }
+        // switchAccount membangunkan akun tidur + ke tab Chat.
+        switchAccount(account.id)
+        if (activeAccountId != account.id ||
+            webViews[account.id] == null
+        ) {
+            toast(
+                s(
+                    "Halaman akun itu belum bisa dibuka. Coba " +
+                        "buka akunnya dulu, lalu ulangi.",
+                    "That account's page could not be opened " +
+                        "yet. Try opening the account first, " +
+                        "then retry."
+                )
+            )
+            return
+        }
+        val blocked = vpnState.blocked
+        val tracking = NewChatTracking(
+            id = UUID.randomUUID().toString(),
+            projectId = liveProject.id,
+            projectName = liveProject.name,
+            accountId = account.id,
+            accountName = account.name,
+            title = title,
+            expiresAtMs = System.currentTimeMillis() +
+                NEW_CHAT_TRACKING_MS,
+            baseline = baseline,
+            settleUntilMs = System.currentTimeMillis() +
+                NEW_CHAT_SETTLE_MS,
+            homeLoadPending = blocked
+        )
+        newChatTracking = tracking
+        if (!blocked) {
+            webViews[account.id]?.loadUrl(HOME_URL)
+        }
+        refreshTrackingBanner()
+        toast(
+            if (blocked) {
+                s(
+                    "Rute sedang terblokir (fail-closed). " +
+                        "Halaman chat baru dibuka begitu rute " +
+                        "aman; pelacakan ke “${liveProject.name}” " +
+                        "sudah jalan.",
+                    "The route is blocked (fail-closed). The " +
+                        "new-chat page opens once the route is " +
+                        "safe; tracking into " +
+                        "“${liveProject.name}” is running."
+                )
+            } else {
+                s(
+                    "Halaman chat baru terbuka di ${account.name}. " +
+                        "Kirim pesan pertamamu — chat-nya " +
+                        "tersimpan ke “${liveProject.name}” " +
+                        "sendiri.",
+                    "New-chat page open in ${account.name}. " +
+                        "Send your first message — the chat " +
+                        "saves into “${liveProject.name}” by " +
+                        "itself."
+                )
+            }
+        )
+        mainHandler.postDelayed(
+            { pollNewSideChat(tracking.id) }, NEW_CHAT_POLL_MS
+        )
+    }
+
+    /** Batalkan pelacakan. Halaman chat tetap apa adanya;
+     *  tidak ada yang didaftarkan. */
+    private fun cancelNewSideChatTracking() {
+        if (newChatTracking == null) return
+        newChatTracking = null
+        hideTrackingBanner()
+        toast(
+            s(
+                "Pelacakan dibatalkan. Tidak ada yang " +
+                    "tersimpan; halaman chat tetap seperti " +
+                    "sekarang.",
+                "Tracking cancelled. Nothing was saved; the " +
+                    "chat page stays as it is."
+            )
+        )
+    }
+
+    /** Akhiri pelacakan dengan hasil jujur (toast + banner). */
+    private fun finishNewSideChatTracking(
+        tracking: NewChatTracking,
+        message: String,
+        resultActionLabel: String? = null,
+        resultAction: (() -> Unit)? = null
+    ) {
+        if (newChatTracking?.id != tracking.id) return
+        newChatTracking = null
+        toast(message)
+        if (resultActionLabel != null && resultAction != null) {
+            showTrackingResultBanner(
+                message, resultActionLabel, resultAction
+            )
+        } else {
+            hideTrackingBanner()
+        }
+        renderAccounts()
+    }
+
+    /**
+     * Poll URL WebView akun yang dilacak sampai URL chat yang
+     * tercipta muncul (stabil dua poll berturut-turut), batas
+     * waktu lewat, atau project/akun hilang/ditidurkan. Aturan
+     * tangkapnya captureCandidate (Organize.kt, ter-unit-test);
+     * loop ini hanya mengurus waktu, baseline, penyimpanan.
+     */
+    private fun pollNewSideChat(id: String) {
+        val tracking = newChatTracking
+        if (tracking == null || tracking.id != id) return
+        fun again() {
+            mainHandler.postDelayed(
+                { pollNewSideChat(id) }, NEW_CHAT_POLL_MS
+            )
+        }
+        if (System.currentTimeMillis() >= tracking.expiresAtMs) {
+            val project = projects.firstOrNull {
+                it.id == tracking.projectId
+            }
+            finishNewSideChatTracking(
+                tracking,
+                s(
+                    "Chat baru tidak muncul tepat waktu, jadi " +
+                        "tidak ada yang tersimpan. Coba lagi, " +
+                        "atau tempel link-nya ke project.",
+                    "No new chat appeared in time, so nothing " +
+                        "was saved. Try again, or paste the " +
+                        "link into the project instead."
+                ),
+                resultActionLabel = if (project != null) {
+                    s("Tempel link…", "Paste link…")
+                } else {
+                    null
+                },
+                resultAction = if (project != null) {
+                    { sideChatDialog(project, null) }
+                } else {
+                    null
+                }
+            )
+            return
+        }
+        // Project/akun bisa dihapus/ditidurkan selagi menunggu;
+        // akhiri dengan jujur, jangan menangkap ke kehampaan.
+        val project = projects.firstOrNull {
+            it.id == tracking.projectId
+        }
+        val account = accounts.firstOrNull {
+            it.id == tracking.accountId
+        }
+        when {
+            project == null -> {
+                finishNewSideChatTracking(
+                    tracking,
+                    s(
+                        "Pelacakan berhenti: project itu sudah " +
+                            "tidak ada. Tidak ada yang tersimpan.",
+                        "Tracking stopped: that project no " +
+                            "longer exists. Nothing was saved."
+                    )
+                )
+                return
+            }
+            account == null -> {
+                finishNewSideChatTracking(
+                    tracking,
+                    s(
+                        "Pelacakan berhenti: akun itu sudah " +
+                            "tidak ada. Tidak ada yang tersimpan.",
+                        "Tracking stopped: that account no " +
+                            "longer exists. Nothing was saved."
+                    )
+                )
+                return
+            }
+            account.sleeping -> {
+                finishNewSideChatTracking(
+                    tracking,
+                    s(
+                        "Pelacakan berhenti: akunnya " +
+                            "ditidurkan. Tidak ada yang " +
+                            "tersimpan — bangunkan lalu coba lagi.",
+                        "Tracking stopped: the account was put " +
+                            "to sleep. Nothing was saved — wake " +
+                            "it and try again."
+                    )
+                )
+                return
+            }
+        }
+        val liveProject = project ?: return
+        refreshTrackingBanner()
+        if (tracking.homeLoadPending) {
+            // Fail-closed: halaman chat baru baru dimuat begitu
+            // rute terbukti aman; batas waktu tetap jalan.
+            if (!vpnState.blocked) {
+                tracking.homeLoadPending = false
+                tracking.settleUntilMs =
+                    System.currentTimeMillis() +
+                        NEW_CHAT_SETTLE_MS
+                webViews[tracking.accountId]?.loadUrl(HOME_URL)
+            }
+            again()
+            return
+        }
+        val url = webViews[tracking.accountId]?.url
+        if (url == null) {
+            again() // WebView masih dibuat; batas tetap jalan
+            return
+        }
+        if (looksLikeSignInUrl(url)) {
+            // Detour login: halaman sesudahnya adalah pendaratan,
+            // bukan chat yang tercipta — tenang ulang.
+            tracking.signInSeen = true
+            tracking.candidateUrl = null
+            tracking.candidateCount = 0
+            if (url !in tracking.baseline) {
+                tracking.baseline.add(url)
+            }
+            tracking.settleUntilMs = System.currentTimeMillis() +
+                NEW_CHAT_SETTLE_MS
+            again()
+            return
+        }
+        if (tracking.signInSeen ||
+            System.currentTimeMillis() < tracking.settleUntilMs
+        ) {
+            tracking.signInSeen = false
+            if (url !in tracking.baseline) {
+                tracking.baseline.add(url)
+            }
+            again()
+            return
+        }
+        val found = captureCandidate(url, tracking.baseline)
+        if (found == null) {
+            tracking.candidateUrl = null
+            tracking.candidateCount = 0
+            again()
+            return
+        }
+        // URL yang sama dua kali berturut-turut: rantai redirect
+        // tidak boleh mengarsipkan lompatan pertamanya.
+        val stable = if (tracking.candidateUrl == found) {
+            tracking.candidateCount + 1
+        } else {
+            1
+        }
+        tracking.candidateUrl = found
+        tracking.candidateCount = stable
+        if (stable < 2) {
+            again()
+            return
+        }
+        // Tertangkap: validasi + simpan persis seperti link
+        // tempel. URL sama sudah di project ini = sudah
+        // tersimpan, tidak pernah dobel.
+        if (liveProject.chats.any { sameChatUrl(it.url, found) }) {
+            finishNewSideChatTracking(
+                tracking,
+                s(
+                    "Chat itu sudah tersimpan di " +
+                        "“${liveProject.name}”, jadi tidak ditambah " +
+                        "dobel.",
+                    "That chat was already saved in " +
+                        "“${liveProject.name}”, so no duplicate " +
+                        "was added."
+                )
+            )
+            return
+        }
+        if (liveProject.chats.size >= MAX_CHATS_PER_PROJECT) {
+            finishNewSideChatTracking(
+                tracking,
+                s(
+                    "Project itu penuh, jadi chat barunya " +
+                        "tidak bisa disimpan di sana.",
+                    "That project is full, so the new chat " +
+                        "could not be saved there."
+                )
+            )
+            return
+        }
+        val capture = captureOrganize()
+        val chat = SavedChat(
+            UUID.randomUUID().toString(),
+            tracking.title, found, tracking.accountId
+        )
+        liveProject.chats.add(chat)
+        liveProject.collapsed = false
+        saveOrganize()
+        finishNewSideChatTracking(
+            tracking,
+            s(
+                "✓ “${tracking.title}” tersimpan ke project " +
+                    "“${liveProject.name}”.",
+                "✓ “${tracking.title}” saved into project " +
+                    "“${liveProject.name}”."
+            ),
+            resultActionLabel = s("Urungkan", "Undo"),
+            resultAction = { restoreOrganize(capture) }
+        )
+    }
+
     /** Simpan halaman akun aktif saat ini sebagai side chat. */
     private fun saveCurrentChatDialog(project: Project) {
         val active = accounts.firstOrNull {
@@ -7625,6 +8742,17 @@ class MainActivity : AppCompatActivity() {
      *  muse.ai, akun terkait. Error tetap di dialog. */
     private fun sideChatDialog(project: Project, chat: SavedChat?) {
         if (isFinishing || isDestroyed) return
+        if (chat == null && accounts.isEmpty()) {
+            toast(
+                s(
+                    "Tambah akun dulu — side chat tinggal di " +
+                        "salah satu akunmu.",
+                    "Add an account first — a side chat lives " +
+                        "in one of your accounts."
+                )
+            )
+            return
+        }
         if (chat == null &&
             project.chats.size >= MAX_CHATS_PER_PROJECT
         ) {
@@ -9739,20 +10867,27 @@ class MainActivity : AppCompatActivity() {
     private fun whatsNewSteps(): List<TourStep> = listOf(
         TourStep(
             s(
-                "Yang baru: navigasi bawah 5 tab",
-                "What's new: 5-tab bottom navigation"
+                "Yang baru: navigasi bawah + tab Project",
+                "What's new: bottom navigation + Projects tab"
             ),
             s(
-                "Menu ☰ diganti bar bawah: Chat, Akun, File, " +
-                    "Privasi, Setelan — badge di Akun menunjukkan " +
-                    "jumlah akunmu. Di atas chat selalu ada chip " +
+                "Menu ☰ diganti bar bawah: Chat, Akun, " +
+                    "Project, File, Privasi, Setelan — badge " +
+                    "menunjukkan jumlah akun dan projectmu. " +
+                    "Project punya layar sendiri: side chat " +
+                    "baru bisa dimulai dari sana dan tersimpan " +
+                    "ke project sendiri. Di atas chat selalu " +
+                    "ada chip " +
                     "rute (yang dilingkari biru): timezone, " +
                     "bahasa halaman, dan bukti IP. Hijau hanya " +
                     "bila IP terbukti berganti lewat VPN.",
                 "The ☰ menu is replaced by a bottom bar: Chat, " +
-                    "Accounts, Files, Privacy, Settings — the " +
-                    "badge on Accounts shows how many accounts " +
-                    "you have. Above the chat there is always a " +
+                    "Accounts, Projects, Files, Privacy, " +
+                    "Settings — badges show how many accounts " +
+                    "and projects you have. Projects has its " +
+                    "own screen: start a new side chat there " +
+                    "and it saves into the project by itself. " +
+                    "Above the chat there is always a " +
                     "route chip (circled in blue): timezone, " +
                     "page language, and IP proof. Green only " +
                     "when the IP is proven changed via the VPN."
@@ -9814,15 +10949,17 @@ class MainActivity : AppCompatActivity() {
                 "Selamat datang! Halaman Muse besar di tengah. " +
                     "Chip rute yang dilingkari biru selalu " +
                     "kelihatan di atas chat: timezone, bahasa " +
-                    "halaman, dan bukti IP. Di bawah ada 5 tab: " +
-                    "Chat, Akun, File, Privasi, Setelan. Lonceng " +
+                    "halaman, dan bukti IP. Di bawah ada 6 tab: " +
+                    "Chat, Akun, Project, File, Privasi, " +
+                    "Setelan. Lonceng " +
                     "🔔 di kanan atas menghitung akun yang " +
                     "menunggu keputusanmu.",
                 "Welcome! The Muse page is big in the middle. " +
                     "The blue-circled route chip is always " +
                     "visible above the chat: timezone, page " +
-                    "language, and IP proof. Below are 5 tabs: " +
-                    "Chat, Accounts, Files, Privacy, Settings. " +
+                    "language, and IP proof. Below are 6 tabs: " +
+                    "Chat, Accounts, Projects, Files, Privacy, " +
+                    "Settings. " +
                     "The 🔔 bell at the top right counts " +
                     "accounts waiting for your decision."
             )

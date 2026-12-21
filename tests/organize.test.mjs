@@ -35,6 +35,7 @@ for (const cmd of [
   "set_project_collapsed", "move_project", "add_saved_chat",
   "save_current_chat", "update_saved_chat", "delete_saved_chat",
   "move_saved_chat", "open_saved_chat", "restore_organize",
+  "start_new_side_chat", "cancel_new_side_chat",
 ]) {
   assert.ok(lib.includes(`async fn ${cmd}`), `missing command ${cmd}`);
   assert.ok(
@@ -88,15 +89,61 @@ assert.match(androidMain, /pendingChatUrl/);
 assert.match(androidMain, /switchAccount\(account\.id\)/);
 ok("open-in-linked-account, fail-closed");
 
-// Shell controls + bilingual strings.
-for (const id of ["add-folder", "add-project", "toast-undo"]) {
+// Shell controls + bilingual strings. Folders stay in the
+// Accounts column; projects moved to their own rail page, so
+// the column's "+ Project" shortcut is removed at startup and
+// no project rows render in the account list.
+for (const id of ["add-folder", "toast-undo"]) {
   assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
 }
+assert.match(main, /getElementById\("add-project"\)\?\.remove\(\)/);
+assert.ok(!main.includes('kind: "projects-head"'), "project rows back in account list");
+for (const id of ["rail-projects", "panel-projects", "tracking-banner", "projects-search"]) {
+  assert.ok(main.includes(id), `missing projects page piece ${id}`);
+}
+assert.match(main, /isFullPagePanel/);
+assert.match(main, /newSideChatModal/);
+assert.match(main, /handleNewChatEvent/);
+// Capture rule lives in organize.rs (shape-based, baseline,
+// settle + sign-in re-settle in the poll), never a pasted-link
+// bypass: real captures obey the same muse.ai-only rule.
+assert.match(organize, /pub fn capture_candidate/);
+assert.match(organize, /NON_CHAT_FIRST_SEGMENTS/);
+assert.match(lib, /poll_new_side_chat/);
+assert.match(lib, /NEW_CHAT_SETTLE/);
+assert.match(lib, /"new-side-chat"/);
+ok("projects full page + new-side-chat tracking wiring");
+
+// Android parity: Projects is its own bottom-nav tab/full
+// screen (folders stay in Accounts, no project rows there),
+// and new side chats are tracked the same way (capture rule
+// in Organize.kt, settle + sign-in re-settle + banner/cancel/
+// timeout in MainActivity, paste link as the backup path).
+assert.match(androidMain, /DeckTab\.PROJECTS/);
+assert.match(androidMain, /buildProjectsPage/);
+assert.match(androidMain, /buildAccountRows\(/);
+assert.match(androidMain, /buildProjectRows\(/);
+assert.ok(
+  !androidMain.includes("ProjectsHeadRow"),
+  "project section back in Android account list",
+);
+assert.match(kotlin, /fun captureCandidate/);
+assert.match(kotlin, /NON_CHAT_FIRST_SEGMENTS/);
+assert.match(kotlin, /NEW_CHAT_TRACKING_MS = 10L \* 60L \* 1000L/);
+assert.match(androidMain, /newSideChatDialog/);
+assert.match(androidMain, /pollNewSideChat/);
+assert.match(androidMain, /cancelNewSideChatTracking/);
+assert.match(androidMain, /buildTrackingBanner/);
+assert.match(androidMain, /sideChatDialog\(project, null\)/);
+ok("android projects tab + new-side-chat tracking wiring");
 for (const key of [
   "addFolder", "addProject", "deleteFolderBody",
   "deleteProjectBody", "moveToFolder", "saveCurrentChat",
   "sideChatMissingBody", "undo", "folderEmpty",
-  "projectEmpty", "projectsEmpty",
+  "projectEmpty", "projectsEmpty", "projectsPageTitle",
+  "projectsSubtitle", "newSideChat", "newSideChatBody",
+  "trackingBanner", "trackingCancel", "trackingCaptured",
+  "trackingTimeout", "trackingCancelled", "pasteLink",
 ]) {
   const line = i18n.split("\n").find((l) => l.includes(`${key}:`));
   assert.ok(line, `missing i18n ${key}`);

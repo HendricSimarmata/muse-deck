@@ -7,12 +7,26 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 - **Folders + projects (desktop + Android)**: group accounts into
   collapsible folders (drag on desktop, Move to folder menu on
-  both; aggregate agent-radar badge + count per folder), and
-  keep saved side chats in projects — save the current chat or
-  paste a muse.ai link with its account; clicking one wakes
-  that account and opens the chat in its own page. Search covers
-  accounts, folders, projects, and saved chats; delete/move
-  offer Undo; folders/projects travel in encrypted backups.
+  both; aggregate agent-radar badge + count per folder).
+  Projects get their own full page (desktop rail entry, Android
+  bottom tab) with their own search. **+ New side chat** in a
+  project opens the chosen account's new-chat page and tracks
+  it: send your first message and the chat is saved into the
+  project by itself, no link to copy (paste-a-link and
+  save-current-chat remain). Tracking shows a banner with
+  cancel + time left, never files a wrong/ambiguous page, and
+  times out honestly with nothing saved. Clicking a saved chat
+  wakes that account and opens the chat in its own page;
+  delete/move offer Undo; folders/projects travel in encrypted
+  backups.
+- **Room buttons fixed (desktop + Android)**: on an old
+  roomchat schema, close/reopen/delete/leave/rename/member/
+  task-edit buttons now say "re-Run the latest schema.sql" at
+  click time instead of looking dead (confirm, then a 404 in an
+  off-screen status line); every room action outcome is also
+  toasted where you clicked, the room dialog can no longer be
+  trapped unclickable behind another overlay, and your owner
+  buttons come back even when the old schema hides your role.
 
 ## v0.4.1
 

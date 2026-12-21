@@ -6,8 +6,8 @@ install baru -> layar pilih bahasa -> tour 6 langkah di atas UI
 nyata (chat+chip rute+navigasi bawah -> layar Akun -> + Tambah
 akun -> radar/kotak keputusan -> Privasi+switch VPN -> Setelan;
 Lanjut/Kembali/Selesai, screenshot tiap langkah) -> chat layar
-penuh dengan chip rute selalu kelihatan + navigasi bawah 5 tab
-(Chat/Akun/File/Privasi/Setelan, badge jumlah akun di Akun) +
+penuh dengan chip rute selalu kelihatan + navigasi bawah 6 tab
+(Chat/Akun/Project/File/Privasi/Setelan, badge jumlah akun di Akun) +
 layar Akun full-screen (judul+jumlah, search+chip nempel, grup
 PIN+A-Z, avatar berwarna+kode negara+toggle, HANYA ultra-compact
 tanpa toggle kepadatan, + Tambah akun + Tidurkan idle di bawah,
@@ -293,6 +293,44 @@ def open_files():
         tap_tab("File", "Files")
     assert files_open(), "tab File tidak terbuka"
 
+
+def projects_open(xml=None):
+    xml = xml or dump_ui()
+    return (find(xml, contains="Cari project atau chat") is not None
+            or find(xml, contains="Search projects or chats") is not None)
+
+
+def open_projects():
+    if not projects_open():
+        tap_tab("Project", "Projects")
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        if projects_open():
+            print("[ok] layar Project terbuka", flush=True)
+            return
+        time.sleep(1.0)
+    save_debug("projects-tidak-terbuka")
+    raise AssertionError("layar Project tidak terbuka sesudah ketuk tab")
+
+
+def scroll_overlay_until(text, tries=18):
+    """Geser halaman overlay (Room) sampai tombol berteks ini
+    pusatnya di area yang bisa diketuk."""
+    height = screen_height()
+    for _ in range(tries):
+        candidates = [n for n in find_all(dump_ui(), text=text)
+                      if bounds_center(n)[1] <= int(height * 0.86)
+                      and bounds_center(n)[1] >= 80]
+        clickable = [n for n in candidates
+                     if n.get("clickable") == "true"]
+        if clickable:
+            return clickable[0]
+        adb("shell", "input", "swipe", str(screen_width() // 2),
+            str(int(height * 0.68)), str(screen_width() // 2),
+            str(int(height * 0.40)), "350")
+        time.sleep(1.0)
+    screenshot("FAIL-scroll-overlay")
+    raise AssertionError(f"tombol overlay tidak terjangkau: {text}")
 
 def open_settings():
     if not settings_open():
@@ -703,14 +741,14 @@ def main():
           flush=True)
     screenshot("launch")
     # Chat layar penuh: header akun aktif + chip rute selalu
-    # kelihatan + navigasi bawah 5 tab, TANPA daftar akun.
+    # kelihatan + navigasi bawah 6 tab, TANPA daftar akun.
     xml = dump_ui()
     assert chat_open(xml), "sesudah tour harus di Chat"
     assert find(xml, text="\u2630") is None, \
         "tombol hamburger lama harus sudah hilang"
     assert find(xml, text="\U0001f514") is not None, \
         "lonceng kotak keputusan tidak tampil di header chat"
-    for tab in ("Chat", "Akun", "File", "Privasi", "Setelan"):
+    for tab in ("Chat", "Akun", "Project", "File", "Privasi", "Setelan"):
         assert find(xml, text=tab) is not None, \
             f"tab navigasi bawah {tab} tidak tampil"
     assert not hub_open(xml), "Akun harus tertutup sesudah tour"
@@ -723,7 +761,7 @@ def main():
     wait_for("chip rute timezone+bahasa", contains="\u00b7")
     assert_within_screen(xml, "chat + navigasi bawah")
     screenshot("main-chat-bottom-nav")
-    print("[ok] chat layar penuh + chip rute + 5 tab", flush=True)
+    print("[ok] chat layar penuh + chip rute + 6 tab", flush=True)
 
     # Layar Akun lewat tab: judul+jumlah, search+chip nempel,
     # grup A-Z, kode negara, footer + Tambah + Tidurkan idle.
@@ -1172,7 +1210,7 @@ def main():
     launch()
     assert chat_open(), "chat 360dp font besar tidak terbuka"
     wait_for("chip rute 360dp", contains="VPN mati")
-    for tab in ("Chat", "Akun", "File", "Privasi", "Setelan"):
+    for tab in ("Chat", "Akun", "Project", "File", "Privasi", "Setelan"):
         wait_for(f"tab 360dp {tab}", text=tab)
     assert_within_screen(dump_ui(), "chat 360dp font 1.3")
     screenshot("main-360dp-font-besar")
@@ -1835,10 +1873,162 @@ def main():
     assert find(xml, contains="Supabase") is not None
     assert_within_screen(xml, "halaman Room & broadcast")
     screenshot("room-broadcast-page")
+    # Tombol room diklik SUNGGUHAN (tanpa Supabase): tiap klik
+    # harus menjawab jujur di banner status, bukan tombol mati.
+    # Tes koneksi dengan field kosong:
+    node = scroll_overlay_until("Tes koneksi")
+    tap_node(node)
+    wait_for("room: tes koneksi kosong menjawab",
+             contains="Isi Supabase URL dan kuncinya dulu")
+    screenshot("room-test-connection-empty")
+    # Buat room tanpa judul:
+    node = scroll_overlay_until("Buat room")
+    tap_node(node)
+    wait_for("room: buat tanpa judul menjawab",
+             contains="Judul room belum diisi")
+    screenshot("room-create-empty-title")
+    # Gabung tanpa link undangan:
+    node = scroll_overlay_until("Gabung room")
+    tap_node(node)
+    wait_for("room: gabung tanpa link menjawab",
+             contains="Link undangan belum lengkap")
+    screenshot("room-join-empty-link")
+    print("[ok] tombol room menjawab jujur tanpa Supabase "
+          "(tes koneksi/buat/gabung)", flush=True)
     adb("shell", "input", "keyevent", "4")  # Back menutup halaman
     time.sleep(1.5)
     assert settings_open(), "Back dari Room harus kembali ke Setelan"
     print("[ok] Room & broadcast full-screen + Simpan + Back",
+          flush=True)
+
+    # --- Project: tab sendiri full-screen, buat project,
+    # tempel link side chat, side chat baru terlacak+batal ---
+    open_projects()
+    wait_for("project: judul Project (0)", text="Project (0)")
+    wait_for("project: kosong jujur",
+             contains="Belum ada project")
+    screenshot("projects-page-empty")
+    node, _ = wait_for("tombol + Project", text="+ Project")
+    tap_node(node)
+    wait_for("dialog Project baru", text="Project baru")
+    xml = dump_ui()
+    edit = find(xml, cls="EditText")
+    assert edit is not None, "field nama project tidak ketemu"
+    tap_node(edit)
+    type_slow("ProyekSmoke")
+    time.sleep(0.8)
+    adb("shell", "input", "keyevent", "4")  # sembunyikan keyboard
+    time.sleep(0.8)
+    node, _ = wait_for("tombol Simpan project", text="Simpan")
+    tap_node(node)
+    wait_for("project: judul Project (1)", text="Project (1)")
+    wait_for("project: nama tampil", text="ProyekSmoke")
+    wait_for("project: tombol side chat baru",
+             text="+ Side chat baru")
+    wait_for("project: tombol tempel link", text="Tempel link…")
+    screenshot("projects-page-created")
+    print("[ok] tab Project sendiri + buat project", flush=True)
+    # Tempel link: simpan side chat sungguhan ke project.
+    node, _ = wait_for("tombol Tempel link", text="Tempel link…")
+    tap_node(node)
+    wait_for("dialog Tambah side chat", text="Tambah side chat")
+    edits = [n for n in nodes(dump_ui())
+             if "EditText" in n.get("class", "")]
+    edits.sort(key=lambda n: bounds_center(n)[1])
+    assert len(edits) >= 2, "field judul/link side chat kurang"
+    tap_node(edits[0])
+    type_slow("ChatSmoke")
+    time.sleep(0.6)
+    edits = [n for n in nodes(dump_ui())
+             if "EditText" in n.get("class", "")]
+    edits.sort(key=lambda n: bounds_center(n)[1])
+    tap_node(edits[1])
+    type_slow("https://muse.ai/chat/smoke-1")
+    time.sleep(0.8)
+    adb("shell", "input", "keyevent", "4")  # sembunyikan keyboard
+    time.sleep(0.8)
+    screenshot("projects-paste-link-dialog")
+    node, _ = wait_for("tombol Simpan side chat", text="Simpan")
+    tap_node(node)
+    wait_for("side chat tersimpan tampil", text="ChatSmoke")
+    screenshot("projects-chat-saved")
+    print("[ok] tempel link side chat tersimpan di project",
+          flush=True)
+    # Cari di halaman Project: cocok + tidak cocok jujur.
+    xml = dump_ui()
+    search = find(xml, cls="EditText")
+    assert search is not None, "kolom cari project tidak ada"
+    tap_node(search)
+    type_slow("ChatSmoke")
+    time.sleep(1.0)
+    wait_for("cari project: chat cocok tampil", text="ChatSmoke")
+    adb("shell", "input", "keyevent", "4")
+    time.sleep(0.8)
+    screenshot("projects-search-match")
+    # Side chat baru: dialog -> Buka chat baru -> banner
+    # pelacakan tampil -> Batalkan pelacakan -> banner hilang.
+    # (Tertangkapnya chat asli butuh login muse.ai; aturan
+    # capture dibuktikan unit test, di sini klik+ banner nyata.)
+    node, _ = wait_for("tombol + Side chat baru",
+                       text="+ Side chat baru")
+    tap_node(node)
+    wait_for("dialog side chat baru",
+             contains="Side chat baru di")
+    wait_for("dialog side chat: tanpa salin link",
+             contains="tanpa menyalin link")
+    screenshot("projects-new-side-chat-dialog")
+    node, _ = wait_for("tombol Buka chat baru",
+                       text="Buka chat baru")
+    tap_node(node)
+    node, _ = wait_for("banner pelacakan + tombol batal",
+                       text="Batalkan pelacakan", timeout=45)
+    screenshot("projects-tracking-banner")
+    tap_node(node)
+    time.sleep(2.0)
+    xml = dump_ui()
+    assert find(xml, text="Batalkan pelacakan") is None, \
+        "banner pelacakan masih tampil sesudah dibatalkan"
+    screenshot("projects-tracking-cancelled")
+    print("[ok] side chat baru: banner pelacakan + batal nyata",
+          flush=True)
+    # Project + chat tempel tetap ada sesudah pelacakan batal.
+    open_projects()
+    wait_for("project tetap Project (1)", text="Project (1)")
+    wait_for("chat tempel tetap ada", text="ChatSmoke")
+    screenshot("projects-after-tracking-cancel")
+
+    # --- Auto-approve: menu akun -> dialog -> nyala pertama
+    # wajib peringatan -> terima -> mati lagi (keadaan bersih) ---
+    node = scroll_hub_until(desc="Menu akun Akun 1")
+    tap_node(node)
+    node, _ = wait_for("menu Auto-approve mati",
+                       text="Auto-approve: mati")
+    tap_node(node)
+    wait_for("dialog auto-approve",
+             contains="Auto-approve (hanya yang dipercaya)")
+    wait_for("dialog auto-approve: checkout tak pernah",
+             contains="tidak pernah di-auto-klik")
+    screenshot("auto-approve-dialog")
+    node, _ = wait_for(
+        "saklar auto-approve",
+        contains="Auto-approve (hanya yang dipercaya)")
+    tap_node(node, x_frac=0.9)
+    wait_for("peringatan auto-approve pertama",
+             contains="Nyalakan auto-approve untuk")
+    screenshot("auto-approve-warning")
+    node, _ = wait_for("tombol Saya paham",
+                       text="Saya paham — nyalakan")
+    tap_node(node)
+    node, _ = wait_for(
+        "saklar auto-approve sesudah terima",
+        contains="Auto-approve (hanya yang dipercaya)")
+    screenshot("auto-approve-on")
+    tap_node(node, x_frac=0.9)  # matikan lagi
+    time.sleep(1.5)
+    screenshot("auto-approve-off-again")
+    adb("shell", "input", "keyevent", "4")  # tutup dialog
+    time.sleep(1.0)
+    print("[ok] auto-approve: peringatan pertama + nyala + mati",
           flush=True)
 
     assert_no_crash()

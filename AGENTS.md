@@ -72,15 +72,53 @@ updating must never be forced through onboarding.
 - Folders/projects (`src-tauri/src/organize.rs`, Android
   `Organize.kt`): folders group accounts (deleting one ungroups,
   never deletes accounts); projects hold saved side chats
-  {title, link, linked account}. Links are https://muse.ai
-  only — validated on add/edit, load, backup import,
-  undo-restore, and again at open. Opening a saved chat wakes
-  its linked account and navigates that account's own webview
-  (fail-closed route still applies; Android waits out a blocked
-  route) — never the system browser, never a wrong account. A
-  deleted account clears chat references; the chat stays marked
-  account-gone for fix/delete. Keep the Rust/Kotlin rules in
-  sync (tests/organize.test.mjs).
+  {title, link, linked account}. Projects have their own full
+  page on both platforms (desktop rail entry under Accounts,
+  Android its own bottom tab) — never back inside the 200px
+  account column / Accounts list; the account search covers
+  accounts+folders only, the Projects page has its own search.
+  Links are https://muse.ai only — validated on add/edit,
+  load, backup import, undo-restore, and again at open. Opening
+  a saved chat wakes its linked account and navigates that
+  account's own webview (fail-closed route still applies;
+  Android waits out a blocked route) — never the system
+  browser, never a wrong account. A deleted account clears chat
+  references; the chat stays marked account-gone for
+  fix/delete. Keep the Rust/Kotlin rules in sync
+  (tests/organize.test.mjs).
+- New side chat auto-track: "+ New side chat" in a project
+  opens the chosen account's new-chat page and polls that
+  account's own webview URL until a chat-shaped URL appears
+  that is not in the baseline (where the account was, the
+  new-chat home, where it settled after opening); then the
+  chat is filed into the project by itself — no link copying.
+  Capture rules are shape-based, never guessy
+  (`capture_candidate` in organize.rs + Kotlin twin): section,
+  sign-in, settings, share, and app-signal pages never count,
+  foreign/look-alike hosts never capture, fragments are
+  stripped, an already-saved chat adds no duplicate, and
+  anything ambiguous keeps waiting until the honest timeout
+  (nothing saved, paste-link fallback offered). One tracking
+  at a time, with a visible banner + cancel on both the chat
+  view and the Projects page; account/project deleted, account
+  slept, or project full stop tracking with nothing saved.
+  Loopback capture exists only while the smoke home is active.
+  Tracking is in-memory only: an app restart ends it.
+- Room buttons / old-schema gate (`src/roomchat.ts`, Android
+  `Roomchat.kt` + RoomPage): actions whose RPCs only exist in
+  the newest `schema.sql` (close/reopen/delete/leave, rename
+  room, member rotate/rename/remove, task edit/delete) must
+  explain the re-Run at click time when the schema is known
+  old — never confirm-then-404 into an off-screen status line.
+  A gated action that still 404s flips the known state so the
+  next click is gated. Every action outcome is announced where
+  the user clicked (toast + status), the room modal is portaled
+  to `<body>` so an inert `#app` can never trap it, and a
+  second modal ask settles the first as cancelled. Own role is
+  derived from presence when `room_info` 404s, so a stale
+  stored role cannot hide the owner buttons forever. Keep the
+  desktop/Android action lists in sync
+  (tests/roomchat-buttons.test.mjs, RoomchatTest).
 - Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
   decisions, prompt on first use (Allow once memory-only, Always/Block
   stored + revocable), only `muse.ai` hosts may prompt. Granting the
