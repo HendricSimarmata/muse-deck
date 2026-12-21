@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PROVIDERS, providerById } from "./providers";
 import { applyStaticI18n, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
+import { initRoomchat } from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 
 interface Account {
@@ -164,7 +165,7 @@ let toastTimer: number | undefined;
 // command when it exists; localStorage is the fallback store. No
 // token/quota numbers are ever shown — session + agent status only.
 
-type PanelId = "accounts" | "route" | "privacy" | "settings";
+type PanelId = "accounts" | "route" | "privacy" | "settings" | "room";
 type AccountFilter = "all" | "on" | "sleeping" | "pinned";
 type AccountSort = "name" | "recent" | "pinned";
 type AgentStatusKind = "working" | "done" | "stuck" | "waiting-approval";
@@ -619,6 +620,7 @@ function syncNativeViewsHidden() {
     inboxOpen ||
     tourIndex >= 0 ||
     !$("language-picker").classList.contains("hidden") ||
+    activePanel === "room" ||
     (isNarrowWindow() && drawerOpen);
   if (hidden === lastNativeHidden) return;
   lastNativeHidden = hidden;
@@ -635,12 +637,13 @@ function syncDrawer() {
   const app = $("app");
   const narrow = isNarrowWindow();
   app.classList.toggle("sidebar-collapsed", !narrow && !sidebarOpenPref);
-  app.classList.toggle("drawer-open", narrow && drawerOpen);
-  $("drawer-scrim").classList.toggle("hidden", !(narrow && drawerOpen));
+  app.classList.toggle("drawer-open", narrow && drawerOpen && activePanel !== "room");
+  app.classList.toggle("room-open", activePanel === "room");
+  $("drawer-scrim").classList.toggle("hidden", !(narrow && drawerOpen && activePanel !== "room"));
   const toggle = $<HTMLButtonElement>("drawer-toggle");
   toggle.setAttribute("aria-expanded", String(sidebarVisible()));
   const sidebar = $("sidebar") as HTMLElement & { inert?: boolean };
-  const visible = sidebarVisible();
+  const visible = sidebarVisible() && activePanel !== "room";
   sidebar.inert = !visible;
   if (visible) sidebar.removeAttribute("inert");
   else sidebar.setAttribute("inert", "");
@@ -671,6 +674,9 @@ function persistSidebarPref() {
 
 function toggleSidebar() {
   closeAccountSheet();
+  // The room page replaces the column; ☰ from there goes back to
+  // the accounts column instead of toggling a hidden sidebar.
+  if (activePanel === "room") { showPanel("accounts"); return; }
   if (isNarrowWindow()) {
     drawerOpen = !drawerOpen;
     syncDrawer();
@@ -683,12 +689,16 @@ function toggleSidebar() {
   persistSidebarPref();
 }
 
-/** Switch which panel the 200px column shows (rail icons). */
+/** Switch panels (rail icons). Accounts/route/privacy/settings
+ *  live in the 200px column; Room & broadcast is a full page in
+ *  the main pane, so it hides the column + native account view. */
 function setPanel(panel: PanelId) {
   activePanel = panel;
-  for (const id of ["accounts", "route", "privacy", "settings"] as PanelId[]) {
+  if (panel === "room") drawerOpen = false;
+  for (const id of ["accounts", "route", "privacy", "settings", "room"] as PanelId[]) {
     $(`panel-${id}`).classList.toggle("hidden", id !== panel);
   }
+  syncDrawer();
   document.querySelectorAll<HTMLButtonElement>(".rail-btn[data-panel]").forEach((button) => {
     const active = button.dataset.panel === panel;
     button.classList.toggle("active", active);
@@ -718,7 +728,7 @@ function ensureColumnVisible() {
 
 function showPanel(panel: PanelId) {
   setPanel(panel);
-  ensureColumnVisible();
+  if (panel !== "room") ensureColumnVisible();
 }
 
 function wireRail() {
@@ -727,6 +737,10 @@ function wireRail() {
       const panel = button.dataset.panel as PanelId;
       // Clicking the active panel's icon collapses the column
       // (wide) / closes the drawer (narrow), like the ☰ button.
+      if (panel === "room" && activePanel === "room") {
+        showPanel("accounts");
+        return;
+      }
       if (panel === activePanel && sidebarVisible()) {
         toggleSidebar();
         return;
@@ -741,6 +755,7 @@ function wireRail() {
     search.select();
   });
   $("topbar-settings").addEventListener("click", () => showPanel("settings"));
+  $("room-back").addEventListener("click", () => showPanel("accounts"));
   $("status-route").addEventListener("click", () => showPanel("route"));
   $("status-ram").addEventListener("click", () => showPanel("settings"));
   $("status-download").addEventListener("click", () => showPanel("settings"));
@@ -752,6 +767,7 @@ function wireDrawer() {
   $("drawer-scrim").addEventListener("click", () => closeDrawer(true));
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || overlayBlockingShortcuts()) return;
+    if (activePanel === "room") { showPanel("accounts"); return; }
     if (isNarrowWindow() && drawerOpen) closeDrawer(true);
   });
   window.addEventListener("resize", () => {
@@ -1317,10 +1333,19 @@ function render(snap: Snapshot, force = false) {
       <span class="p-name" title="${escapeHtml(profile.name)}">${escapeHtml(profile.name)}</span>
       <span class="p-meta" title="${escapeHtml(profile.endpointHost)}:${profile.endpointPort}">${escapeHtml(profile.endpointHost)}:${profile.endpointPort}</span>
       ${profile.needsReimport ? `<span class="badge badge-no">${t("needsReimport")}</span><button class="mini-btn" data-action="reimport">${t("reimportConf")}</button>` : ""}
+      <button class="mini-btn" data-action="ping">Ping</button>
       <button class="mini-btn" data-action="rename">${t("rename")}</button>
       <button class="mini-btn danger" data-action="delete">${t("delete")}</button>`;
     li.querySelector('[data-action="reimport"]')?.addEventListener("click", () => {
       showImportFlow(profile);
+    });
+    li.querySelector('[data-action="ping"]')?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement;
+      btn.textContent = "…";
+      try {
+        const ms = await invoke<number>("ping_profile", { profileId: profile.id });
+        btn.textContent = `${ms} ms`;
+      } catch { btn.textContent = "✗"; }
     });
     li.querySelector('[data-action="rename"]')?.addEventListener("click", () => {
       showModal({
@@ -3790,6 +3815,7 @@ async function main() {
   wireAccountHub();
   wireDrawer();
   wireRail();
+  initRoomchat(() => snapshot?.accounts ?? [], toast);
   setPanel("accounts");
   wireOnboarding();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));

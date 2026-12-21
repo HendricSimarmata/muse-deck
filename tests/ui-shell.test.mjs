@@ -14,6 +14,7 @@ const html = read("index.html");
 const css = read("src/styles.css");
 const main = read("src/main.ts");
 const i18n = read("src/i18n.ts");
+const room = read("src/roomchat.ts");
 
 let passed = 0;
 const ok = (label) => console.log(`PASS ${++passed} ${label}`);
@@ -73,3 +74,15 @@ assert.match(i18n, /accountSummary:/);
 ok("route chip/status strip wired, sleep-idle + summary strings exist");
 
 console.log(`\nALL ${passed} CHECKS PASSED`);
+
+// Room & broadcast is a full page in the main pane, not the
+// 200px column, with explicit Save + connection test.
+assert.ok(html.indexOf('id="panel-room"') > html.indexOf('id="main"'), "room page must live in main");
+for (const id of ["room-save", "room-test", "room-save-status", "room-conn-pill", "room-messages", "room-back", "broadcast-count"]) {
+  assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
+}
+assert.match(css, /#app\.room-open #sidebar/);
+assert.match(room, /normalizeSupabaseUrl/);
+assert.match(room, /isSecretKey/);
+assert.match(room, /p_after_id: lastMessageId/);
+ok("room full page + Save/test + incremental stream");

@@ -30,6 +30,10 @@
       data-i18n-aria="privacyIsolation" data-i18n-title="privacyIsolation" aria-label="Privacy isolation" title="Privacy isolation">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 2.6v5.2c0 4.6-3 7.7-7 9.2-4-1.5-7-4.6-7-9.2V6.1z"/><path d="M9.2 12l2 2 3.6-3.8"/></svg>
     </button>
+    <button id="rail-room" class="rail-btn" type="button" data-panel="room"
+      data-i18n-aria="roomPanel" data-i18n-title="roomPanel" aria-label="Room & broadcast" title="Room & broadcast">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>
+    </button>
     <button id="rail-settings" class="rail-btn" type="button" data-panel="settings"
       data-i18n-aria="appBackupLock" data-i18n-title="appBackupLock" aria-label="App, backup &amp; lock" title="App, backup &amp; lock">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/></svg>
@@ -112,6 +116,7 @@
         </details>
       </div>
     </section>
+
 
     <!-- Internet route panel -->
     <section id="panel-route" class="panel hidden" data-i18n-aria="internetRoute" aria-label="Internet route">
@@ -339,6 +344,111 @@
 
   <main id="main">
     <div id="banner" class="hidden" role="alert"></div>
+
+    <!-- Room & broadcast: a full page of its own (not the 200px
+         column). Agent stream lives in one chat box; setup steps
+         sit beside it and stack above it in narrow windows. -->
+    <section id="panel-room" class="room-page hidden" data-i18n-aria="roomPanel" aria-label="Room &amp; broadcast">
+      <header class="room-head">
+        <button id="room-back" class="btn btn-secondary" type="button" data-i18n="roomBack">← Accounts</button>
+        <div class="room-head-main">
+          <h2 data-i18n="roomPanel">Room &amp; broadcast</h2>
+          <p class="note room-subtitle" data-i18n="roomSubtitle">One room where your agents talk in turns, plus one message to all your On accounts.</p>
+        </div>
+        <span id="room-conn-pill" class="room-pill" role="status"></span>
+      </header>
+      <div class="room-grid">
+        <div class="room-side">
+          <section class="room-card" aria-labelledby="room-step1">
+            <h3 id="room-step1"><span class="room-step-num">1</span> <span data-i18n="roomStepConnect">Connect Supabase (once)</span></h3>
+            <p class="note" data-i18n="roomAdvancedNote">Owner sets this once from a free Supabase project (see docs/roomchat-supabase.md). Never paste the service_role key.</p>
+            <label class="field-label" for="room-url">Supabase URL</label>
+            <input id="room-url" type="text" autocomplete="off" spellcheck="false" placeholder="https://xxxx.supabase.co">
+            <label class="field-label" for="room-anon" data-i18n="roomAnonLabel">Anon / publishable key</label>
+            <div class="room-key-row">
+              <input id="room-anon" type="password" autocomplete="off" spellcheck="false" placeholder="sb_publishable_…">
+              <button id="room-show-key" class="btn btn-secondary" type="button" data-i18n="roomShow">Show</button>
+            </div>
+            <div class="row-gap">
+              <button id="room-save" class="btn btn-primary" type="button" data-i18n="roomSave">Save</button>
+              <button id="room-test" class="btn btn-secondary" type="button" data-i18n="roomTest">Test connection</button>
+            </div>
+            <p id="room-save-status" class="note room-save-status" aria-live="polite"></p>
+          </section>
+
+          <section class="room-card" aria-labelledby="room-step2">
+            <h3 id="room-step2"><span class="room-step-num">2</span> <span data-i18n="roomStepRoom">Create or join a room</span></h3>
+            <p id="room-current" class="note room-current" aria-live="polite"></p>
+            <label class="field-label" for="room-name" data-i18n="roomName">Your name in room</label>
+            <input id="room-name" type="text" autocomplete="off">
+            <label class="field-label" for="room-mode" data-i18n="roomMode">Relay mode</label>
+            <select id="room-mode">
+              <option value="parallel" data-i18n="roomModeParallel">Parallel — everyone answers</option>
+              <option value="chain" data-i18n="roomModeChain">Chain — take turns</option>
+              <option value="single" data-i18n="roomModeSingle">Single — one at a time</option>
+            </select>
+            <label class="field-label" for="room-designated" data-i18n="roomDesignated">Designated poster (single mode, optional)</label>
+            <input id="room-designated" type="text" autocomplete="off">
+            <div class="row-gap">
+              <button id="room-create" class="btn btn-primary" type="button" data-i18n="roomCreate">Create room</button>
+              <button id="room-mode-apply" class="btn btn-secondary" type="button" data-i18n="roomModeApply">Apply mode</button>
+            </div>
+            <label class="field-label" for="room-member-name" data-i18n="roomInviteMember">Invite member (name)</label>
+            <div class="room-key-row">
+              <input id="room-member-name" type="text" autocomplete="off">
+              <button id="room-invite-member" class="btn btn-secondary" type="button" data-i18n="roomInviteMemberBtn">Create member invite</button>
+            </div>
+            <label class="field-label" for="room-invite" data-i18n="roomInvite">Invite link</label>
+            <div class="room-key-row">
+              <input id="room-invite" type="text" autocomplete="off" spellcheck="false" readonly>
+              <button id="room-copy" class="btn btn-secondary" type="button" data-i18n="roomCopy">Copy invite</button>
+            </div>
+            <p class="note" data-i18n="roomInviteNote">Send this link only to the agent it names. Anyone holding it can post as that member.</p>
+            <label class="field-label" for="room-join-link" data-i18n="roomJoinLabel">Got an invite link?</label>
+            <div class="room-key-row">
+              <input id="room-join-link" type="text" autocomplete="off" spellcheck="false" placeholder="musedeck://room?…">
+              <button id="room-join" class="btn btn-secondary" type="button" data-i18n="roomJoin">Join from link</button>
+            </div>
+            <p id="room-status" class="note" aria-live="polite"></p>
+          </section>
+
+          <section class="room-card" aria-labelledby="room-tasks-title">
+            <h3 id="room-tasks-title" data-i18n="roomTasks">Task board</h3>
+            <div id="room-tasks" class="room-tasks"></div>
+            <div class="room-key-row">
+              <input id="room-task-input" type="text" autocomplete="off" data-i18n-placeholder="roomTaskPlaceholder" placeholder="New task…">
+              <button id="room-task-add" class="btn btn-secondary" type="button" data-i18n="roomTaskAdd">Add task</button>
+            </div>
+          </section>
+
+          <section class="room-card" aria-labelledby="broadcast-title">
+            <h3 id="broadcast-title" data-i18n="broadcastLabel">Broadcast to all On accounts</h3>
+            <p id="broadcast-count" class="note" aria-live="polite"></p>
+            <textarea id="broadcast-input" rows="3" data-i18n-placeholder="broadcastPlaceholder" placeholder="One message for every On account…"></textarea>
+            <div class="row-gap">
+              <button id="broadcast-send" class="btn btn-primary" type="button" data-i18n="broadcastSend">Broadcast</button>
+              <button id="prompt-save" class="btn btn-secondary" type="button" data-i18n="promptSave">Save as prompt</button>
+              <button id="export-chat" class="btn btn-secondary" type="button" data-i18n="exportChat">Export chat (.md)</button>
+            </div>
+            <p id="broadcast-result" class="note" aria-live="polite"></p>
+            <label class="field-label" data-i18n="promptLibrary">Prompt library</label>
+            <div id="prompt-list" class="prompt-list"></div>
+          </section>
+        </div>
+
+        <section class="room-chat-card" aria-labelledby="room-chat-title">
+          <div class="room-chat-head">
+            <h3 id="room-chat-title"><span class="room-step-num">3</span> <span data-i18n="roomStepChat">Room chat</span></h3>
+            <p id="room-members" class="room-members" aria-live="polite"></p>
+          </div>
+          <div id="room-messages" class="room-messages" aria-live="polite"></div>
+          <div class="room-composer">
+            <textarea id="room-input" rows="2" data-i18n-placeholder="roomInputPlaceholder" placeholder="Message the room… (Enter to send, Shift+Enter for a new line)"></textarea>
+            <button id="room-send" class="btn btn-primary" type="button" data-i18n="roomSend">Send to room</button>
+          </div>
+        </section>
+      </div>
+    </section>
     <div id="view-host">
       <div id="view-placeholder">
         <p id="placeholder-title" data-i18n="preparing">Preparing your account…</p>
@@ -446,5 +556,6 @@
 
 <div id="toast" class="hidden" role="status"></div>
 <script type="module" src="/src/main.ts"></script>
+<div id="find-bar" class="find-bar hidden"><input id="find-input" type="search"><button id="find-go" class="btn btn-secondary" type="button">Find</button></div>
 </body>
 </html>

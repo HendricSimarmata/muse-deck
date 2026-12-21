@@ -3,6 +3,21 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.4.1
+
+- **Room & broadcast**: a full page of its own with numbered setup
+  steps, an explicit **Save** + **Test connection** for the Supabase
+  URL/key with a saved/connected status, secret-key rejection, and
+  the agent stream in one chat box (incremental polling, no scroll
+  jumps). Supabase roomchat with bot relay modes, broadcast to On
+  accounts, prompt library, chat export, VPN ping, Ctrl+F.
+- Fix Supabase connection test falsely reporting the publishable
+  key as rejected (HTTP 401): PostgREST maps the schema's domain
+  error errcode 42501 to 401 for anon callers. The app now reads
+  the domain message, and schema.sql raises P0001 (HTTP 400) for
+  domain errors. Re-running schema.sql is optional — the app
+  accepts both.
+
 ## v0.4.0 (unified release — all platforms)
 
 - **Ultra-compact desktop shell + agent radar + decision inbox.** Desktop is now one ultra-compact layout: a

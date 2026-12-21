@@ -12,6 +12,7 @@ mod leak;
 mod lock;
 mod media;
 mod memory;
+mod extras;
 mod radar;
 mod route;
 mod sshroute;
@@ -3519,6 +3520,102 @@ async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn broadcast_to_account(
+    app: AppHandle,
+    account_id: String,
+    text: String,
+) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("Message is empty.".into());
+    }
+    let (account, allowed) = {
+        let state = app.state::<AppState>();
+        let allowed =
+            state.machine.lock().unwrap().traffic_allowed() && !*state.locked.lock().unwrap();
+        let store = state.store.lock().unwrap();
+        (
+            store
+                .state
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .cloned(),
+            allowed,
+        )
+    };
+    let account = account.ok_or("That account no longer exists.")?;
+    if account.sleeping {
+        return Err("Account is sleeping.".into());
+    }
+    if !allowed {
+        return Err("Route is blocked (fail-closed).".into());
+    }
+    create_account_webview(&app, &account)?;
+    let webview = app
+        .get_webview(&account_label(&account.id))
+        .ok_or("Account view not ready.")?;
+    webview
+        .eval(extras::broadcast_script(&text))
+        .map_err(|e| format!("Could not deliver: {e}"))
+}
+
+#[tauri::command]
+async fn export_chat(app: AppHandle, account_id: String) -> Result<(), String> {
+    let account = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+    }
+    .ok_or("That account no longer exists.")?;
+    if account.sleeping {
+        return Err("Account is sleeping.".into());
+    }
+    let webview = app
+        .get_webview(&account_label(&account.id))
+        .ok_or("Account view not ready.")?;
+    webview
+        .eval(extras::export_chat_script(&account.name))
+        .map_err(|e| format!("Export failed: {e}"))
+}
+
+#[tauri::command]
+async fn find_in_page(app: AppHandle, query: String) -> Result<(), String> {
+    let active = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.active_account_id.clone()
+    }
+    .ok_or("No account is selected yet.")?;
+    let webview = app
+        .get_webview(&account_label(&active))
+        .ok_or("Account view not ready.")?;
+    webview
+        .eval(extras::find_script(&query))
+        .map_err(|e| format!("Find failed: {e}"))
+}
+
+#[tauri::command]
+async fn ping_profile(app: AppHandle, profile_id: String) -> Result<u128, String> {
+    let profile = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+    }
+    .ok_or("That profile no longer exists.")?;
+    extras::ping_endpoint(&profile.endpoint_host, profile.endpoint_port)
+}
+
+#[tauri::command]
 async fn set_isolation(
     app: AppHandle,
     settings: isolation::IsolationSettings,
@@ -5108,6 +5205,10 @@ pub fn run() {
             mark_whats_new_seen,
             set_view_bounds,
             nav_action,
+            broadcast_to_account,
+            export_chat,
+            find_in_page,
+            ping_profile,
             set_isolation,
             set_media_permission,
             revoke_media_permission,

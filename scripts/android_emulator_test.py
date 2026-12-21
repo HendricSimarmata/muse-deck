@@ -381,6 +381,7 @@ PRIVACY_TARGETS = (
     "terpilih:", "selected:",
     "Belum ada unduhan", "No downloads yet",
     "Fail-closed (selalu nyala)", "Fail-closed (always on)",
+    "Saklar VPN", "VPN switch",
 )
 
 
@@ -901,13 +902,12 @@ def main():
     # --- nyalakan VPN: consent -> connecting -> failed fail-closed ---
     # Switch VPN di layar Privasi, di bawah kartu rute.
     open_privacy()
-    xml = dump_ui()
-    # BUKAN `or`: Element daun bernilai falsy, fallback akan
-    # mengambil switch akun pertama (bug terbukti di CI).
-    switch = find(xml, text="VPN", cls="Switch")
-    if switch is None:
-        switch = find(xml, desc="Saklar VPN")
-    if switch is None:
+    # Switch bisa di bawah lipatan sesudah dialog tes kebocoran
+    # (posisi scroll Privasi tertinggal di bawah): scroll sampai
+    # ketemu, jangan anggap halaman selalu di posisi atas.
+    try:
+        switch = scroll_page_until(desc="Saklar VPN")
+    except AssertionError:
         save_debug("switch-vpn-tidak-ketemu")
         raise AssertionError("switch VPN tidak ketemu")
     for _attempt in range(3):
@@ -1826,6 +1826,21 @@ def main():
     print("[ok] tidurkan akun aktif dari hub: UI tetap hidup, "
           f"bar atas Akun 1 node={'ada' if top else 'pindah'}",
           flush=True)
+    # --- Room & broadcast: halaman full-screen, Save terlihat ---
+    open_settings()
+    open_settings_row("Room & broadcast")
+    node, _ = wait_for("tombol Simpan room", contains="Simpan")
+    assert node.get("clickable") == "true"
+    xml = dump_ui()
+    assert find(xml, contains="Supabase") is not None
+    assert_within_screen(xml, "halaman Room & broadcast")
+    screenshot("room-broadcast-page")
+    adb("shell", "input", "keyevent", "4")  # Back menutup halaman
+    time.sleep(1.5)
+    assert settings_open(), "Back dari Room harus kembali ke Setelan"
+    print("[ok] Room & broadcast full-screen + Simpan + Back",
+          flush=True)
+
     assert_no_crash()
     print("EMULATOR TEST LULUS", flush=True)
 

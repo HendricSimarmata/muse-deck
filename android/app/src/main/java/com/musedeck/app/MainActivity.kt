@@ -1823,6 +1823,9 @@ class MainActivity : AppCompatActivity() {
             s("Notifikasi", "Notifications") to {
                 notificationsDialog()
             },
+            s("Room & broadcast", "Room & broadcast") to {
+                roomBroadcastDialog()
+            },
             s("Ulangi tour", "Replay the tour") to {
                 showTourReplay()
             }
@@ -1844,6 +1847,710 @@ class MainActivity : AppCompatActivity() {
             isFillViewport = true
             addView(content)
         }
+    }
+
+
+    /**
+     * Room & broadcast: halaman FULL-SCREEN (overlay ScrollView
+     * di rootFrame), bukan dialog sempit — field Supabase, link
+     * undangan, kotak pesan, dan hasil per akun harus muat utuh
+     * walau font HP besar. Semua target sentuh >= 48dp, teks wrap
+     * (tidak pernah ellipsize). Pengaturan tersimpan di prefs
+     * "roomchat" (url/anon/invite/draft). Kunci rahasia
+     * (sb_secret_/service_role) ditolak: aplikasi hanya boleh
+     * memegang anon/publishable key, akses room lewat RPC
+     * ber-token.
+     */
+    private fun roomBroadcastDialog() {
+        val frame = rootFrame ?: run {
+            toast(s("Halaman belum siap, coba lagi.", "Page not ready, try again."))
+            return
+        }
+        if (frame.findViewWithTag<View>("roomBroadcastPage") != null) return
+        val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
+
+        lateinit var urlField: EditText
+        lateinit var keyField: EditText
+        lateinit var inviteField: EditText
+        lateinit var messageField: EditText
+        lateinit var saveStatus: TextView
+        lateinit var testResult: TextView
+        lateinit var roomResult: TextView
+        lateinit var broadcastResult: TextView
+        lateinit var testButton: Button
+        lateinit var sendRoomButton: Button
+        var overlay: ScrollView? = null
+        var backCallback: OnBackPressedCallback? = null
+
+        fun wrapLabel(
+            text: String,
+            size: Float = 15f,
+            color: Int = inkSecondary,
+            bold: Boolean = false
+        ): TextView = label(text, size, bold = bold, color = color).apply {
+            isSingleLine = false
+            ellipsize = null
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        fun fullButton(
+            text: String,
+            primary: Boolean = false,
+            onClick: () -> Unit
+        ): Button = smallButton(text, onClick).apply {
+            maxLines = 6
+            minHeight = dp(52)
+            textSize = 16f
+            if (primary) {
+                background = roundedBg(accent, 12)
+                setTextColor(Color.WHITE)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+
+        fun field(
+            hintText: String,
+            value: String,
+            type: Int,
+            minL: Int = 1,
+            maxL: Int = 1
+        ): EditText = EditText(this).apply {
+            hint = hintText
+            setText(value)
+            inputType = type
+            isSingleLine = maxL == 1
+            minLines = minL
+            maxLines = maxL
+            textSize = 16f
+            setTextColor(ink)
+            setHintTextColor(inkSecondary)
+            background = roundedBg(fillControl, 10)
+            minHeight = dp(56)
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
+        // Kunci rahasia tidak boleh masuk aplikasi: sb_secret_*
+        // maupun JWT lama ber-role service_role (payload-nya
+        // di-decode dan dicek, bukan cuma teks mentahnya).
+        fun isSecretKey(key: String): Boolean {
+            val lower = key.lowercase(Locale.US)
+            if (lower.contains("sb_secret_") ||
+                lower.contains("service_role")
+            ) return true
+            val parts = key.split(".")
+            if (parts.size == 3) {
+                try {
+                    var payload = parts[1]
+                    while (payload.length % 4 != 0) payload += "="
+                    val decoded = String(
+                        Base64.decode(payload, Base64.URL_SAFE),
+                        Charsets.UTF_8
+                    )
+                    if (decoded.contains("service_role")) return true
+                } catch (_: Exception) {
+                    // Bukan JWT yang bisa di-decode: bukan bukti rahasia.
+                }
+            }
+            return false
+        }
+
+        fun secretError(): String = s(
+            "✗ Kunci itu kunci RAHASIA (secret/service_role) — ditolak dan tidak disimpan. Pakai anon/publishable key saja.",
+            "✗ That is a SECRET key (secret/service_role) — rejected and not saved. Use only the anon/publishable key."
+        )
+
+        /** URL Supabase dinormalisasi; null = tidak valid. */
+        fun normalizedUrl(raw: String): String? {
+            var url = raw.trim().trimEnd('/')
+            if (url.isEmpty()) return ""
+            if (!url.contains("://")) url = "https://$url"
+            val uri = try {
+                Uri.parse(url)
+            } catch (_: Exception) {
+                return null
+            }
+            val host = uri.host ?: return null
+            val local = host == "localhost" || host == "127.0.0.1"
+            if (uri.scheme != "https" && !(uri.scheme == "http" && local)) {
+                return null
+            }
+            return url
+        }
+
+        /** POST satu RPC Supabase, kembalikan kode HTTP. */
+        fun postRpc(base: String, anon: String, fn: String, body: String): Pair<Int, String> {
+            val conn = java.net.URL(
+                base.trimEnd('/') + "/rest/v1/rpc/" + fn
+            ).openConnection() as java.net.HttpURLConnection
+            try {
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 15000
+                conn.readTimeout = 15000
+                conn.setRequestProperty("apikey", anon)
+                // Kunci baru sb_publishable_* cukup lewat apikey;
+                // anon JWT lama juga dikirim sebagai Bearer
+                // (pola yang sama dengan desktop).
+                if (!anon.startsWith("sb_")) {
+                    conn.setRequestProperty("Authorization", "Bearer $anon")
+                }
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.doOutput = true
+                conn.outputStream.use {
+                    it.write(body.toByteArray(Charsets.UTF_8))
+                }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                return code to text
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        fun closePage() {
+            // Draft pesan + link undangan selalu disimpan saat
+            // keluar; URL/kunci hanya lewat tombol Simpan (yang
+            // memvalidasi), jadi kunci rahasia tak pernah
+            // tersimpan diam-diam.
+            prefs.edit()
+                .putString("invite", inviteField.text.toString().trim())
+                .putString("draft", messageField.text.toString().trim())
+                .apply()
+            backCallback?.remove()
+            backCallback = null
+            overlay?.let { frame.removeView(it) }
+            overlay = null
+        }
+
+        // Nilai awal: prefs, atau diwarisi dari link undangan lama
+        // (versi dialog dulu hanya menyimpan link-nya).
+        val savedInvite = prefs.getString("invite", "").orEmpty()
+        val inviteUri = try {
+            if (savedInvite.isEmpty()) null else Uri.parse(savedInvite)
+        } catch (_: Exception) {
+            null
+        }
+        val savedUrl = prefs.getString("url", "").orEmpty()
+        val savedAnon = prefs.getString("anon", "").orEmpty()
+        val initialUrl = savedUrl.ifEmpty {
+            inviteUri?.getQueryParameter("url").orEmpty()
+        }
+        val initialAnon = savedAnon.ifEmpty {
+            inviteUri?.getQueryParameter("anon").orEmpty()
+        }
+
+        urlField = field(
+            s(
+                "Supabase URL, contoh: https://abcd.supabase.co",
+                "Supabase URL, e.g. https://abcd.supabase.co"
+            ),
+            initialUrl,
+            android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI
+        )
+        keyField = field(
+            s(
+                "Anon / publishable key (sb_publishable_…)",
+                "Anon / publishable key (sb_publishable_…)"
+            ),
+            initialAnon,
+            android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        inviteField = field(
+            "musedeck://room?room=…&token=…&url=…",
+            savedInvite,
+            android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI,
+            minL = 2, maxL = 4
+        )
+        messageField = field(
+            s("Tulis pesan di sini", "Write your message here"),
+            prefs.getString("draft", "").orEmpty(),
+            android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+            minL = 4, maxL = 8
+        )
+        saveStatus = wrapLabel(
+            when {
+                savedUrl.isNotEmpty() && savedAnon.isNotEmpty() -> s(
+                    "✓ Pengaturan Supabase tersimpan di HP ini.",
+                    "✓ Supabase settings saved on this phone."
+                )
+                initialUrl.isNotEmpty() || initialAnon.isNotEmpty() -> s(
+                    "Terisi dari link undangan — ketuk Simpan supaya tersimpan sebagai pengaturan.",
+                    "Filled from the invite link — tap Save to store it as settings."
+                )
+                else -> s(
+                    "Belum ada pengaturan Supabase tersimpan. Broadcast ke akun On tetap bisa tanpa ini; kirim ke room butuh ini.",
+                    "No Supabase settings saved yet. Broadcast to On accounts still works without this; sending to a room needs it."
+                )
+            }
+        )
+        // Edit URL/kunci sesudah tersimpan = status jujur berubah.
+        val dirtyWatcher = object : TextWatcher {
+            override fun beforeTextChanged(
+                text: CharSequence?, start: Int, count: Int, after: Int
+            ) = Unit
+
+            override fun onTextChanged(
+                text: CharSequence?, start: Int, before: Int, count: Int
+            ) = Unit
+
+            override fun afterTextChanged(e: Editable?) {
+                saveStatus.text = s(
+                    "Ada perubahan yang belum disimpan — ketuk Simpan.",
+                    "You have unsaved changes — tap Save."
+                )
+            }
+        }
+        urlField.addTextChangedListener(dirtyWatcher)
+        keyField.addTextChangedListener(dirtyWatcher)
+
+        testResult = wrapLabel("")
+        roomResult = wrapLabel("")
+        broadcastResult = wrapLabel("")
+
+        val saveButton = fullButton(
+            s("Simpan pengaturan", "Save settings"), primary = true
+        ) {
+            val rawUrl = urlField.text.toString().trim()
+            val key = keyField.text.toString().trim()
+            if (isSecretKey(key)) {
+                saveStatus.text = secretError()
+                return@fullButton
+            }
+            val url = normalizedUrl(rawUrl)
+            if (url == null) {
+                saveStatus.text = s(
+                    "✗ Supabase URL tidak valid. Contoh yang benar: https://abcd.supabase.co",
+                    "✗ That Supabase URL is not valid. Correct example: https://abcd.supabase.co"
+                )
+                return@fullButton
+            }
+            if (url.isEmpty() != key.isEmpty()) {
+                saveStatus.text = s(
+                    "✗ Isi URL dan kuncinya dua-duanya, atau kosongkan dua-duanya.",
+                    "✗ Fill in both the URL and the key, or leave both empty."
+                )
+                return@fullButton
+            }
+            prefs.edit()
+                .putString("url", url)
+                .putString("anon", key)
+                .putString("invite", inviteField.text.toString().trim())
+                .putString("draft", messageField.text.toString().trim())
+                .apply()
+            if (urlField.text.toString() != url) urlField.setText(url)
+            saveStatus.text = if (url.isNotEmpty()) {
+                s(
+                    "✓ Tersimpan. Lanjut ketuk Tes koneksi untuk membuktikan.",
+                    "✓ Saved. Next tap Test connection to prove it works."
+                )
+            } else {
+                s(
+                    "✓ Tersimpan (tanpa Supabase). Broadcast tetap bisa; room belum.",
+                    "✓ Saved (without Supabase). Broadcast still works; room does not yet."
+                )
+            }
+        }
+
+        testButton = fullButton(s("Tes koneksi", "Test connection")) {
+            val rawUrl = urlField.text.toString().trim()
+            val key = keyField.text.toString().trim()
+            if (rawUrl.isEmpty() || key.isEmpty()) {
+                testResult.text = s(
+                    "Isi Supabase URL dan kuncinya dulu, lalu tes lagi.",
+                    "Fill in the Supabase URL and key first, then test again."
+                )
+                return@fullButton
+            }
+            if (isSecretKey(key)) {
+                testResult.text = secretError()
+                return@fullButton
+            }
+            val url = normalizedUrl(rawUrl)
+            if (url.isNullOrEmpty()) {
+                testResult.text = s(
+                    "✗ Supabase URL tidak valid. Contoh yang benar: https://abcd.supabase.co",
+                    "✗ That Supabase URL is not valid. Correct example: https://abcd.supabase.co"
+                )
+                return@fullButton
+            }
+            testButton.isEnabled = false
+            testResult.text = s(
+                "Menghubungi Supabase…",
+                "Contacting Supabase…"
+            )
+            // Token dummy memang HARUS ditolak room: penolakan itu
+            // justru membuktikan koneksi + schema room ada.
+            val body = org.json.JSONObject()
+                .put("p_room", "__connection_test__")
+                .put("p_token", "invalid-connection-test")
+                .put("p_name", "Android")
+                .toString()
+            Thread {
+                val message = try {
+                    val (code, respBody) = postRpc(url, key, "roomchat_presence", body)
+                    when {
+                        // PostgREST maps schema errcode 42501 to HTTP
+                        // 401 for anon; the domain message proves the
+                        // key + schema are live (new schema: P0001/400).
+                        respBody.contains("invalid room, name, or token") -> s(
+                            "✓ Terhubung ke Supabase dan schema room ada (token tes ditolak, itu memang diharapkan).",
+                            "✓ Connected to Supabase and the room schema exists (the test token was rejected, as expected)."
+                        )
+                        code == 400 || code == 403 -> s(
+                            "✓ Terhubung ke Supabase dan schema room ada (token tes ditolak, itu memang diharapkan).",
+                            "✓ Connected to Supabase and the room schema exists (the test token was rejected, as expected)."
+                        )
+                        code == 404 -> s(
+                            "✗ Terhubung, tapi fungsi room belum ada (HTTP 404) — schema SQL roomchat belum dijalankan di Supabase.",
+                            "✗ Connected, but the room functions do not exist yet (HTTP 404) — the roomchat SQL schema has not been run in Supabase."
+                        )
+                        code == 401 -> s(
+                            "✗ Kunci ditolak (HTTP 401) — anon/publishable key salah, atau bukan dari project ini.",
+                            "✗ Key rejected (HTTP 401) — the anon/publishable key is wrong, or not from this project."
+                        )
+                        code in 200..299 -> s(
+                            "✓ Terhubung ke Supabase dan fungsi room menjawab.",
+                            "✓ Connected to Supabase and the room function answered."
+                        )
+                        else -> s(
+                            "✗ Supabase menjawab HTTP $code — belum terbukti beres. Cek URL dan kunci, lalu tes lagi.",
+                            "✗ Supabase answered HTTP $code — not proven working yet. Check the URL and key, then test again."
+                        )
+                    }
+                } catch (e: Exception) {
+                    s(
+                        "✗ Tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}). Cek internet dan URL-nya.",
+                        "✗ Could not reach Supabase (${e.message ?: "network failed"}). Check your internet and the URL."
+                    )
+                }
+                runOnUiThread {
+                    testResult.text = message
+                    testButton.isEnabled = true
+                }
+            }.start()
+        }
+
+        sendRoomButton = fullButton(s("Kirim ke room", "Send to room")) {
+            val text = messageField.text.toString().trim()
+            if (text.isEmpty()) {
+                roomResult.text = s(
+                    "Tulis pesannya dulu di kotak pesan.",
+                    "Write the message in the message box first."
+                )
+                return@fullButton
+            }
+            val link = inviteField.text.toString().trim()
+            val uri = try {
+                if (link.isEmpty()) null else Uri.parse(link)
+            } catch (_: Exception) {
+                null
+            }
+            val room = uri?.getQueryParameter("room").orEmpty()
+            val token = uri?.getQueryParameter("token").orEmpty()
+            if (room.isEmpty() || token.isEmpty()) {
+                roomResult.text = s(
+                    "✗ Link undangan belum lengkap (butuh room dan token). Tempel link undangan utuh dari pemilik room.",
+                    "✗ The invite link is incomplete (it needs room and token). Paste the full invite link from the room owner."
+                )
+                return@fullButton
+            }
+            // URL/kunci: dari link undangan kalau ada, kalau tidak
+            // dari pengaturan tersimpan di atas.
+            val rawBase = uri?.getQueryParameter("url").orEmpty()
+                .ifEmpty { urlField.text.toString().trim() }
+            val anon = uri?.getQueryParameter("anon").orEmpty()
+                .ifEmpty { keyField.text.toString().trim() }
+            if (rawBase.isEmpty() || anon.isEmpty()) {
+                roomResult.text = s(
+                    "✗ Belum ada Supabase URL/kunci — isi dan Simpan di atas, atau pakai link undangan yang memuat url dan anon.",
+                    "✗ No Supabase URL/key yet — fill in and Save above, or use an invite link that contains url and anon."
+                )
+                return@fullButton
+            }
+            if (isSecretKey(anon)) {
+                roomResult.text = secretError()
+                return@fullButton
+            }
+            val base = normalizedUrl(rawBase)
+            if (base.isNullOrEmpty()) {
+                roomResult.text = s(
+                    "✗ Supabase URL tidak valid. Contoh yang benar: https://abcd.supabase.co",
+                    "✗ That Supabase URL is not valid. Correct example: https://abcd.supabase.co"
+                )
+                return@fullButton
+            }
+            // Link undangan yang memuat url/anon sekalian menjadi
+            // pengaturan tersimpan, supaya kunjungan berikutnya
+            // tidak perlu menempel ulang.
+            if (uri?.getQueryParameter("url").orEmpty().isNotEmpty() ||
+                uri?.getQueryParameter("anon").orEmpty().isNotEmpty()
+            ) {
+                urlField.setText(base)
+                keyField.setText(anon)
+                saveStatus.text = s(
+                    "✓ Pengaturan Supabase tersimpan di HP ini.",
+                    "✓ Supabase settings saved on this phone."
+                )
+            }
+            prefs.edit()
+                .putString("url", base)
+                .putString("anon", anon)
+                .putString("invite", link)
+                .putString("draft", text)
+                .apply()
+            sendRoomButton.isEnabled = false
+            roomResult.text = s("Mengirim ke room…", "Sending to the room…")
+            val body = org.json.JSONObject()
+                .put("p_room", room)
+                .put("p_token", token)
+                .put("p_name", uri?.getQueryParameter("name") ?: "Android")
+                .put("p_reply_to", org.json.JSONObject.NULL)
+                .put("p_client_id", UUID.randomUUID().toString())
+                .put("p_body", text)
+                .toString()
+            Thread {
+                val message = try {
+                    val (code, respBody) = postRpc(base, anon, "roomchat_post", body)
+                    when {
+                        respBody.contains("roomchat:") -> s(
+                            "✗ Room menolak — link undangan/token tidak berlaku untuk room ini.",
+                            "✗ The room rejected it — the invite link/token is not valid for this room."
+                        )
+                        code in 200..299 -> s(
+                            "✓ Terkirim ke room.",
+                            "✓ Sent to the room."
+                        )
+                        code == 401 -> s(
+                            "✗ Kunci ditolak (HTTP 401) — anon/publishable key salah.",
+                            "✗ Key rejected (HTTP 401) — the anon/publishable key is wrong."
+                        )
+                        code == 404 -> s(
+                            "✗ Fungsi room belum ada (HTTP 404) — schema SQL roomchat belum dijalankan di Supabase.",
+                            "✗ The room functions do not exist yet (HTTP 404) — the roomchat SQL schema has not been run in Supabase."
+                        )
+                        code == 400 || code == 403 -> s(
+                            "✗ Room menolak (HTTP $code) — link undangan/token tidak berlaku untuk room ini.",
+                            "✗ The room rejected it (HTTP $code) — the invite link/token is not valid for this room."
+                        )
+                        else -> s(
+                            "✗ Room gagal: HTTP $code.",
+                            "✗ Room failed: HTTP $code."
+                        )
+                    }
+                } catch (e: Exception) {
+                    s(
+                        "✗ Tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}).",
+                        "✗ Could not reach Supabase (${e.message ?: "network failed"})."
+                    )
+                }
+                runOnUiThread {
+                    roomResult.text = message
+                    sendRoomButton.isEnabled = true
+                }
+            }.start()
+        }
+
+        val broadcastButton = fullButton(
+            s("Broadcast ke akun On", "Broadcast to On accounts")
+        ) {
+            val text = messageField.text.toString().trim()
+            if (text.isEmpty()) {
+                broadcastResult.text = s(
+                    "Tulis pesannya dulu di kotak pesan.",
+                    "Write the message in the message box first."
+                )
+                return@fullButton
+            }
+            prefs.edit().putString("draft", text).apply()
+            val targets = accounts.filter { !it.sleeping }
+            val sleeping = accounts.size - targets.size
+            if (targets.isEmpty()) {
+                broadcastResult.text = s(
+                    "Tidak ada akun On — bangunkan dulu minimal satu akun di tab Akun." +
+                        if (sleeping > 0) " ($sleeping akun sedang tidur.)" else "",
+                    "No On accounts — wake at least one account in the Accounts tab first." +
+                        if (sleeping > 0) " ($sleeping accounts are sleeping.)" else ""
+                )
+                return@fullButton
+            }
+            // Hasil JUJUR per akun: ✓ hanya bila kotak chat akun
+            // itu ketemu dan pesan benar-benar dimasukkan (kirim
+            // otomatis dijadwalkan sesudahnya); akun tanpa
+            // WebView / tanpa kotak chat dilaporkan ✗, tidak
+            // ikut terhitung terkirim.
+            val lines = mutableListOf<String>()
+            var done = 0
+            var filled = 0
+            fun render() {
+                val head = if (done < targets.size) {
+                    s(
+                        "Mengirim ke ${targets.size} akun On… ($done/${targets.size})",
+                        "Sending to ${targets.size} On accounts… ($done/${targets.size})"
+                    )
+                } else {
+                    s(
+                        "Selesai: $filled dari ${targets.size} akun On berhasil diisi pesannya.",
+                        "Done: $filled of ${targets.size} On accounts had the message filled in."
+                    ) + if (sleeping > 0) {
+                        s(
+                            " $sleeping akun tidur dilewati.",
+                            " $sleeping sleeping accounts were skipped."
+                        )
+                    } else {
+                        ""
+                    }
+                }
+                val rendered = (listOf(head) + lines).joinToString("\n")
+                broadcastResult.text = rendered
+            }
+            render()
+            val json = org.json.JSONObject.quote(text)
+            for (account in targets) {
+                val web = webViews[account.id]
+                if (web == null) {
+                    lines.add(
+                        "✗ ${account.name} — " + s(
+                            "halaman akun belum terbuka",
+                            "account page is not open yet"
+                        )
+                    )
+                    done++
+                    render()
+                    continue
+                }
+                web.evaluateJavascript(
+                    "(function(){var b=document.querySelector(" +
+                        "'textarea,[contenteditable=\"true\"]');" +
+                        "if(!b)return 'no-composer';" +
+                        "b.focus();document.execCommand('selectAll',false,null);" +
+                        "document.execCommand('insertText',false,$json);" +
+                        "setTimeout(function(){var bs=[...document.querySelectorAll('button')];" +
+                        "var s=bs.find(x=>/send|kirim/i.test(x.getAttribute('aria-label')||''));" +
+                        "if(s)s.click();},350);return 'ok';})()"
+                ) { value ->
+                    if (value != null && value.contains("ok")) {
+                        filled++
+                        lines.add("✓ ${account.name}")
+                    } else {
+                        lines.add(
+                            "✗ ${account.name} — " + s(
+                                "kotak chat tidak ketemu, buka chat akun ini dulu",
+                                "chat box not found, open this account's chat first"
+                            )
+                        )
+                    }
+                    done++
+                    render()
+                }
+            }
+        }
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(32))
+        }
+        content.addView(fullButton(s("← Kembali", "← Back")) { closePage() })
+        content.addView(pageTitle("Room & broadcast"))
+        content.addView(
+            wrapLabel(
+                s(
+                    "Room = ruang chat bersama lewat Supabase milikmu sendiri. Broadcast = satu pesan ke semua akun yang sedang On di HP ini. Ikuti urutannya: 1) isi + Simpan, 2) Tes koneksi, 3) tempel link undangan, 4) tulis pesan, lalu Kirim ke room atau Broadcast.",
+                    "A room is a shared chat space through your own Supabase. Broadcast sends one message to every account that is On on this phone. Follow the order: 1) fill in + Save, 2) Test connection, 3) paste the invite link, 4) write the message, then Send to room or Broadcast."
+                )
+            )
+        )
+        content.addView(sectionTitle(s("1 · Supabase kamu", "1 · Your Supabase")))
+        content.addView(wrapLabel(s("Supabase URL", "Supabase URL"), bold = true, color = ink))
+        content.addView(urlField)
+        content.addView(
+            wrapLabel(
+                s("Anon / publishable key", "Anon / publishable key"),
+                bold = true, color = ink
+            )
+        )
+        content.addView(keyField)
+        content.addView(
+            wrapLabel(
+                s(
+                    "Ambil dari dashboard Supabase → Settings → API. JANGAN pakai secret/service_role key — kunci itu ditolak di sini demi keamanan.",
+                    "Get it from the Supabase dashboard → Settings → API. NEVER use the secret/service_role key — it is rejected here for safety."
+                )
+            )
+        )
+        content.addView(saveButton)
+        content.addView(saveStatus)
+        content.addView(testButton)
+        content.addView(testResult)
+        content.addView(sectionTitle(s("2 · Link undangan room", "2 · Room invite link")))
+        content.addView(inviteField)
+        content.addView(
+            wrapLabel(
+                s(
+                    "Tempel link undangan utuh dari pemilik room. Link ini yang menentukan room tujuan dan izinmu.",
+                    "Paste the full invite link from the room owner. This link decides which room you post to and your permission."
+                )
+            )
+        )
+        content.addView(sectionTitle(s("3 · Pesan", "3 · Message")))
+        content.addView(messageField)
+        content.addView(sendRoomButton)
+        content.addView(roomResult)
+        content.addView(broadcastButton)
+        content.addView(broadcastResult)
+        content.addView(
+            wrapLabel(
+                s(
+                    "✓ pada broadcast artinya pesan masuk kotak chat akun itu dan kirim otomatis dijadwalkan; bila ragu, cek tab Chat akun tersebut.",
+                    "✓ on broadcast means the message was put into that account's chat box and auto-send was scheduled; if in doubt, check that account's Chat tab."
+                )
+            )
+        )
+        content.addView(fullButton(s("Tutup", "Close")) { closePage() })
+
+        overlay = ScrollView(this).apply {
+            tag = "roomBroadcastPage"
+            setBackgroundColor(canvas)
+            isFillViewport = true
+            addView(
+                content,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        frame.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        // Tombol Back HP menutup halaman ini dulu (callback
+        // terakhir terdaftar jalan duluan), bukan pindah tab.
+        backCallback = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                closePage()
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, backCallback!!)
     }
 
     private fun updateManageProfilesLabel() {

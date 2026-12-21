@@ -16,12 +16,12 @@ assert.equal(compareVersions("garbage", "0.4.0"), -1); // never crashes
 ok("compareVersions orders releases and tolerates garbage");
 
 // The v0.4.0 scenarios Dre asked for:
-assert.equal(WHATS_NEW_VERSION, "0.4.0");
+assert.equal(WHATS_NEW_VERSION, "0.4.3");
 // Existing user updating from v0.3.x (no seen marker yet): show once.
 assert.equal(shouldShowWhatsNew({ needsOnboarding: false, seenVersion: null }), true);
 ok("existing user updating to 0.4.0 sees What's new");
 // After Skip/Done the marker is 0.4.0: never again.
-assert.equal(shouldShowWhatsNew({ needsOnboarding: false, seenVersion: "0.4.0" }), false);
+assert.equal(shouldShowWhatsNew({ needsOnboarding: false, seenVersion: "0.4.3" }), false);
 ok("dismissed What's new never shows again");
 // New user: language picker -> regular tour, no What's-new stacked.
 assert.equal(shouldShowWhatsNew({ needsOnboarding: true, seenVersion: null }), false);
