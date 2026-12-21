@@ -1,0 +1,257 @@
+package com.musedeck.app
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RoomchatTest {
+
+    @Test
+    fun `saved rooms round-trip through prefs JSON`() {
+        val rooms = listOf(
+            SavedRoom(
+                slug = "tim-a-abc123",
+                title = "Tim A",
+                myName = "Budi",
+                myToken = "rc_secret-token",
+                myRole = "owner",
+                mode = "chain",
+                closed = true,
+                url = "https://abcd.supabase.co",
+                anon = "sb_publishable_x",
+                draft = "halo",
+                lastOpenedMs = 123L,
+                memberTokens = mutableMapOf("Sari" to "rc_sari")
+            ),
+            SavedRoom(slug = "lain-xyz")
+        )
+        val back = savedRoomsFromJson(savedRoomsToJson(rooms))
+        assertEquals(2, back.size)
+        assertEquals("Tim A", back[0].displayTitle())
+        assertEquals("Budi", back[0].myName)
+        assertEquals("rc_secret-token", back[0].myToken)
+        assertEquals("owner", back[0].myRole)
+        assertEquals("chain", back[0].mode)
+        assertTrue(back[0].closed)
+        assertEquals("rc_sari", back[0].memberTokens["Sari"])
+        assertEquals("lain-xyz", back[1].displayTitle())
+        assertEquals("parallel", back[1].mode)
+    }
+
+    @Test
+    fun `broken saved-room JSON never crashes`() {
+        assertTrue(savedRoomsFromJson(null).isEmpty())
+        assertTrue(savedRoomsFromJson("").isEmpty())
+        assertTrue(savedRoomsFromJson("bukan json").isEmpty())
+        assertTrue(savedRoomsFromJson("[{\"title\":\"tanpa slug\"}]").isEmpty())
+    }
+
+    @Test
+    fun `invite link parse and build round-trip`() {
+        val link = buildInviteLink(
+            room = "tim-a-abc123",
+            name = "Budi-Santoso",
+            token = "rc_tok en",
+            url = "https://abcd.supabase.co",
+            anon = "sb_publishable_x",
+            title = "Tim A"
+        )
+        val parsed = parseInviteLink(link)
+        assertEquals("tim-a-abc123", parsed?.room)
+        assertEquals("Budi-Santoso", parsed?.name)
+        assertEquals("rc_tok en", parsed?.token)
+        assertEquals("https://abcd.supabase.co", parsed?.url)
+        assertEquals("sb_publishable_x", parsed?.anon)
+        assertEquals("Tim A", parsed?.title)
+    }
+
+    @Test
+    fun `invite pasted inside a sentence still parses`() {
+        val parsed = parseInviteLink(
+            "nih linknya musedeck://room?room=r1&token=rc_1&name=Sari ya"
+        )
+        assertEquals("r1", parsed?.room)
+        assertEquals("Sari", parsed?.name)
+        assertNull(parseInviteLink("musedeck://room?room=r1"))
+        assertNull(parseInviteLink(""))
+        assertNull(parseInviteLink("https://example.com"))
+    }
+
+    @Test
+    fun `member names are free but cleaned to server rules`() {
+        assertEquals("Budi-Santoso", normalizeMemberName("Budi Santoso"))
+        assertEquals("sari_2", normalizeMemberName("  sari_2  "))
+        assertEquals("bot-1", normalizeMemberName("bot #1!"))
+        assertEquals("", normalizeMemberName("!!!"))
+        assertEquals("", normalizeMemberName(""))
+        assertTrue(isValidMemberName(normalizeMemberName("Budi Santoso")))
+        assertFalse(isValidMemberName("Budi Santoso"))
+        assertTrue(normalizeMemberName("a".repeat(100)).length <= 64)
+    }
+
+    @Test
+    fun `slug comes from title plus suffix`() {
+        assertEquals(
+            "tim-proyek-a1b2c3d4",
+            slugFromTitle("Tim Proyek!", "A1B2C3D4")
+        )
+        assertEquals("room-x1", slugFromTitle("!!!", ""))
+        assertTrue(
+            slugFromTitle("Judul ".repeat(30), "abcdef12")
+                .matches(Regex("^[a-z0-9][a-z0-9-]{1,62}$"))
+        )
+    }
+
+    @Test
+    fun `supabase URL normalization`() {
+        assertEquals("", normalizeSupabaseUrl(""))
+        assertEquals(
+            "https://abcd.supabase.co",
+            normalizeSupabaseUrl("abcd.supabase.co/")
+        )
+        assertEquals(
+            "https://abcd.supabase.co",
+            normalizeSupabaseUrl("https://abcd.supabase.co/rest/v1")
+        )
+        assertEquals(
+            "https://abcd.supabase.co",
+            normalizeSupabaseUrl(
+                "https://supabase.com/dashboard/project/abcd"
+            )
+        )
+        assertEquals(
+            "http://localhost:54321",
+            normalizeSupabaseUrl("http://localhost:54321")
+        )
+        assertNull(normalizeSupabaseUrl("http://abcd.supabase.co"))
+        assertNull(normalizeSupabaseUrl("bukan url"))
+    }
+
+    @Test
+    fun `secret keys are rejected, publishable keys pass`() {
+        assertTrue(isSecretSupabaseKey("sb_secret_abc"))
+        assertFalse(isSecretSupabaseKey("sb_publishable_abc"))
+        // JWT with role=service_role in the payload.
+        val payload = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("{\"role\":\"service_role\"}".toByteArray())
+        assertTrue(isSecretSupabaseKey("aaa.$payload.ccc"))
+        val anonPayload = java.util.Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString("{\"role\":\"anon\"}".toByteArray())
+        assertFalse(isSecretSupabaseKey("aaa.$anonPayload.ccc"))
+    }
+
+    @Test
+    fun `rpc errors classify old schema vs key vs room`() {
+        assertEquals(
+            RpcFailure.OLD_SCHEMA,
+            classifyRpcError(404, "{\"message\":\"not found\"}").failure
+        )
+        assertEquals(
+            RpcFailure.KEY_REJECTED,
+            classifyRpcError(401, "{\"message\":\"Invalid API key\"}")
+                .failure
+        )
+        val room = classifyRpcError(
+            400,
+            "{\"message\":\"roomchat: not your turn (chain mode)\"}"
+        )
+        assertEquals(RpcFailure.ROOM_REJECTED, room.failure)
+        assertEquals("not your turn (chain mode)", room.detail)
+        // PostgREST maps some domain errors to 401; the roomchat:
+        // message still proves it is a room rejection, not the key.
+        assertEquals(
+            RpcFailure.ROOM_REJECTED,
+            classifyRpcError(
+                401,
+                "{\"message\":\"roomchat: invalid room, name, or token\"}"
+            ).failure
+        )
+        assertEquals(
+            RpcFailure.HTTP_OTHER,
+            classifyRpcError(500, "boom").failure
+        )
+    }
+
+    @Test
+    fun `closed state reads any server shape`() {
+        assertTrue(roomClosedFromInfo(JSONObject("{\"closed\":true}")))
+        assertTrue(roomClosedFromInfo(JSONObject("{\"is_closed\":true}")))
+        assertTrue(
+            roomClosedFromInfo(JSONObject("{\"status\":\"closed\"}"))
+        )
+        assertTrue(
+            roomClosedFromInfo(
+                JSONObject("{\"closed_at\":\"2026-01-01T00:00:00Z\"}")
+            )
+        )
+        assertFalse(roomClosedFromInfo(JSONObject("{\"closed\":false}")))
+        assertFalse(roomClosedFromInfo(null))
+        assertEquals(
+            "Halo",
+            optStringAny(JSONObject("{\"title\":\"Halo\"}"), "name", "title")
+        )
+    }
+
+    @Test
+    fun `media selection validates type and size`() {
+        val png = validateMediaSelection("foto.PNG", "image/png", 1000)
+        assertEquals(MediaVerdict.OK, png.verdict)
+        assertEquals("image", png.kind)
+        assertEquals("image/png", png.mime)
+        val mov = validateMediaSelection("klip.mov", null, 1000)
+        assertEquals(MediaVerdict.OK, mov.verdict)
+        assertEquals("video/quicktime", mov.mime)
+        // Extension missing: SAF mime is the fallback.
+        val byMime = validateMediaSelection("IMG_0001", "image/jpeg", 1000)
+        assertEquals(MediaVerdict.OK, byMime.verdict)
+        assertEquals(
+            MediaVerdict.BAD_TYPE,
+            validateMediaSelection("catatan.txt", "text/plain", 1000).verdict
+        )
+        assertEquals(
+            MediaVerdict.TOO_BIG_IMAGE,
+            validateMediaSelection("besar.png", "image/png", 9L * 1024 * 1024)
+                .verdict
+        )
+        assertEquals(
+            MediaVerdict.TOO_BIG_VIDEO,
+            validateMediaSelection("besar.mp4", "video/mp4", 26L * 1024 * 1024)
+                .verdict
+        )
+        assertEquals(
+            MediaVerdict.BAD_TYPE,
+            validateMediaSelection("kosong.png", "image/png", 0).verdict
+        )
+    }
+
+    @Test
+    fun `media meta parses only complete server shapes`() {
+        val meta = parseMediaMeta(
+            JSONObject(
+                "{\"id\":\"abc\",\"kind\":\"video\"," +
+                    "\"mime\":\"video/mp4\",\"name\":\"clip.mp4\"," +
+                    "\"size\":1716,\"sha256\":\"" + "a".repeat(64) + "\"}"
+            )
+        )
+        assertEquals("clip.mp4", meta?.name)
+        assertEquals(1716L, meta?.size)
+        assertNull(parseMediaMeta(null))
+        assertNull(parseMediaMeta(JSONObject("{\"id\":\"abc\"}")))
+    }
+
+    @Test
+    fun `sha256 hex and byte formatting`() {
+        assertEquals(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            sha256Hex(ByteArray(0))
+        )
+        assertEquals("512 B", formatMediaBytes(512))
+        assertEquals("1.5 KB", formatMediaBytes(1536))
+        assertEquals("2.0 MB", formatMediaBytes(2L * 1024 * 1024))
+        assertEquals(512 * 1024, MEDIA_CHUNK_BYTES)
+    }
+}

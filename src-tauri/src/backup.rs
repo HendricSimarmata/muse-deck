@@ -268,7 +268,19 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     state.download_dir = None;
     // Media grants are per-machine consent; keep only well-formed
     // entries for accounts in this backup.
+    // Auto-approve is per-machine consent to click approval
+    // cards: a backup never arrives switched on, whatever it
+    // claims. Trust lists are sanitized and stay inert until
+    // the user enables the feature and accepts the warning.
+    for account in &mut state.accounts {
+        account.auto_approve = std::mem::take(&mut account.auto_approve).sanitized(true);
+    }
+    state.auto_approve_log =
+        crate::autoapprove::sanitize_log(std::mem::take(&mut state.auto_approve_log));
     let account_ids: HashSet<&str> = state.accounts.iter().map(|a| a.id.as_str()).collect();
+    state
+        .auto_approve_log
+        .retain(|entry| account_ids.contains(entry.account_id.as_str()));
     state.media_permissions.retain(|perm| {
         account_ids.contains(perm.account_id.as_str())
             && crate::media::valid_kind(&perm.kind)
@@ -328,6 +340,7 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            auto_approve: crate::autoapprove::AutoApproveConfig::default(),
         });
         state.profiles.push(VpnProfileMeta {
             id: "p1".into(),

@@ -1,0 +1,467 @@
+package com.musedeck.app
+
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.Base64
+import java.util.Locale
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Pure roomchat logic (no Android views): saved-room storage shape,
+ * invite-link parsing/building, name/slug rules, Supabase URL and
+ * secret-key checks, and RPC error classification. Kept separate
+ * from MainActivity so it is unit-testable on the JVM.
+ *
+ * Security invariants carried over from the desktop client:
+ * - Only the anon/publishable key may live in the app; secret /
+ *   service_role keys are rejected before they are ever saved.
+ * - Member tokens are stored only in the app's private prefs, and
+ *   only for members this phone created/rotated (so their invite
+ *   link can be copied again). The server stores only token hashes.
+ */
+
+/** One room this phone can open, as saved in prefs JSON. */
+data class SavedRoom(
+    val slug: String,
+    var title: String = "",
+    var myName: String = "",
+    var myToken: String = "",
+    var myRole: String = "",
+    var mode: String = "parallel",
+    var closed: Boolean = false,
+    // Per-room Supabase override from its invite link; empty means
+    // "use the shared settings saved on this phone".
+    var url: String = "",
+    var anon: String = "",
+    var draft: String = "",
+    var lastOpenedMs: Long = 0L,
+    // member name -> token, only for members created/rotated here.
+    val memberTokens: MutableMap<String, String> = mutableMapOf()
+) {
+    fun displayTitle(): String = title.ifBlank { slug }
+}
+
+fun savedRoomsToJson(rooms: List<SavedRoom>): String {
+    val arr = JSONArray()
+    for (room in rooms) {
+        val tokens = JSONObject()
+        for ((name, token) in room.memberTokens) tokens.put(name, token)
+        arr.put(
+            JSONObject()
+                .put("slug", room.slug)
+                .put("title", room.title)
+                .put("myName", room.myName)
+                .put("myToken", room.myToken)
+                .put("myRole", room.myRole)
+                .put("mode", room.mode)
+                .put("closed", room.closed)
+                .put("url", room.url)
+                .put("anon", room.anon)
+                .put("draft", room.draft)
+                .put("lastOpenedMs", room.lastOpenedMs)
+                .put("memberTokens", tokens)
+        )
+    }
+    return arr.toString()
+}
+
+/** Tolerant decode: broken entries are skipped, never fatal. */
+fun savedRoomsFromJson(raw: String?): MutableList<SavedRoom> {
+    val out = mutableListOf<SavedRoom>()
+    if (raw.isNullOrBlank()) return out
+    val arr = try {
+        JSONArray(raw)
+    } catch (_: Exception) {
+        return out
+    }
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val slug = obj.optString("slug").trim()
+        if (slug.isEmpty()) continue
+        val tokens = mutableMapOf<String, String>()
+        val tokenObj = obj.optJSONObject("memberTokens")
+        if (tokenObj != null) {
+            val keys = tokenObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = tokenObj.optString(key)
+                if (key.isNotEmpty() && value.isNotEmpty()) {
+                    tokens[key] = value
+                }
+            }
+        }
+        out.add(
+            SavedRoom(
+                slug = slug,
+                title = obj.optString("title"),
+                myName = obj.optString("myName"),
+                myToken = obj.optString("myToken"),
+                myRole = obj.optString("myRole"),
+                mode = obj.optString("mode").ifBlank { "parallel" },
+                closed = obj.optBoolean("closed", false),
+                url = obj.optString("url"),
+                anon = obj.optString("anon"),
+                draft = obj.optString("draft"),
+                lastOpenedMs = obj.optLong("lastOpenedMs", 0L),
+                memberTokens = tokens
+            )
+        )
+    }
+    return out
+}
+
+/** Fields carried by a musedeck://room invite link. */
+data class ParsedInvite(
+    val room: String,
+    val token: String,
+    val name: String,
+    val url: String,
+    val anon: String,
+    val title: String
+)
+
+/**
+ * Parse an invite link people actually paste: the full
+ * musedeck://room?... link, possibly wrapped in surrounding text
+ * or whitespace from a chat app. Returns null when room/token are
+ * missing. Pure string work (no android.net.Uri) so it is testable.
+ */
+fun parseInviteLink(raw: String): ParsedInvite? {
+    val text = raw.trim()
+    if (text.isEmpty()) return null
+    // If the link was pasted inside a sentence, take the link part.
+    val start = text.indexOf("musedeck://")
+    val link = if (start >= 0) {
+        text.substring(start).takeWhile { !it.isWhitespace() }
+    } else {
+        text
+    }
+    val queryStart = link.indexOf('?')
+    if (queryStart < 0) return null
+    val params = mutableMapOf<String, String>()
+    for (pair in link.substring(queryStart + 1).split('&')) {
+        if (pair.isEmpty()) continue
+        val eq = pair.indexOf('=')
+        if (eq < 0) continue
+        val key = urlDecode(pair.substring(0, eq)).trim().lowercase(Locale.US)
+        val value = urlDecode(pair.substring(eq + 1)).trim()
+        if (key.isNotEmpty()) params[key] = value
+    }
+    val room = params["room"].orEmpty()
+    val token = params["token"].orEmpty()
+    if (room.isEmpty() || token.isEmpty()) return null
+    return ParsedInvite(
+        room = room,
+        token = token,
+        name = params["name"].orEmpty(),
+        url = params["url"].orEmpty(),
+        anon = params["anon"].orEmpty(),
+        title = params["title"].orEmpty()
+    )
+}
+
+fun buildInviteLink(
+    room: String,
+    name: String,
+    token: String,
+    url: String,
+    anon: String,
+    title: String = ""
+): String {
+    val sb = StringBuilder("musedeck://room?")
+    sb.append("room=").append(urlEncode(room))
+    sb.append("&name=").append(urlEncode(name))
+    sb.append("&token=").append(urlEncode(token))
+    if (url.isNotEmpty()) sb.append("&url=").append(urlEncode(url))
+    if (anon.isNotEmpty()) sb.append("&anon=").append(urlEncode(anon))
+    if (title.isNotEmpty()) sb.append("&title=").append(urlEncode(title))
+    return sb.toString()
+}
+
+private fun urlEncode(value: String): String =
+    URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+private fun urlDecode(value: String): String = try {
+    URLDecoder.decode(value, "UTF-8")
+} catch (_: Exception) {
+    value
+}
+
+/**
+ * Member names are free for the user to choose, but the server
+ * only accepts ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$. Instead of
+ * rejecting "Budi Santoso" with a regex lecture, clean it to
+ * "Budi-Santoso" and let the UI report the final name honestly.
+ * Returns "" when nothing usable remains.
+ */
+fun normalizeMemberName(raw: String): String {
+    val cleaned = raw.trim()
+        .replace(Regex("\\s+"), "-")
+        .replace(Regex("[^A-Za-z0-9_.-]"), "")
+        .trim('-', '_', '.')
+    if (cleaned.isEmpty()) return ""
+    val capped = cleaned.take(64).trim('-', '_', '.')
+    return if (capped.isEmpty() || !capped.first().isLetterOrDigit()) {
+        ""
+    } else {
+        capped
+    }
+}
+
+fun isValidMemberName(name: String): Boolean =
+    name.matches(Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"))
+
+/**
+ * Room slug from a free-form title plus a random suffix, so two
+ * rooms with the same title do not collide and the user never has
+ * to invent a slug. Server rule: ^[a-z0-9][a-z0-9-]{1,62}$.
+ */
+fun slugFromTitle(title: String, randomSuffix: String): String {
+    val base = title.lowercase(Locale.US)
+        .replace(Regex("[^a-z0-9]+"), "-")
+        .trim('-')
+        .take(40)
+        .trim('-')
+        .ifEmpty { "room" }
+    val suffix = randomSuffix.lowercase(Locale.US)
+        .replace(Regex("[^a-z0-9]"), "")
+        .take(8)
+        .ifEmpty { "x1" }
+    return "$base-$suffix".take(63).trim('-')
+}
+
+/**
+ * Normalize what people actually paste as a Supabase URL: missing
+ * scheme, trailing slash, a copied /rest/v1 suffix, or a dashboard
+ * URL. Returns "" for empty input, null for unusable input.
+ */
+fun normalizeSupabaseUrl(raw: String): String? {
+    var url = raw.trim().trimEnd('/')
+    if (url.isEmpty()) return ""
+    val dash = Regex(
+        "supabase\\.com/dashboard/project/([a-z0-9]+)",
+        RegexOption.IGNORE_CASE
+    ).find(url)
+    if (dash != null) return "https://${dash.groupValues[1]}.supabase.co"
+    if (url.endsWith("/rest/v1")) {
+        url = url.removeSuffix("/rest/v1").trimEnd('/')
+    }
+    if (!url.contains("://")) url = "https://$url"
+    val scheme = url.substringBefore("://").lowercase(Locale.US)
+    val host = url.substringAfter("://")
+        .substringBefore('/').substringBefore(':')
+        .lowercase(Locale.US)
+    if (host.isEmpty() || !host.contains('.') &&
+        host != "localhost"
+    ) {
+        return null
+    }
+    val local = host == "localhost" || host == "127.0.0.1"
+    if (scheme != "https" && !(scheme == "http" && local)) return null
+    // Keep only scheme://host[:port] — paths are never part of the
+    // project URL and a stray path breaks every RPC call.
+    val authority = url.substringAfter("://").substringBefore('/')
+    return "$scheme://$authority"
+}
+
+/** The secret/service_role key must never enter this app. */
+fun isSecretSupabaseKey(key: String): Boolean {
+    val lower = key.lowercase(Locale.US)
+    if (lower.contains("sb_secret_") || lower.contains("service_role")) {
+        return true
+    }
+    val parts = key.split(".")
+    if (parts.size == 3) {
+        try {
+            var payload = parts[1].replace('-', '+').replace('_', '/')
+            while (payload.length % 4 != 0) payload += "="
+            val decoded = String(
+                Base64.getDecoder().decode(payload),
+                Charsets.UTF_8
+            )
+            if (decoded.contains("service_role")) return true
+        } catch (_: Exception) {
+            // Not a decodable JWT: not proof of a secret key.
+        }
+    }
+    return false
+}
+
+/** Why an RPC call failed, in terms the UI can explain plainly. */
+enum class RpcFailure {
+    /** HTTP 404: function missing -> schema.sql is old/not run. */
+    OLD_SCHEMA,
+
+    /** HTTP 401 without a roomchat message: the anon key is wrong. */
+    KEY_REJECTED,
+
+    /** Server raised a roomchat: domain error (see detail). */
+    ROOM_REJECTED,
+
+    /** Anything else; show the HTTP code honestly. */
+    HTTP_OTHER
+}
+
+data class RpcErrorInfo(
+    val failure: RpcFailure,
+    val httpCode: Int,
+    /** Server detail with the "roomchat:" prefix stripped. */
+    val detail: String
+)
+
+/** Extract the human detail from a PostgREST error body. */
+fun rpcErrorDetail(body: String): String {
+    val trimmed = body.trim()
+    if (trimmed.isEmpty()) return ""
+    try {
+        val obj = JSONObject(trimmed)
+        val message = obj.optString("message")
+        if (message.isNotEmpty()) {
+            return message.removePrefix("roomchat:").trim()
+        }
+        val hint = obj.optString("hint")
+        if (hint.isNotEmpty()) return hint.trim()
+    } catch (_: Exception) {
+        // Not JSON: fall through to the raw text.
+    }
+    return trimmed.removePrefix("roomchat:").trim().take(300)
+}
+
+fun classifyRpcError(httpCode: Int, body: String): RpcErrorInfo {
+    val detail = rpcErrorDetail(body)
+    val failure = when {
+        httpCode == 404 -> RpcFailure.OLD_SCHEMA
+        body.contains("roomchat:") -> RpcFailure.ROOM_REJECTED
+        httpCode == 401 -> RpcFailure.KEY_REJECTED
+        httpCode == 400 || httpCode == 403 -> RpcFailure.ROOM_REJECTED
+        else -> RpcFailure.HTTP_OTHER
+    }
+    return RpcErrorInfo(failure, httpCode, detail)
+}
+
+/** First non-blank string among several possible field names. */
+fun optStringAny(obj: JSONObject?, vararg keys: String): String {
+    if (obj == null) return ""
+    for (key in keys) {
+        if (!obj.has(key) || obj.isNull(key)) continue
+        val value = obj.optString(key).trim()
+        if (value.isNotEmpty()) return value
+    }
+    return ""
+}
+
+/** Closed state from whichever shape the server returns. */
+fun roomClosedFromInfo(obj: JSONObject?): Boolean {
+    if (obj == null) return false
+    if (obj.optBoolean("closed", false)) return true
+    if (obj.optBoolean("is_closed", false)) return true
+    val status = optStringAny(obj, "status", "state")
+        .lowercase(Locale.US)
+    if (status == "closed") return true
+    if (obj.has("closed_at") && !obj.isNull("closed_at") &&
+        obj.optString("closed_at").isNotBlank()
+    ) {
+        return true
+    }
+    return false
+}
+
+/** Relay modes the server enforces in roomchat_post. */
+val ROOM_MODES = listOf("parallel", "chain", "single")
+
+/** Task statuses the server accepts. */
+val TASK_STATUSES = listOf("open", "doing", "blocked", "done")
+
+/** Chunk size for media upload/download; mirrors schema.sql. */
+const val MEDIA_CHUNK_BYTES = 512 * 1024
+
+/** Media metadata as returned by roomchat_check / media RPCs. */
+data class RoomMediaMeta(
+    val id: String,
+    val kind: String,
+    val mime: String,
+    val name: String,
+    val size: Long,
+    val sha256: String
+)
+
+fun parseMediaMeta(obj: JSONObject?): RoomMediaMeta? {
+    if (obj == null) return null
+    val id = obj.optString("id").trim()
+    val kind = obj.optString("kind").trim()
+    val mime = obj.optString("mime").trim()
+    val name = obj.optString("name").trim()
+    val size = obj.optLong("size", 0L)
+    val sha = obj.optString("sha256").trim()
+    if (id.isEmpty() || kind !in listOf("image", "video") ||
+        mime.isEmpty() || name.isEmpty() || size <= 0 || sha.length != 64
+    ) {
+        return null
+    }
+    return RoomMediaMeta(id, kind, mime, name, size, sha)
+}
+
+/** Why a picked file cannot be sent; the UI explains it plainly. */
+enum class MediaVerdict {
+    OK, BAD_TYPE, TOO_BIG_IMAGE, TOO_BIG_VIDEO
+}
+
+data class MediaSelection(
+    val verdict: MediaVerdict,
+    val kind: String = "",
+    val mime: String = ""
+)
+
+private data class MediaType(val kind: String, val mime: String, val maxMb: Int)
+
+private val MEDIA_TYPES = mapOf(
+    "png" to MediaType("image", "image/png", 8),
+    "jpg" to MediaType("image", "image/jpeg", 8),
+    "jpeg" to MediaType("image", "image/jpeg", 8),
+    "webp" to MediaType("image", "image/webp", 8),
+    "gif" to MediaType("image", "image/gif", 8),
+    "mp4" to MediaType("video", "video/mp4", 25),
+    "webm" to MediaType("video", "video/webm", 25),
+    "mov" to MediaType("video", "video/quicktime", 25)
+)
+
+/**
+ * Client-side pre-check for a picked file. Extension wins (SAF mime
+ * types are often generic), mime is the fallback. The server
+ * re-validates type, size, sha256, and magic bytes at finish.
+ */
+fun validateMediaSelection(
+    fileName: String,
+    mimeType: String?,
+    sizeBytes: Long
+): MediaSelection {
+    val ext = fileName.substringAfterLast('.', "")
+        .lowercase(Locale.US)
+    val type = MEDIA_TYPES[ext]
+        ?: MEDIA_TYPES.values.firstOrNull { it.mime == mimeType }
+        ?: return MediaSelection(MediaVerdict.BAD_TYPE)
+    if (sizeBytes <= 0) return MediaSelection(MediaVerdict.BAD_TYPE)
+    if (sizeBytes > type.maxMb * 1024L * 1024L) {
+        return MediaSelection(
+            if (type.kind == "image") {
+                MediaVerdict.TOO_BIG_IMAGE
+            } else {
+                MediaVerdict.TOO_BIG_VIDEO
+            },
+            type.kind, type.mime
+        )
+    }
+    return MediaSelection(MediaVerdict.OK, type.kind, type.mime)
+}
+
+
+/** Human file size for media labels, e.g. "1.2 MB". */
+fun formatMediaBytes(sizeBytes: Long): String = when {
+    sizeBytes < 1024 -> "$sizeBytes B"
+    sizeBytes < 1024 * 1024 ->
+        String.format(Locale.US, "%.1f KB", sizeBytes / 1024.0)
+    else -> String.format(
+        Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0)
+    )
+}

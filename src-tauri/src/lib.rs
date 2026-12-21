@@ -1,4 +1,5 @@
 mod altroute;
+mod autoapprove;
 mod autofill;
 mod backup;
 mod cookie;
@@ -123,6 +124,13 @@ impl Default for Bounds {
     }
 }
 
+/// A trusted auto-approve click awaiting page confirmation.
+struct ApprovedClick {
+    card: autoapprove::PendingCard,
+    matched_by: autoapprove::MatchedBy,
+    expires: std::time::Instant,
+}
+
 struct AppState {
     store: Mutex<Store>,
     machine: Mutex<RouteMachine>,
@@ -157,6 +165,16 @@ struct AppState {
     /// Live per-account agent status from page signals (memory
     /// only; unknown after restart until pages report again).
     agent_radar: Mutex<radar::Tracker>,
+    /// Auto-approve cards waiting in the decision inbox (memory
+    /// only; still-visible cards re-report after a restart).
+    auto_approve_pending: Mutex<Vec<autoapprove::PendingCard>>,
+    /// (account, fingerprint) pairs already auto-clicked this
+    /// session: one click per card, even if it stays on screen.
+    auto_approve_clicked: Mutex<std::collections::HashSet<(String, String)>>,
+    /// Clicks Rust approved and is waiting for the page to
+    /// confirm; only a confirmed click enters the log. Entries
+    /// expire so a stale confirmation cannot log a phantom.
+    auto_approve_approved: Mutex<std::collections::HashMap<(String, String), ApprovedClick>>,
     /// Kind of the last route that actually applied, so the
     /// activity log records route *changes* — not the startup
     /// restore or same-kind auto-reconnects.
@@ -241,6 +259,11 @@ struct Snapshot {
     /// Recent app events, oldest first, capped at 200. Machine
     /// labels only in detail — never names/e-mails/paths/hosts.
     activity: Vec<store::ActivityEntry>,
+    /// Auto-approve cards waiting for a trust decision, oldest
+    /// first. Empty unless an account has auto-approve on.
+    pending_auto_approve: Vec<autoapprove::PendingCard>,
+    /// Auto-approve click log, oldest first, capped at 200.
+    auto_approve_log: Vec<autoapprove::LogEntry>,
 }
 
 /// Effective isolation for the current store state (route + selected
@@ -327,6 +350,16 @@ fn sanitize_loaded_state(state: &mut store::State) {
             && media::valid_kind(&permission.kind)
             && media::sanitize_host(&permission.host).is_some()
     });
+    // Auto-approve: trust entries are re-validated on load. The
+    // enabled flag is the user's own stored choice and survives;
+    // backup import is the path that forces it off (backup.rs).
+    for account in &mut state.accounts {
+        account.auto_approve = std::mem::take(&mut account.auto_approve).sanitized(false);
+    }
+    state.auto_approve_log = autoapprove::sanitize_log(std::mem::take(&mut state.auto_approve_log));
+    state
+        .auto_approve_log
+        .retain(|entry| account_ids.contains(&entry.account_id));
 }
 
 fn current_effective(store: &Store) -> isolation::EffectiveIsolation {
@@ -408,6 +441,293 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
     }
 }
 
+/// Gates that must all be open before auto-approve may click or
+/// even collect a pending card: the account exists and is awake,
+/// the app is unlocked, and route traffic is allowed (not
+/// fail-closed blocked). The enabled flag itself is checked by
+/// `autoapprove::decide`.
+fn auto_approve_gates_open(app: &AppHandle, account_id: &str) -> bool {
+    let state = app.state::<AppState>();
+    if *state.locked.lock().unwrap() {
+        return false;
+    }
+    if !state.machine.lock().unwrap().traffic_allowed() {
+        return false;
+    }
+    let store = state.store.lock().unwrap();
+    store
+        .state
+        .accounts
+        .iter()
+        .any(|a| a.id == account_id && !a.sleeping)
+}
+
+/// Push the on/off flag into one account page (toggle/trust
+/// change, page load). The webview is never recreated; the page
+/// script re-scans immediately so a waiting trusted card
+/// proceeds without a reload.
+fn refresh_auto_approve(app: &AppHandle, account_id: &str) {
+    let enabled = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.auto_approve.enabled)
+            .unwrap_or(false)
+    };
+    if let Some(webview) = app.get_webview(&account_label(account_id)) {
+        let _ = webview.eval(autoapprove::update_script(enabled, test_home_active()));
+    }
+}
+
+/// Forget pending/approved auto-approve state for one account
+/// (sleep, delete, clear data): a stale card must not click or
+/// sit in the inbox after its page is gone.
+fn forget_auto_approve(app: &AppHandle, account_id: &str) {
+    let state = app.state::<AppState>();
+    state
+        .auto_approve_pending
+        .lock()
+        .unwrap()
+        .retain(|card| card.account_id != account_id);
+    state
+        .auto_approve_approved
+        .lock()
+        .unwrap()
+        .retain(|(id, _), _| id != account_id);
+}
+
+fn clear_auto_approve_state(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.auto_approve_pending.lock().unwrap().clear();
+    state.auto_approve_approved.lock().unwrap().clear();
+    state.auto_approve_clicked.lock().unwrap().clear();
+}
+
+/// Eval the fingerprint-bound click script into the account
+/// page. The caller has already recorded the approved click;
+/// the page confirms back over the signal channel and only then
+/// does the click enter the log.
+fn eval_auto_approve_click(app: &AppHandle, card: &autoapprove::PendingCard) {
+    if let Some(webview) = app.get_webview(&account_label(&card.account_id)) {
+        let _ = webview.eval(autoapprove::click_script(
+            &card.fingerprint,
+            &card.summary,
+            test_home_active(),
+        ));
+    }
+}
+
+/// Re-evaluate one account's pending cards after a trust change:
+/// cards that just became trusted (and are not money cards)
+/// click now; the rest stay in the inbox.
+fn reevaluate_pending_auto_approve(app: &AppHandle, account_id: &str) {
+    if !auto_approve_gates_open(app, account_id) {
+        return;
+    }
+    let config = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let Some(account) = store.state.accounts.iter().find(|a| a.id == account_id) else {
+            return;
+        };
+        account.auto_approve.clone()
+    };
+    let state = app.state::<AppState>();
+    let mut to_click: Vec<(autoapprove::PendingCard, autoapprove::MatchedBy)> = Vec::new();
+    {
+        let mut pending = state.auto_approve_pending.lock().unwrap();
+        pending.retain(|card| {
+            if card.account_id != account_id {
+                return true;
+            }
+            let report = autoapprove::CardReport {
+                fingerprint: card.fingerprint.clone(),
+                site: card.site.clone(),
+                summary: card.summary.clone(),
+            };
+            match autoapprove::decide(&config, true, &report, &card.chat) {
+                autoapprove::Decision::Click(matched_by) => {
+                    to_click.push((card.clone(), matched_by));
+                    false
+                }
+                _ => true,
+            }
+        });
+    }
+    for (card, matched_by) in to_click {
+        let key = (card.account_id.clone(), card.fingerprint.clone());
+        if state.auto_approve_clicked.lock().unwrap().contains(&key) {
+            continue;
+        }
+        state.auto_approve_approved.lock().unwrap().insert(
+            key,
+            ApprovedClick {
+                card: card.clone(),
+                matched_by,
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            },
+        );
+        eval_auto_approve_click(app, &card);
+    }
+}
+
+/// Apply one auto-approve signal from an account page. The
+/// account id comes from the webview's own Rust closure and the
+/// chat path from the webview's current URL — neither is taken
+/// from the page payload, so one account's page cannot report
+/// (or trust-match) for another account or another chat.
+fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapprove::Signal) {
+    let state = app.state::<AppState>();
+    match signal {
+        autoapprove::Signal::Card(report) => {
+            if !auto_approve_gates_open(app, account_id) {
+                return;
+            }
+            let key = (account_id.to_string(), report.fingerprint.clone());
+            if state.auto_approve_clicked.lock().unwrap().contains(&key)
+                || state
+                    .auto_approve_approved
+                    .lock()
+                    .unwrap()
+                    .contains_key(&key)
+            {
+                return; // one click per card, ever, per session
+            }
+            let config = {
+                let store = state.store.lock().unwrap();
+                let Some(account) = store.state.accounts.iter().find(|a| a.id == account_id) else {
+                    return;
+                };
+                account.auto_approve.clone()
+            };
+            if !config.enabled {
+                return;
+            }
+            // Chat identity from the webview itself: only a
+            // muse.ai path (or the loopback smoke home) counts.
+            let chat = app
+                .get_webview(&account_label(account_id))
+                .and_then(|webview| webview.url().ok())
+                .filter(|url| radar::signal_host_allowed(url, test_home_active()))
+                .map(|url| url.path().to_string())
+                .and_then(|path| autoapprove::sanitize_chat(&path))
+                .unwrap_or_default();
+            let card = autoapprove::PendingCard {
+                account_id: account_id.to_string(),
+                fingerprint: report.fingerprint.clone(),
+                site: report.site.clone(),
+                category: report.category().map(str::to_string),
+                chat: chat.clone(),
+                summary: report.summary.clone(),
+                checkout: report.is_checkout(),
+                first_seen: now_secs(),
+            };
+            match autoapprove::decide(&config, true, &report, &chat) {
+                autoapprove::Decision::Click(matched_by) => {
+                    state.auto_approve_approved.lock().unwrap().insert(
+                        key,
+                        ApprovedClick {
+                            card: card.clone(),
+                            matched_by,
+                            expires: std::time::Instant::now() + std::time::Duration::from_secs(30),
+                        },
+                    );
+                    // The card is being clicked; it must not also
+                    // sit in the inbox.
+                    state.auto_approve_pending.lock().unwrap().retain(|p| {
+                        !(p.account_id == account_id && p.fingerprint == card.fingerprint)
+                    });
+                    eval_auto_approve_click(app, &card);
+                    emit_state(app);
+                }
+                autoapprove::Decision::Pending { .. } => {
+                    let mut pending = state.auto_approve_pending.lock().unwrap();
+                    // Prune stale cards (page moved on without a
+                    // gone signal) and cap per account.
+                    let cutoff = now_secs().saturating_sub(30 * 60);
+                    pending.retain(|p| p.first_seen >= cutoff);
+                    if let Some(existing) = pending
+                        .iter_mut()
+                        .find(|p| p.account_id == account_id && p.fingerprint == card.fingerprint)
+                    {
+                        existing.site = card.site;
+                        existing.category = card.category;
+                        existing.chat = card.chat;
+                        existing.summary = card.summary;
+                        existing.checkout = card.checkout;
+                    } else {
+                        let mine = pending
+                            .iter()
+                            .filter(|p| p.account_id == account_id)
+                            .count();
+                        if mine < autoapprove::PENDING_CAP {
+                            pending.push(card);
+                        }
+                    }
+                    drop(pending);
+                    emit_state(app);
+                }
+                autoapprove::Decision::Ignore => {}
+            }
+        }
+        autoapprove::Signal::Clicked(fingerprint) => {
+            let key = (account_id.to_string(), fingerprint);
+            let approved = state
+                .auto_approve_approved
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .filter(|approved| approved.expires > std::time::Instant::now());
+            // Only a click Rust approved (and the page confirmed
+            // in time) is logged and marked done. A forged
+            // confirmation logs nothing.
+            if let Some(approved) = approved {
+                state.auto_approve_clicked.lock().unwrap().insert(key);
+                {
+                    let mut store = state.store.lock().unwrap();
+                    autoapprove::push_log(
+                        &mut store.state.auto_approve_log,
+                        autoapprove::LogEntry {
+                            ts: now_secs(),
+                            account_id: account_id.to_string(),
+                            site: approved.card.site.clone(),
+                            category: approved.card.category.clone(),
+                            chat: approved.card.chat.clone(),
+                            summary: approved.card.summary.clone(),
+                            matched_by: approved.matched_by.as_str().to_string(),
+                        },
+                    );
+                    let _ = store.save_state();
+                }
+                emit_state(app);
+            }
+        }
+        autoapprove::Signal::ClickMissed(fingerprint) => {
+            // Card changed/vanished before the click landed: no
+            // log, and the next re-report decides afresh.
+            state
+                .auto_approve_approved
+                .lock()
+                .unwrap()
+                .remove(&(account_id.to_string(), fingerprint));
+        }
+        autoapprove::Signal::Gone(fingerprint) => {
+            let mut pending = state.auto_approve_pending.lock().unwrap();
+            let before = pending.len();
+            pending.retain(|p| !(p.account_id == account_id && p.fingerprint == fingerprint));
+            let changed = pending.len() != before;
+            drop(pending);
+            if changed {
+                emit_state(app);
+            }
+        }
+    }
+}
+
 fn snapshot(app: &AppHandle) -> Snapshot {
     let state = app.state::<AppState>();
     let phase = state.machine.lock().unwrap().phase;
@@ -416,6 +736,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
     let message = state.message.lock().unwrap().clone();
     let locked = *state.locked.lock().unwrap();
     let radar = state.agent_radar.lock().unwrap();
+    let pending_auto_approve = state.auto_approve_pending.lock().unwrap().clone();
     let now = now_secs();
     let store = state.store.lock().unwrap();
     Snapshot {
@@ -490,6 +811,8 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         notification_sound: store.state.notification_sound,
         sidebar_open: store.state.sidebar_open,
         activity: store.state.activity.clone(),
+        pending_auto_approve,
+        auto_approve_log: store.state.auto_approve_log.clone(),
     }
 }
 
@@ -917,7 +1240,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         let store = state.store.lock().unwrap();
         (
             format!(
-                "{}{}{}{}",
+                "{}{}{}{}{}",
                 isolation::init_script(&current_effective_for(&store, &account.id)),
                 autofill::init_script(
                     account.email.as_deref(),
@@ -925,7 +1248,10 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     test_home_active(),
                 ),
                 extlink::init_script(),
-                radar::init_script()
+                radar::init_script(),
+                // Auto-approve detection; only the on/off flag is
+                // seeded, trust lists never enter the page.
+                autoapprove::init_script(account.auto_approve.enabled, test_home_active(),)
             ),
             store.state.zoom,
         )
@@ -945,6 +1271,18 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 if radar::signal_host_allowed(url, test_home_active()) {
                     if let Some(signal) = radar::parse_signal(url) {
                         apply_agent_signal(&app_nav, &nav_account_id, signal);
+                    }
+                }
+                return false;
+            }
+            // Auto-approve card signal from the init script. Same
+            // binding as the radar: muse.ai hosts only, account
+            // from this closure, navigation always denied. The
+            // trust decision itself is made in Rust.
+            if autoapprove::is_signal(url) {
+                if radar::signal_host_allowed(url, test_home_active()) {
+                    if let Some(signal) = autoapprove::parse_signal(url) {
+                        handle_auto_approve_signal(&app_nav, &nav_account_id, signal);
                     }
                 }
                 return false;
@@ -1068,7 +1406,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             .initialization_script(popup_init)
             .window_features(features)
             .on_navigation(move |url| {
-                if radar::is_signal(url) {
+                if radar::is_signal(url) || autoapprove::is_signal(url) {
                     return false;
                 }
                 if extlink::is_signal(url) {
@@ -1203,6 +1541,9 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 // (webviews outlive e-mail changes), and this eval
                 // is what makes save -> reload -> filled reliable.
                 refresh_autofill(&app_load);
+                // Heal a stale auto-approve flag seed the same way:
+                // the stored per-account setting wins on every load.
+                refresh_auto_approve(&app_load, &account_id);
                 emit_state(&app_load);
             }
         });
@@ -2094,6 +2435,7 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            auto_approve: autoapprove::AutoApproveConfig::default(),
         };
         store.state.accounts.push(account.clone());
         store.state.active_account_id = Some(account.id.clone());
@@ -2224,6 +2566,7 @@ async fn set_account_sleeping(
             .lock()
             .unwrap()
             .forget(&account_id);
+        forget_auto_approve(&app, &account_id);
         record_activity(&app, "account-sleep", Some(&account_id), "");
         if let Some(webview) = app.get_webview(&account_label(&account_id)) {
             let _ = webview.close();
@@ -2352,6 +2695,12 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             .state
             .media_permissions
             .retain(|p| p.account_id != account_id);
+        // The click log carries card summaries: deleting the
+        // account deletes its log entries too.
+        store
+            .state
+            .auto_approve_log
+            .retain(|entry| entry.account_id != account_id);
         let _ = store.vault_remove(&cookie::vault_key(&account_id));
         let was_active = store.state.active_account_id.as_deref() == Some(account_id.as_str());
         if was_active {
@@ -2401,6 +2750,7 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         .lock()
         .unwrap()
         .forget(&account_id);
+    forget_auto_approve(&app, &account_id);
     record_activity(&app, "account-deleted", Some(&account_id), "");
     if let Some(next) = next_active {
         let sleeping = {
@@ -3019,6 +3369,9 @@ async fn clear_account_data(app: AppHandle, account_id: String) -> Result<Snapsh
         }
         store.save_state()?;
     }
+    // Pending cards belonged to the wiped page; the trust config
+    // itself is an app setting and stays.
+    forget_auto_approve(&app, &account_id);
     // Recreate the permanent webview with a clean profile. It stays
     // hidden while the route is blocked or a modal is open.
     create_account_webview(&app, &account)?;
@@ -3378,6 +3731,133 @@ async fn set_account_pinned(
     store.state.set_account_pinned(&account_id, pinned)?;
     store.save_state()?;
     drop(store);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Turn auto-approve on/off for one account. Default off.
+/// First enable requires `acknowledge_warning` (the shell shows
+/// the honest warning first); the backend refuses without it, so
+/// no other path can switch clicking on silently.
+#[tauri::command]
+async fn set_auto_approve(
+    app: AppHandle,
+    account_id: String,
+    enabled: bool,
+    acknowledge_warning: bool,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return Err("That account no longer exists.".to_string());
+        };
+        if enabled && !account.auto_approve.warned && !acknowledge_warning {
+            return Err("auto-approve-warning-required".to_string());
+        }
+        if acknowledge_warning {
+            account.auto_approve.warned = true;
+        }
+        account.auto_approve.enabled = enabled;
+        store.save_state()?;
+    }
+    if !enabled {
+        forget_auto_approve(&app, &account_id);
+    }
+    refresh_auto_approve(&app, &account_id);
+    if enabled {
+        reevaluate_pending_auto_approve(&app, &account_id);
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Add one trust entry (site / category / chat) for an account,
+/// e.g. from a decision-inbox card. Waiting cards that just
+/// became trusted click immediately; money cards never do.
+#[tauri::command]
+async fn trust_auto_approve(
+    app: AppHandle,
+    account_id: String,
+    kind: String,
+    value: String,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    let cleaned = autoapprove::sanitize_trust_value(&kind, &value)
+        .ok_or_else(|| "That trust value is not valid.".to_string())?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return Err("That account no longer exists.".to_string());
+        };
+        let list = account
+            .auto_approve
+            .trust_list_mut(&kind)
+            .ok_or_else(|| "Unknown trust kind.".to_string())?;
+        if !list.contains(&cleaned) {
+            if list.len() >= autoapprove::TRUST_CAP {
+                return Err("That trust list is full. Remove an entry first.".to_string());
+            }
+            list.push(cleaned);
+        }
+        store.save_state()?;
+    }
+    refresh_auto_approve(&app, &account_id);
+    reevaluate_pending_auto_approve(&app, &account_id);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Remove one trust entry for an account.
+#[tauri::command]
+async fn untrust_auto_approve(
+    app: AppHandle,
+    account_id: String,
+    kind: String,
+    value: String,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
+            return Err("That account no longer exists.".to_string());
+        };
+        let list = account
+            .auto_approve
+            .trust_list_mut(&kind)
+            .ok_or_else(|| "Unknown trust kind.".to_string())?;
+        list.retain(|entry| entry != &value);
+        store.save_state()?;
+    }
+    refresh_auto_approve(&app, &account_id);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Clear one account's auto-approve click log.
+#[tauri::command]
+async fn clear_auto_approve_log(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store
+            .state
+            .auto_approve_log
+            .retain(|entry| entry.account_id != account_id);
+        store.save_state()?;
+    }
     emit_state(&app);
     Ok(snapshot(&app))
 }
@@ -4048,6 +4528,7 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            auto_approve: autoapprove::AutoApproveConfig::default(),
         };
         store.state.active_account_id = Some(account.id.clone());
         store.state.accounts.push(account);
@@ -4055,6 +4536,7 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
     }
     *app.state::<AppState>().locked.lock().unwrap() = false;
     app.state::<AppState>().agent_radar.lock().unwrap().clear();
+    clear_auto_approve_state(&app);
     close_auth_popups(&app);
     // Reset state carries the default hotkey; re-register so the
     // pre-reset shortcut does not keep working until restart.
@@ -4409,6 +4891,7 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
                 last_active_at: None,
                 sleeping: false,
                 pinned: false,
+                auto_approve: autoapprove::AutoApproveConfig::default(),
             };
             store.state.active_account_id = Some(account.id.clone());
             store.state.accounts.push(account);
@@ -4420,6 +4903,12 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
         store.save_state()?;
     }
     app.state::<AppState>().agent_radar.lock().unwrap().clear();
+    clear_auto_approve_state(&app);
+    // Imported auto-approve arrives switched off (backup.rs);
+    // push the flag so existing pages stop reporting at once.
+    for account in &old_accounts {
+        refresh_auto_approve(&app, &account.id);
+    }
     // Close webviews of accounts that no longer exist, create the rest.
     let new_ids: Vec<String> = {
         let state = app.state::<AppState>();
@@ -4951,6 +5440,7 @@ pub fn run() {
                     last_active_at: None,
                     sleeping: false,
                     pinned: false,
+                    auto_approve: autoapprove::AutoApproveConfig::default(),
                 };
                 store.state.active_account_id = Some(account.id.clone());
                 store.state.accounts.push(account);
@@ -5010,6 +5500,9 @@ pub fn run() {
                 media_once: Mutex::new(std::collections::HashMap::new()),
                 media_prompted: Mutex::new(std::collections::HashMap::new()),
                 agent_radar: Mutex::new(radar::Tracker::default()),
+                auto_approve_pending: Mutex::new(Vec::new()),
+                auto_approve_clicked: Mutex::new(std::collections::HashSet::new()),
+                auto_approve_approved: Mutex::new(std::collections::HashMap::new()),
                 last_applied_route_kind: Mutex::new(None),
                 #[cfg(target_os = "windows")]
                 browser_args: browser_args.clone(),
@@ -5201,6 +5694,10 @@ pub fn run() {
             set_ui_language,
             set_sidebar_open,
             set_account_pinned,
+            set_auto_approve,
+            trust_auto_approve,
+            untrust_auto_approve,
+            clear_auto_approve_log,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,

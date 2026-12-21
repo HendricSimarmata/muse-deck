@@ -52,6 +52,16 @@ updating must never be forced through onboarding.
   explicitly picked System. Do not spoof hardware/screen fingerprint
   signals. Windows `--accept-lang` is part of the identical browser
   args built once at startup.
+- Auto-approve (`src-tauri/src/autoapprove.rs`, Android
+  `AutoApprove.kt`, docs/auto-approve.md): off by default per
+  account, first enable requires the warning acknowledgement,
+  trusted site/category/chat only, checkout/payment/order/price
+  cards never auto-clicked even when trusted, unknown cards go
+  to the decision inbox unclicked. Trust decisions stay native —
+  only the on/off flag is pushed into the page; the click is
+  fingerprint-bound and re-verified in-page. Backup import
+  forces it off. Keep the Rust/Kotlin/page keyword lists and
+  finder core in sync (tests/auto-approve.test.mjs).
 - Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
   decisions, prompt on first use (Allow once memory-only, Always/Block
   stored + revocable), only `muse.ai` hosts may prompt. Granting the

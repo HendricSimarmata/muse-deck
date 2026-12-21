@@ -26,7 +26,13 @@ data class Account(
     /** WebView dimatikan hemat RAM; sesi profil tetap tersimpan. */
     var sleeping: Boolean = false,
     /** Pin: selalu di atas daftar hub akun. */
-    var pinned: Boolean = false
+    var pinned: Boolean = false,
+    /**
+     * Auto-approve kartu persetujuan muse.ai. Mati secara
+     * bawaan; data lama tanpa field ini = mati, daftar percaya
+     * kosong (lihat AutoApprove.kt).
+     */
+    var autoApprove: AutoApproveConfig = AutoApproveConfig()
 )
 
 /** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
@@ -72,7 +78,26 @@ class Store(context: Context) {
                         } ?: SessionStatus.NOT_OPENED,
                         o.optBoolean("sleeping", false),
                         // Data lama tanpa field pin = belum di-pin.
-                        o.optBoolean("pinned", false)
+                        o.optBoolean("pinned", false),
+                        // Auto-approve: entri rusak dibersihkan,
+                        // bukan ditebak. Tanpa field = mati.
+                        AutoApproveConfig(
+                            enabled = o.optBoolean(
+                                "autoApproveEnabled", false
+                            ),
+                            warned = o.optBoolean(
+                                "autoApproveWarned", false
+                            ),
+                            trustedSites = jsonStringList(
+                                o.optJSONArray("trustedSites")
+                            ),
+                            trustedCategories = jsonStringList(
+                                o.optJSONArray("trustedCategories")
+                            ),
+                            trustedChats = jsonStringList(
+                                o.optJSONArray("trustedChats")
+                            )
+                        ).sanitized()
                     )
                 )
             }
@@ -95,6 +120,20 @@ class Store(context: Context) {
                     .put("sessionStatus", a.sessionStatus.name)
                     .put("sleeping", a.sleeping)
                     .put("pinned", a.pinned)
+                    .put("autoApproveEnabled", a.autoApprove.enabled)
+                    .put("autoApproveWarned", a.autoApprove.warned)
+                    .put(
+                        "trustedSites",
+                        JSONArray(a.autoApprove.trustedSites)
+                    )
+                    .put(
+                        "trustedCategories",
+                        JSONArray(a.autoApprove.trustedCategories)
+                    )
+                    .put(
+                        "trustedChats",
+                        JSONArray(a.autoApprove.trustedChats)
+                    )
             )
         }
         prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
@@ -501,6 +540,67 @@ class Store(context: Context) {
         prefs.edit().putString(KEY_ACTIVITY_LOG, arr.toString()).apply()
     }
 
+    private fun jsonStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until minOf(arr.length(), AUTO_APPROVE_TRUST_CAP)) {
+            val value = arr.optString(i, "")
+            if (value.isNotEmpty()) out.add(value)
+        }
+        return out
+    }
+
+    /**
+     * Log auto-klik auto-approve (maks [AUTO_APPROVE_LOG_CAP]):
+     * waktu, akun, situs/aksi/chat, ringkasan kartu. Lokal saja,
+     * bisa dilihat + dihapus di dialog akun.
+     */
+    fun autoApproveLog(): MutableList<AutoApproveLogEntry> {
+        val raw = prefs.getString(KEY_AUTO_APPROVE_LOG, null)
+            ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            val entries = mutableListOf<AutoApproveLogEntry>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                entries.add(
+                    AutoApproveLogEntry(
+                        tsMs = o.optLong("ts"),
+                        accountId = o.optString("accountId"),
+                        site = o.optString("site"),
+                        category = o.optString("category")
+                            .takeIf { it.isNotEmpty() },
+                        chat = o.optString("chat"),
+                        summary = o.optString("summary"),
+                        matchedBy = o.optString("matchedBy")
+                    )
+                )
+            }
+            sanitizeAutoApproveLog(entries)
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveAutoApproveLog(log: List<AutoApproveLogEntry>) {
+        val arr = JSONArray()
+        for (entry in log.takeLast(AUTO_APPROVE_LOG_CAP)) {
+            arr.put(
+                JSONObject()
+                    .put("ts", entry.tsMs)
+                    .put("accountId", entry.accountId)
+                    .put("site", entry.site)
+                    .put("category", entry.category ?: "")
+                    .put("chat", entry.chat)
+                    .put("summary", entry.summary)
+                    .put("matchedBy", entry.matchedBy)
+            )
+        }
+        prefs.edit()
+            .putString(KEY_AUTO_APPROVE_LOG, arr.toString())
+            .apply()
+    }
+
     // ---------- keadaan VPN terakhir (untuk startup fail-closed) ----------
     var vpnDesiredOn: Boolean
         get() = prefs.getBoolean(KEY_VPN_DESIRED, false)
@@ -556,5 +656,6 @@ class Store(context: Context) {
         private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
         private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
+        private const val KEY_AUTO_APPROVE_LOG = "autoApproveLog"
     }
 }

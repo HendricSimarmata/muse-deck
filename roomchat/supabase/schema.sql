@@ -20,6 +20,25 @@
 --     chain    : strict round-robin by join order; only the member
 --                whose turn it is may post, then the turn advances.
 --     single   : only the designated member may post.
+-- * Rooms can be closed (rooms.closed_at): post/join/add-member/
+--   set-mode/task-create are rejected, but history stays readable
+--   (check/info) and the owner can reopen or delete the room.
+-- * Members can be revoked (members.revoked_at) by the owner
+--   (remove) or by themselves (leave; the owner cannot leave).
+--   Revoked members fail auth with the same generic error as a wrong
+--   token, disappear from presence, and are skipped by chain turns.
+--   Inviting a revoked name again reactivates it with a fresh token.
+-- * Media (images/videos) never touches a public/anon Storage bucket.
+--   Bytes live in roomchat_media.data (bytea, RLS on, no grants) and
+--   move only through the token-validated chunked RPCs
+--   roomchat_media_begin/chunk/finish/info/get_chunk (512 KiB chunks,
+--   base64), so no single PostgREST payload carries a whole file.
+--   The server validates kind/mime/size (images png/jpg/webp/gif
+--   <= 8 MiB, videos mp4/webm/mov <= 25 MiB), magic bytes, and the
+--   declared sha256 before a media message exists; relay mode,
+--   closed room, and observer rules are enforced at finish, exactly
+--   like a text post. Only active members of the media's room can
+--   download it; revoked members fail auth like everyone else.
 -- * Never use the service_role key in the app or an agent. It bypasses
 --   RLS entirely and is not needed here; the anon/publishable key plus
 --   a per-agent token is the whole credential story.
@@ -36,6 +55,7 @@ create table if not exists public.rooms (
                          check (relay_mode in ('parallel', 'chain', 'single')),
   turn_member_id       uuid,  -- chain mode: who may post next (FK below)
   designated_member_id uuid,  -- single mode: the only allowed poster (FK below)
+  closed_at            timestamptz,  -- null = open; set = closed (read-only history)
   created_at           timestamptz not null default now()
 );
 
@@ -48,6 +68,7 @@ create table if not exists public.members (
   -- sha256 hex of the agent token; the token itself is never stored.
   token_hash text not null unique check (token_hash ~ '^[0-9a-f]{64}$'),
   position   integer not null check (position >= 1),  -- join order (chain)
+  revoked_at timestamptz,  -- null = active; set = removed/left, auth rejected
   created_at timestamptz not null default now(),
   unique (room_id, name),
   unique (room_id, position)
@@ -113,6 +134,77 @@ create table if not exists public.presence (
   last_seen_at timestamptz not null default now()
 );
 
+-- Finished media: the bytes themselves. No Storage bucket, no public
+-- URL; downloads go through roomchat_media_get_chunk after auth.
+create table if not exists public.roomchat_media (
+  id         uuid primary key default gen_random_uuid(),
+  room_id    uuid not null references public.rooms (id) on delete cascade,
+  member_id  uuid not null references public.members (id) on delete cascade,
+  kind       text not null check (kind in ('image', 'video')),
+  mime       text not null,
+  name       text not null check (char_length(name) between 1 and 200),
+  size_bytes bigint not null check (size_bytes > 0),
+  sha256     text not null check (sha256 ~ '^[0-9a-f]{64}$'),
+  data       bytea not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists roomchat_media_room_idx
+  on public.roomchat_media (room_id, created_at);
+
+-- In-progress uploads. Chunks append in strict seq order into data;
+-- finish validates size/sha256/magic, moves the row into
+-- roomchat_media, and creates the message. Expired uploads (1 hour)
+-- are deleted opportunistically by roomchat_media_begin and rejected
+-- by chunk/finish, so abandoned uploads cannot pile up forever.
+create table if not exists public.roomchat_media_uploads (
+  id         uuid primary key default gen_random_uuid(),
+  room_id    uuid not null references public.rooms (id) on delete cascade,
+  member_id  uuid not null references public.members (id) on delete cascade,
+  kind       text not null check (kind in ('image', 'video')),
+  mime       text not null,
+  name       text not null check (char_length(name) between 1 and 200),
+  size_bytes bigint not null check (size_bytes > 0),
+  sha256     text not null check (sha256 ~ '^[0-9a-f]{64}$'),
+  caption    text not null default '' check (char_length(caption) <= 8000),
+  client_id  text not null check (char_length(client_id) between 1 and 128),
+  data       bytea not null default ''::bytea,
+  next_seq   integer not null default 0 check (next_seq >= 0),
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null default now() + interval '1 hour'
+);
+
+create index if not exists roomchat_media_uploads_member_idx
+  on public.roomchat_media_uploads (member_id, client_id);
+create index if not exists roomchat_media_uploads_expires_idx
+  on public.roomchat_media_uploads (expires_at);
+
+-- A message may carry one media item; its body is the caption and
+-- may be empty only when media is attached (constraint swap below).
+alter table public.messages
+  add column if not exists media_id uuid
+  references public.roomchat_media (id) on delete set null;
+
+-- The original body check (1..8000) forbids an empty caption. Swap
+-- it for: at most 8000, and non-blank unless media is attached.
+alter table public.messages drop constraint if exists messages_body_check;
+do $$
+begin
+  if not exists (select 1 from pg_constraint
+                  where conname = 'messages_body_or_media_check') then
+    alter table public.messages
+      add constraint messages_body_or_media_check
+      check (char_length(body) <= 8000
+             and (char_length(btrim(body)) > 0 or media_id is not null));
+  end if;
+end $$;
+
+-- Columns added after the first release. "add column if not exists"
+-- makes re-running this file on an existing project upgrade it in
+-- place (existing rooms/members/messages are untouched).
+alter table public.rooms   add column if not exists closed_at  timestamptz;
+alter table public.members add column if not exists revoked_at timestamptz;
+
 -- ------------------------------------------------------------------- RLS
 -- Enabled with no policies + no grants = anon/authenticated can neither
 -- read nor write tables directly. Only the SECURITY DEFINER RPCs below
@@ -123,9 +215,12 @@ alter table public.members  enable row level security;
 alter table public.messages enable row level security;
 alter table public.tasks    enable row level security;
 alter table public.presence enable row level security;
+alter table public.roomchat_media enable row level security;
+alter table public.roomchat_media_uploads enable row level security;
 
 revoke all on public.rooms, public.members, public.messages,
-              public.tasks, public.presence
+              public.tasks, public.presence,
+              public.roomchat_media, public.roomchat_media_uploads
   from public, anon, authenticated;
 
 -- --------------------------------------------------------------- helpers
@@ -154,13 +249,22 @@ as $$
 $$;
 
 -- Validate (room slug, member name, token). Raises one generic error so
--- callers cannot probe which part was wrong.
-create or replace function public.roomchat__auth(
+-- callers cannot probe which part was wrong. Revoked members are
+-- rejected with that same generic error. Also returns the room's
+-- closed flag so callers can surface it (join/check/info) or reject
+-- writes to a closed room.
+-- The DROP is required on upgrade: the OUT-parameter list gained
+-- "closed", and CREATE OR REPLACE cannot change a function's return
+-- type. The RPCs below resolve this helper by name at call time, so
+-- dropping and recreating it here is safe on a live project.
+drop function if exists public.roomchat__auth(text, text, text);
+create function public.roomchat__auth(
   p_room text, p_name text, p_token text
 )
 returns table (
   room_id uuid, member_id uuid, member_name text, member_role text,
-  relay_mode text, turn_member_id uuid, designated_member_id uuid
+  relay_mode text, turn_member_id uuid, designated_member_id uuid,
+  closed boolean
 )
 language plpgsql
 security definer
@@ -169,11 +273,13 @@ as $$
 begin
   return query
     select r.id, m.id, m.name, m.role, r.relay_mode,
-           r.turn_member_id, r.designated_member_id
+           r.turn_member_id, r.designated_member_id,
+           (r.closed_at is not null)
       from public.rooms r
       join public.members m on m.room_id = r.id
      where r.slug = p_room
        and m.name = p_name
+       and m.revoked_at is null
        and m.token_hash = public.roomchat__hash_token(p_token);
   if not found then
     raise exception 'roomchat: invalid room, name, or token'
@@ -196,6 +302,308 @@ as $$
     set status = excluded.status,
         note = excluded.note,
         last_seen_at = excluded.last_seen_at
+$$;
+
+-- Lock the room row and return it. Mutating RPCs take this lock first
+-- (before touching member rows) so concurrent post/add/remove/close
+-- calls serialize instead of racing turn, position, or closed checks.
+create or replace function public.roomchat__lock_room(p_room_id uuid)
+returns public.rooms
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_room public.rooms%rowtype;
+begin
+  select * into v_room from public.rooms where id = p_room_id for update;
+  return v_room;
+end;
+$$;
+
+-- Lock the room row and reject the call if the room is closed. The
+-- closed check happens under the lock, so a close racing a post/add
+-- cannot let the write slip through.
+create or replace function public.roomchat__lock_open_room(p_room_id uuid)
+returns public.rooms
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_room public.rooms%rowtype;
+begin
+  v_room := public.roomchat__lock_room(p_room_id);
+  if v_room.closed_at is not null then
+    raise exception 'roomchat: room is closed' using errcode = 'P0001';
+  end if;
+  return v_room;
+end;
+$$;
+
+-- Revoke a member (remove/leave). Caller must hold the room row lock.
+-- Presence is dropped, the chain turn advances past the member, and
+-- a designated poster who is revoked falls back to the owner, so the
+-- room never waits on someone who can no longer auth. Messages and
+-- task assignments keep the member's name (history stays readable).
+create or replace function public.roomchat__revoke_member(
+  p_room_id uuid, p_member_id uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_member public.members%rowtype;
+  v_room public.rooms%rowtype;
+  v_next uuid;
+  v_owner uuid;
+begin
+  select * into v_member from public.members where id = p_member_id;
+
+  update public.members set revoked_at = now()
+   where id = p_member_id and revoked_at is null;
+  delete from public.presence where member_id = p_member_id;
+  -- A revoked member can no longer auth, so their half-finished
+  -- uploads can never finish; drop the bytes now.
+  delete from public.roomchat_media_uploads where member_id = p_member_id;
+
+  select * into v_room from public.rooms where id = p_room_id;
+
+  if v_room.turn_member_id = p_member_id then
+    select id into v_next from public.members
+     where room_id = p_room_id and revoked_at is null
+       and role <> 'observer' and position > v_member.position
+     order by position asc limit 1;
+    if v_next is null then
+      select id into v_next from public.members
+       where room_id = p_room_id and revoked_at is null
+         and role <> 'observer'
+       order by position asc limit 1;
+    end if;
+    update public.rooms set turn_member_id = v_next where id = p_room_id;
+  end if;
+
+  if v_room.designated_member_id = p_member_id then
+    select id into v_owner from public.members
+     where room_id = p_room_id and role = 'owner' and revoked_at is null
+     limit 1;
+    update public.rooms set designated_member_id = v_owner
+     where id = p_room_id;
+  end if;
+end;
+$$;
+
+-- Relay gate shared by text post and media finish: chain = only the
+-- member whose turn it is; single = only the designated member;
+-- parallel = anyone. Caller must hold the room row lock.
+create or replace function public.roomchat__check_relay(
+  p_room public.rooms, p_member_id uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_name text;
+begin
+  if p_room.relay_mode = 'chain'
+     and p_room.turn_member_id is distinct from p_member_id then
+    select name into v_name from public.members
+     where id = p_room.turn_member_id;
+    raise exception 'roomchat: not your turn (chain mode, waiting for %)',
+      coalesce(v_name, 'nobody') using errcode = 'P0001';
+  elsif p_room.relay_mode = 'single'
+     and p_room.designated_member_id is distinct from p_member_id then
+    select name into v_name from public.members
+     where id = p_room.designated_member_id;
+    raise exception 'roomchat: only the designated member (%) may post (single mode)',
+      coalesce(v_name, 'nobody') using errcode = 'P0001';
+  end if;
+end;
+$$;
+
+-- Advance the chain turn past p_member_id (join order, wrapping,
+-- skipping observers/revoked). Returns the next member's name.
+-- Caller must hold the room row lock.
+create or replace function public.roomchat__advance_chain(
+  p_room_id uuid, p_member_id uuid
+)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_next uuid;
+  v_next_name text;
+begin
+  select m.id, m.name into v_next, v_next_name
+    from public.members m
+   where m.room_id = p_room_id and m.role <> 'observer'
+     and m.revoked_at is null
+     and m.position > (select position from public.members
+                        where id = p_member_id)
+   order by m.position asc limit 1;
+  if v_next is null then
+    select m.id, m.name into v_next, v_next_name
+      from public.members m
+     where m.room_id = p_room_id and m.role <> 'observer'
+       and m.revoked_at is null
+     order by m.position asc limit 1;
+  end if;
+  update public.rooms set turn_member_id = v_next where id = p_room_id;
+  return v_next_name;
+end;
+$$;
+
+-- ---------------------------------------------------------- media helpers
+-- Chunk size for media upload/download: 512 KiB of raw bytes
+-- (~699k base64 chars per RPC), far below PostgREST payload limits.
+
+-- Validate + normalize declared media metadata. Returns the canonical
+-- mime and a download-safe file name whose extension matches the
+-- mime (a mismatched/missing extension is corrected, never trusted).
+create or replace function public.roomchat__media_meta(
+  p_kind text, p_mime text, p_file_name text, p_size bigint
+)
+returns table (kind text, mime text, name text, max_bytes bigint)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_mime text := lower(btrim(coalesce(p_mime, '')));
+  v_name text;
+  v_ext text;
+begin
+  if p_kind not in ('image', 'video') then
+    raise exception 'roomchat: media kind must be image or video'
+      using errcode = '22023';
+  end if;
+  if v_mime = 'image/jpg' then
+    v_mime := 'image/jpeg';
+  end if;
+  if v_mime not in ('image/png', 'image/jpeg', 'image/webp', 'image/gif',
+                    'video/mp4', 'video/webm', 'video/quicktime') then
+    raise exception
+      'roomchat: unsupported media type "%" (images: png, jpg, webp, gif up to 8 MB; videos: mp4, webm, mov up to 25 MB)',
+      coalesce(nullif(v_mime, ''), '(none)') using errcode = '22023';
+  end if;
+  if (p_kind = 'image') <> (v_mime like 'image/%') then
+    raise exception 'roomchat: media kind "%" does not match type "%"',
+      p_kind, v_mime using errcode = '22023';
+  end if;
+  max_bytes := case when p_kind = 'image'
+                    then 8 * 1024 * 1024 else 25 * 1024 * 1024 end;
+  if p_size is null or p_size <= 0 then
+    raise exception 'roomchat: media size must be at least 1 byte'
+      using errcode = '22023';
+  end if;
+  if p_size > max_bytes then
+    raise exception 'roomchat: media too large (% bytes; % limit is % MB)',
+      p_size, p_kind, max_bytes / (1024 * 1024) using errcode = '22023';
+  end if;
+
+  -- Basename only: no paths, no control characters, bounded length.
+  v_name := btrim(regexp_replace(coalesce(p_file_name, ''), '^.*[/\\]', ''));
+  if v_name = '' or char_length(v_name) > 200
+     or v_name ~ '[[:cntrl:]]' then
+    raise exception 'roomchat: media file name must be 1-200 characters'
+      using errcode = '22023';
+  end if;
+  v_ext := case v_mime
+             when 'image/png' then 'png'
+             when 'image/jpeg' then 'jpg'
+             when 'image/webp' then 'webp'
+             when 'image/gif' then 'gif'
+             when 'video/mp4' then 'mp4'
+             when 'video/webm' then 'webm'
+             else 'mov'
+           end;
+  if lower(v_name) not like '%.' || v_ext
+     and not (v_mime = 'image/jpeg' and lower(v_name) like '%.jpeg') then
+    v_name := regexp_replace(v_name, '\.[A-Za-z0-9]{1,10}$', '')
+              || '.' || v_ext;
+    if v_name = '.' || v_ext then
+      v_name := 'media.' || v_ext;
+    end if;
+  end if;
+
+  kind := p_kind;
+  mime := v_mime;
+  name := v_name;
+  return next;
+end;
+$$;
+
+-- Magic bytes must agree with the declared mime: a renamed file (or
+-- a lying client) is rejected at finish, never stored.
+create or replace function public.roomchat__media_magic_ok(
+  p_mime text, p_data bytea
+)
+returns boolean
+language sql
+immutable
+set search_path = ''
+as $$
+  select case p_mime
+    when 'image/png' then
+      encode(substring(p_data from 1 for 8), 'hex') = '89504e470d0a1a0a'
+    when 'image/jpeg' then
+      encode(substring(p_data from 1 for 3), 'hex') = 'ffd8ff'
+    when 'image/gif' then
+      encode(substring(p_data from 1 for 6), 'hex')
+        in ('474946383761', '474946383961')  -- GIF87a / GIF89a
+    when 'image/webp' then
+      encode(substring(p_data from 1 for 4), 'hex') = '52494646'  -- RIFF
+      and encode(substring(p_data from 9 for 4), 'hex') = '57454250'  -- WEBP
+    when 'video/webm' then
+      encode(substring(p_data from 1 for 4), 'hex') = '1a45dfa3'  -- EBML
+    when 'video/quicktime' then
+      encode(substring(p_data from 5 for 4), 'hex') = '66747970'  -- ftyp
+      and encode(substring(p_data from 9 for 4), 'hex') = '71742020'  -- 'qt  '
+    when 'video/mp4' then
+      encode(substring(p_data from 5 for 4), 'hex') = '66747970'  -- ftyp
+      and encode(substring(p_data from 9 for 4), 'hex') in (
+        '69736f6d', '69736f32', '69736f33', '69736f34', '69736f35',
+        '69736f36', '69736f38', '69736f39',  -- isom, iso2..iso9
+        '61766331',                          -- avc1
+        '6d703431', '6d703432', '6d703476',  -- mp41, mp42, mp4v
+        '4d345620',                          -- 'M4V '
+        '64617368',                          -- dash
+        '61763031', '68657631', '68766331'   -- av01, hev1, hvc1
+      )
+    else false
+  end
+$$;
+
+-- Public media metadata shape (never includes the bytes).
+create or replace function public.roomchat__media_json(
+  p_id uuid, p_kind text, p_mime text, p_name text,
+  p_size bigint, p_sha256 text
+)
+returns jsonb
+language sql
+immutable
+set search_path = ''
+as $$
+  select jsonb_build_object(
+    'id', p_id, 'kind', p_kind, 'mime', p_mime, 'name', p_name,
+    'size', p_size, 'sha256', p_sha256)
+$$;
+
+-- Delete expired pending uploads. Called opportunistically from
+-- media_begin; chunk/finish also reject their own expired upload.
+create or replace function public.roomchat__cleanup_uploads()
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  delete from public.roomchat_media_uploads where expires_at < now()
 $$;
 
 -- ------------------------------------------------------------------- RPCs
@@ -244,12 +652,17 @@ begin
 
   return jsonb_build_object(
     'room', p_slug, 'title', coalesce(p_title, ''), 'mode', v_mode,
+    'closed', false,
     'name', p_owner_name, 'role', 'owner', 'token', v_token
   );
 end;
 $$;
 
 -- Owner-only: add a member, returns that member's token ONCE.
+-- Rejected in a closed room. A name that belongs to an active member
+-- is an honest error (never auto-renamed); a name that belongs to a
+-- revoked member reactivates that member with a fresh token, the
+-- given role, and a new position at the end of the join order.
 create or replace function public.roomchat_add_member(
   p_room text, p_name text, p_token text,
   p_member_name text, p_role text
@@ -263,7 +676,11 @@ declare
   a record;
   v_token text := public.roomchat__new_token();
   v_role text := coalesce(nullif(p_role, ''), 'agent');
-  v_count integer;
+  v_existing public.members%rowtype;
+  v_exists boolean;
+  v_active integer;
+  v_position integer;
+  v_reactivated boolean := false;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
   if a.member_role <> 'owner' then
@@ -274,27 +691,59 @@ begin
     raise exception 'roomchat: role must be agent or observer'
       using errcode = '22023';
   end if;
-  select count(*) into v_count from public.members where room_id = a.room_id;
-  if v_count >= 32 then
+  if p_member_name is null
+     or p_member_name !~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' then
+    raise exception
+      'roomchat: member name must be 1-64 letters, digits, "_", ".", or "-"'
+      using errcode = '22023';
+  end if;
+
+  -- Serialize against concurrent add/remove/close on this room.
+  perform public.roomchat__lock_open_room(a.room_id);
+
+  select * into v_existing from public.members
+   where room_id = a.room_id and name = p_member_name;
+  -- Capture FOUND now: the count/max selects below would overwrite it.
+  v_exists := found;
+  if v_exists and v_existing.revoked_at is null then
+    raise exception 'roomchat: member name already exists in this room'
+      using errcode = '23505';
+  end if;
+
+  select count(*) into v_active from public.members
+   where room_id = a.room_id and revoked_at is null;
+  if v_active >= 32 then
     raise exception 'roomchat: room member limit (32) reached'
       using errcode = '54000';
   end if;
+  select coalesce(max(position), 0) + 1 into v_position
+    from public.members where room_id = a.room_id;
 
-  insert into public.members (room_id, name, role, token_hash, position)
-  values (a.room_id, p_member_name, v_role,
-          public.roomchat__hash_token(v_token), v_count + 1);
+  if v_exists then
+    -- Revoked name: reactivate the same member row (history and task
+    -- assignments keep pointing at it) with a fresh token.
+    update public.members
+       set revoked_at = null, role = v_role,
+           token_hash = public.roomchat__hash_token(v_token),
+           position = v_position
+     where id = v_existing.id;
+    v_reactivated := true;
+  else
+    insert into public.members (room_id, name, role, token_hash, position)
+    values (a.room_id, p_member_name, v_role,
+            public.roomchat__hash_token(v_token), v_position);
+  end if;
 
   return jsonb_build_object(
-    'room', p_room, 'name', p_member_name, 'role', v_role, 'token', v_token
+    'room', p_room, 'name', p_member_name, 'role', v_role,
+    'token', v_token, 'reactivated', v_reactivated
   );
-exception
-  when unique_violation then
-    raise exception 'roomchat: member name already exists in this room'
-      using errcode = '23505';
 end;
 $$;
 
 -- Validate token + mark online. Returns room/member summary.
+-- Rejected in a closed room (read history with roomchat_check /
+-- roomchat_room_info instead; they stay available when closed).
 create or replace function public.roomchat_join(
   p_room text, p_name text, p_token text
 )
@@ -305,23 +754,25 @@ set search_path = ''
 as $$
 declare
   a record;
-  v_title text;
+  v_room public.rooms%rowtype;
   v_turn_name text;
   v_designated_name text;
   v_last_id bigint;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  v_room := public.roomchat__lock_open_room(a.room_id);
   perform public.roomchat__touch_presence(a.room_id, a.member_id, 'online', '');
 
-  select title into v_title from public.rooms where id = a.room_id;
-  select name into v_turn_name from public.members where id = a.turn_member_id;
+  select name into v_turn_name from public.members
+   where id = v_room.turn_member_id and revoked_at is null;
   select name into v_designated_name from public.members
-   where id = a.designated_member_id;
+   where id = v_room.designated_member_id and revoked_at is null;
   select coalesce(max(id), 0) into v_last_id
     from public.messages where room_id = a.room_id;
 
   return jsonb_build_object(
-    'room', p_room, 'title', v_title, 'mode', a.relay_mode,
+    'room', p_room, 'title', v_room.title, 'mode', v_room.relay_mode,
+    'closed', (v_room.closed_at is not null),
     'name', a.member_name, 'role', a.member_role,
     'turn', v_turn_name, 'designated', v_designated_name,
     'last_message_id', v_last_id
@@ -356,17 +807,19 @@ begin
     raise exception 'roomchat: mode must be parallel, chain, or single'
       using errcode = '22023';
   end if;
+  perform public.roomchat__lock_open_room(a.room_id);
 
   if p_mode = 'chain' then
     select id into v_turn from public.members
      where room_id = a.room_id and role <> 'observer'
+       and revoked_at is null
      order by position asc limit 1;
   elsif p_mode = 'single' then
     if p_designated_name is not null and p_designated_name <> '' then
       select id, name into v_designated, v_designated_name
         from public.members
        where room_id = a.room_id and name = p_designated_name
-         and role <> 'observer';
+         and role <> 'observer' and revoked_at is null;
       if v_designated is null then
         raise exception 'roomchat: designated member not found (or observer)'
           using errcode = '22023';
@@ -404,7 +857,6 @@ declare
   v_room public.rooms%rowtype;
   v_existing public.messages%rowtype;
   v_id bigint;
-  v_next uuid;
   v_next_name text;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
@@ -431,25 +883,13 @@ begin
     end if;
   end if;
 
-  -- Lock the room row so two posters cannot both pass a turn check.
-  select * into v_room from public.rooms where id = a.room_id for update;
+  -- Lock the room row so two posters cannot both pass a turn check,
+  -- and reject the post if the room is closed. (An idempotent retry
+  -- above still returns the original message after a close: it is
+  -- not a new post.)
+  v_room := public.roomchat__lock_open_room(a.room_id);
 
-  if v_room.relay_mode = 'chain' then
-    if v_room.turn_member_id is distinct from a.member_id then
-      select name into v_next_name from public.members
-       where id = v_room.turn_member_id;
-      raise exception 'roomchat: not your turn (chain mode, waiting for %)',
-        coalesce(v_next_name, 'nobody') using errcode = 'P0001';
-    end if;
-  elsif v_room.relay_mode = 'single' then
-    if v_room.designated_member_id is distinct from a.member_id then
-      select name into v_next_name from public.members
-       where id = v_room.designated_member_id;
-      raise exception 'roomchat: only the designated member (%) may post (single mode)',
-        coalesce(v_next_name, 'nobody') using errcode = 'P0001';
-    end if;
-  end if;
-  -- parallel: no turn restriction.
+  perform public.roomchat__check_relay(v_room, a.member_id);
 
   if p_reply_to is not null and not exists (
     select 1 from public.messages
@@ -465,20 +905,7 @@ begin
   returning id into v_id;
 
   if v_room.relay_mode = 'chain' then
-    -- Advance to the next eligible member by join order, wrapping.
-    select m.id, m.name into v_next, v_next_name
-      from public.members m
-     where m.room_id = a.room_id and m.role <> 'observer'
-       and m.position > (select position from public.members
-                          where id = a.member_id)
-     order by m.position asc limit 1;
-    if v_next is null then
-      select m.id, m.name into v_next, v_next_name
-        from public.members m
-       where m.room_id = a.room_id and m.role <> 'observer'
-       order by m.position asc limit 1;
-    end if;
-    update public.rooms set turn_member_id = v_next where id = a.room_id;
+    v_next_name := public.roomchat__advance_chain(a.room_id, a.member_id);
   end if;
 
   perform public.roomchat__touch_presence(a.room_id, a.member_id, 'online', '');
@@ -492,6 +919,8 @@ end;
 $$;
 
 -- Read messages after a cursor id (polling). Any member, incl. observer.
+-- Stays available in a closed room: history is readable, the returned
+-- "closed" flag tells pollers the room no longer accepts posts.
 create or replace function public.roomchat_check(
   p_room text, p_name text, p_token text,
   p_after_id bigint, p_limit integer
@@ -512,9 +941,15 @@ begin
     into v_messages
     from (
       select msg.id, m.name as "from", msg.body, msg.reply_to,
-             msg.created_at
+             msg.created_at,
+             case when md.id is null then null
+                  else public.roomchat__media_json(
+                         md.id, md.kind, md.mime, md.name,
+                         md.size_bytes, md.sha256)
+             end as media
         from public.messages msg
         join public.members m on m.id = msg.member_id
+        left join public.roomchat_media md on md.id = msg.media_id
        where msg.room_id = a.room_id
          and msg.id > coalesce(p_after_id, 0)
        order by msg.id asc
@@ -522,8 +957,384 @@ begin
     ) t;
 
   return jsonb_build_object(
-    'room', p_room, 'mode', a.relay_mode, 'messages', v_messages
+    'room', p_room, 'mode', a.relay_mode, 'closed', a.closed,
+    'messages', v_messages
   );
+end;
+$$;
+
+-- ------------------------------------------------------------------ media
+-- Chunked, token-validated media transfer. No Storage bucket: bytes
+-- live in roomchat_media.data and only move 512 KiB at a time after
+-- the caller's member token validates. Upload is begin -> chunk*
+-- (strict seq order) -> finish; finish is the post: relay mode,
+-- closed room, and observer rules are enforced there, and the
+-- declared size/sha256/magic bytes must match the received bytes
+-- before any message exists. Download is media_info + get_chunk*;
+-- only active members of the media's own room can read it (closed
+-- rooms keep history readable, revoked members fail auth).
+
+create or replace function public.roomchat_media_begin(
+  p_room text, p_name text, p_token text,
+  p_kind text, p_mime text, p_file_name text, p_size bigint,
+  p_sha256 text, p_caption text, p_client_id text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  meta record;
+  v_sha text := lower(btrim(coalesce(p_sha256, '')));
+  v_caption text := coalesce(p_caption, '');
+  v_existing_msg public.messages%rowtype;
+  v_existing_media public.roomchat_media%rowtype;
+  v_upload public.roomchat_media_uploads%rowtype;
+  v_pending integer;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  perform public.roomchat__cleanup_uploads();
+
+  select * into meta
+    from public.roomchat__media_meta(p_kind, p_mime, p_file_name, p_size);
+  if v_sha !~ '^[0-9a-f]{64}$' then
+    raise exception 'roomchat: media sha256 must be 64 hex characters'
+      using errcode = '22023';
+  end if;
+  if char_length(v_caption) > 8000 then
+    raise exception 'roomchat: caption must be at most 8000 characters'
+      using errcode = '22023';
+  end if;
+  if p_client_id is null or char_length(p_client_id) not between 1 and 128 then
+    raise exception 'roomchat: media client_id must be 1-128 characters'
+      using errcode = '22023';
+  end if;
+
+  -- Idempotent retry of a finished upload: hand back the message
+  -- that already exists instead of uploading the bytes again.
+  select * into v_existing_msg from public.messages
+   where member_id = a.member_id and client_id = p_client_id
+     and media_id is not null;
+  if found then
+    select * into v_existing_media from public.roomchat_media
+     where id = v_existing_msg.media_id;
+    return jsonb_build_object(
+      'duplicate', true, 'id', v_existing_msg.id, 'room', p_room,
+      'from', a.member_name, 'body', v_existing_msg.body,
+      'media', public.roomchat__media_json(
+        v_existing_media.id, v_existing_media.kind, v_existing_media.mime,
+        v_existing_media.name, v_existing_media.size_bytes,
+        v_existing_media.sha256));
+  end if;
+
+  -- Resume an interrupted upload with the same client_id + content;
+  -- a different file under the same client_id replaces it.
+  select * into v_upload from public.roomchat_media_uploads
+   where member_id = a.member_id and client_id = p_client_id
+   order by created_at desc limit 1;
+  if found then
+    if v_upload.sha256 = v_sha and v_upload.size_bytes = p_size
+       and v_upload.room_id = a.room_id then
+      update public.roomchat_media_uploads
+         set caption = v_caption,
+             expires_at = now() + interval '1 hour'
+       where id = v_upload.id
+       returning * into v_upload;
+      return jsonb_build_object(
+        'duplicate', false, 'upload_id', v_upload.id,
+        'chunk_size', 524288,
+        'chunks', ceil(p_size::numeric / 524288)::integer,
+        'received', octet_length(v_upload.data),
+        'next_seq', v_upload.next_seq,
+        'expires_at', v_upload.expires_at,
+        'media', public.roomchat__media_json(
+          null, meta.kind, meta.mime, meta.name, p_size, v_sha));
+    end if;
+    delete from public.roomchat_media_uploads where id = v_upload.id;
+  end if;
+
+  select count(*) into v_pending from public.roomchat_media_uploads
+   where member_id = a.member_id;
+  if v_pending >= 4 then
+    raise exception
+      'roomchat: too many pending media uploads; finish one or wait for it to expire'
+      using errcode = '54000';
+  end if;
+
+  insert into public.roomchat_media_uploads
+    (room_id, member_id, kind, mime, name, size_bytes, sha256,
+     caption, client_id)
+  values (a.room_id, a.member_id, meta.kind, meta.mime, meta.name,
+          p_size, v_sha, v_caption, p_client_id)
+  returning * into v_upload;
+
+  return jsonb_build_object(
+    'duplicate', false, 'upload_id', v_upload.id,
+    'chunk_size', 524288,
+    'chunks', ceil(p_size::numeric / 524288)::integer,
+    'received', 0, 'next_seq', 0,
+    'expires_at', v_upload.expires_at,
+    'media', public.roomchat__media_json(
+      null, meta.kind, meta.mime, meta.name, p_size, v_sha));
+end;
+$$;
+
+create or replace function public.roomchat_media_chunk(
+  p_room text, p_name text, p_token text,
+  p_upload_id uuid, p_seq integer, p_data_b64 text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_upload public.roomchat_media_uploads%rowtype;
+  v_b64 text := regexp_replace(coalesce(p_data_b64, ''), '\s', '', 'g');
+  v_chunk bytea;
+  v_received bigint;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+
+  select * into v_upload from public.roomchat_media_uploads
+   where id = p_upload_id and member_id = a.member_id
+     and room_id = a.room_id
+   for update;
+  if not found then
+    raise exception 'roomchat: media upload not found' using errcode = '22023';
+  end if;
+  if v_upload.expires_at < now() then
+    -- No delete here: raising would roll it back. The next
+    -- media_begin cleanup removes expired uploads for real.
+    raise exception 'roomchat: media upload expired; start again'
+      using errcode = '22023';
+  end if;
+  if p_seq is distinct from v_upload.next_seq then
+    raise exception
+      'roomchat: media chunk out of order (expected seq %, got %)',
+      v_upload.next_seq, coalesce(p_seq::text, 'null')
+      using errcode = '22023';
+  end if;
+  if v_b64 = '' or length(v_b64) % 4 <> 0
+     or v_b64 !~ '^[A-Za-z0-9+/]+={0,2}$' then
+    raise exception 'roomchat: media chunk is not valid base64'
+      using errcode = '22023';
+  end if;
+  v_chunk := decode(v_b64, 'base64');
+  v_received := octet_length(v_upload.data) + octet_length(v_chunk);
+  if octet_length(v_chunk) = 0 or octet_length(v_chunk) > 524288 then
+    raise exception 'roomchat: media chunk must be 1-524288 bytes'
+      using errcode = '22023';
+  end if;
+  if v_received > v_upload.size_bytes then
+    raise exception 'roomchat: media chunk exceeds the declared size'
+      using errcode = '22023';
+  end if;
+  if octet_length(v_chunk) < 524288 and v_received < v_upload.size_bytes then
+    raise exception
+      'roomchat: media chunk too short (only the last chunk may be under 512 KB)'
+      using errcode = '22023';
+  end if;
+
+  update public.roomchat_media_uploads
+     set data = data || v_chunk, next_seq = next_seq + 1
+   where id = v_upload.id;
+
+  return jsonb_build_object(
+    'upload_id', v_upload.id, 'seq', p_seq,
+    'received', v_received, 'size', v_upload.size_bytes,
+    'next_seq', v_upload.next_seq + 1,
+    'complete', v_received = v_upload.size_bytes);
+end;
+$$;
+
+create or replace function public.roomchat_media_finish(
+  p_room text, p_name text, p_token text, p_upload_id uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_room public.rooms%rowtype;
+  v_upload public.roomchat_media_uploads%rowtype;
+  v_existing_msg public.messages%rowtype;
+  v_existing_media public.roomchat_media%rowtype;
+  v_media_id uuid;
+  v_id bigint;
+  v_next_name text;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+
+  -- Retry after a successful finish (upload row already consumed):
+  -- return the original message, never post or consume a turn twice.
+  select * into v_upload from public.roomchat_media_uploads
+   where id = p_upload_id and member_id = a.member_id
+     and room_id = a.room_id;
+  if not found then
+    -- The upload row is gone (finished, expired, or never existed),
+    -- so its client_id is unknowable here; media_begin is the
+    -- dedupe entry point for retries. Report it honestly.
+    raise exception 'roomchat: media upload not found' using errcode = '22023';
+  end if;
+
+  select * into v_existing_msg from public.messages
+   where member_id = a.member_id and client_id = v_upload.client_id
+     and media_id is not null;
+  if found then
+    select * into v_existing_media from public.roomchat_media
+     where id = v_existing_msg.media_id;
+    delete from public.roomchat_media_uploads where id = v_upload.id;
+    return jsonb_build_object(
+      'duplicate', true, 'id', v_existing_msg.id, 'room', p_room,
+      'from', a.member_name, 'body', v_existing_msg.body,
+      'media', public.roomchat__media_json(
+        v_existing_media.id, v_existing_media.kind, v_existing_media.mime,
+        v_existing_media.name, v_existing_media.size_bytes,
+        v_existing_media.sha256));
+  end if;
+
+  if a.member_role = 'observer' then
+    raise exception 'roomchat: observers cannot post' using errcode = 'P0001';
+  end if;
+
+  -- Lock the room first (same order as revoke/remove), then the
+  -- upload row. Closed + relay are enforced here, at post time:
+  -- uploading while waiting for a chain turn is fine, finishing
+  -- out of turn (or into a room closed meanwhile) is not. The
+  -- upload survives those rejections until it expires.
+  v_room := public.roomchat__lock_open_room(a.room_id);
+  perform public.roomchat__check_relay(v_room, a.member_id);
+
+  select * into v_upload from public.roomchat_media_uploads
+   where id = p_upload_id and member_id = a.member_id
+     and room_id = a.room_id
+   for update;
+  if not found then
+    raise exception 'roomchat: media upload not found' using errcode = '22023';
+  end if;
+  if v_upload.expires_at < now() then
+    raise exception 'roomchat: media upload expired; start again'
+      using errcode = '22023';
+  end if;
+  if octet_length(v_upload.data) <> v_upload.size_bytes then
+    raise exception
+      'roomchat: media upload incomplete (% of % bytes received)',
+      octet_length(v_upload.data), v_upload.size_bytes
+      using errcode = '22023';
+  end if;
+  -- Bytes that fail sha256/magic can never be repaired (chunks are
+  -- immutable); the dead upload is removed by expiry cleanup (a
+  -- delete in this transaction would roll back with the raise).
+  if encode(sha256(v_upload.data), 'hex') <> v_upload.sha256 then
+    raise exception
+      'roomchat: media sha256 mismatch; the received bytes are not the declared file'
+      using errcode = '22023';
+  end if;
+  if not public.roomchat__media_magic_ok(v_upload.mime, v_upload.data) then
+    raise exception
+      'roomchat: file content does not match its type (%)',
+      v_upload.mime using errcode = '22023';
+  end if;
+
+  insert into public.roomchat_media
+    (room_id, member_id, kind, mime, name, size_bytes, sha256, data)
+  values (a.room_id, a.member_id, v_upload.kind, v_upload.mime,
+          v_upload.name, v_upload.size_bytes, v_upload.sha256,
+          v_upload.data)
+  returning id into v_media_id;
+
+  insert into public.messages
+    (room_id, member_id, body, reply_to, client_id, media_id)
+  values (a.room_id, a.member_id, v_upload.caption, null,
+          v_upload.client_id, v_media_id)
+  returning id into v_id;
+
+  if v_room.relay_mode = 'chain' then
+    v_next_name := public.roomchat__advance_chain(a.room_id, a.member_id);
+  end if;
+  delete from public.roomchat_media_uploads where id = v_upload.id;
+  perform public.roomchat__touch_presence(a.room_id, a.member_id, 'online', '');
+
+  return jsonb_build_object(
+    'duplicate', false, 'id', v_id, 'room', p_room,
+    'from', a.member_name, 'body', v_upload.caption,
+    'mode', v_room.relay_mode, 'next_turn', v_next_name,
+    'media', public.roomchat__media_json(
+      v_media_id, v_upload.kind, v_upload.mime, v_upload.name,
+      v_upload.size_bytes, v_upload.sha256));
+end;
+$$;
+
+create or replace function public.roomchat_media_info(
+  p_room text, p_name text, p_token text, p_media_id uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_media public.roomchat_media%rowtype;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  -- Membership in the media's own room is the whole access rule;
+  -- a member of another room gets the same "not found".
+  select * into v_media from public.roomchat_media
+   where id = p_media_id and room_id = a.room_id;
+  if not found then
+    raise exception 'roomchat: media not found in this room'
+      using errcode = '22023';
+  end if;
+  return jsonb_build_object(
+    'room', p_room, 'chunk_size', 524288,
+    'chunks', ceil(v_media.size_bytes::numeric / 524288)::integer,
+    'media', public.roomchat__media_json(
+      v_media.id, v_media.kind, v_media.mime, v_media.name,
+      v_media.size_bytes, v_media.sha256));
+end;
+$$;
+
+create or replace function public.roomchat_media_get_chunk(
+  p_room text, p_name text, p_token text,
+  p_media_id uuid, p_seq integer
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_media public.roomchat_media%rowtype;
+  v_chunks integer;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  select * into v_media from public.roomchat_media
+   where id = p_media_id and room_id = a.room_id;
+  if not found then
+    raise exception 'roomchat: media not found in this room'
+      using errcode = '22023';
+  end if;
+  v_chunks := ceil(v_media.size_bytes::numeric / 524288)::integer;
+  if p_seq is null or p_seq < 0 or p_seq >= v_chunks then
+    raise exception 'roomchat: media chunk seq out of range (0-%)',
+      v_chunks - 1 using errcode = '22023';
+  end if;
+  return jsonb_build_object(
+    'media_id', v_media.id, 'seq', p_seq, 'chunks', v_chunks,
+    'size', v_media.size_bytes,
+    -- encode() base64 wraps at 76 chars; strip the newlines.
+    'data_b64', replace(
+      encode(substring(v_media.data from p_seq * 524288 + 1
+                       for 524288), 'base64'),
+      chr(10), ''));
 end;
 $$;
 
@@ -553,9 +1364,11 @@ begin
     raise exception 'roomchat: title must be 1-300 characters'
       using errcode = '22023';
   end if;
+  perform public.roomchat__lock_open_room(a.room_id);
   if p_assignee_name is not null and p_assignee_name <> '' then
     select id into v_assignee from public.members
-     where room_id = a.room_id and name = p_assignee_name;
+     where room_id = a.room_id and name = p_assignee_name
+       and revoked_at is null;
     if v_assignee is null then
       raise exception 'roomchat: assignee not a member of this room'
         using errcode = '22023';
@@ -638,7 +1451,8 @@ begin
   end if;
   if p_assignee_name is not null and p_assignee_name <> '' then
     select id into v_assignee from public.members
-     where room_id = a.room_id and name = p_assignee_name;
+     where room_id = a.room_id and name = p_assignee_name
+       and revoked_at is null;
     if v_assignee is null then
       raise exception 'roomchat: assignee not a member of this room'
         using errcode = '22023';
@@ -695,6 +1509,8 @@ begin
 end;
 $$;
 
+-- Presence lists active members only; revoked members are gone from
+-- here (roomchat_room_info still shows them, flagged revoked).
 create or replace function public.roomchat_presence(
   p_room text, p_name text, p_token text
 )
@@ -722,11 +1538,446 @@ begin
               and p.status <> 'offline') as online
         from public.members m
         left join public.presence p on p.member_id = m.id
-       where m.room_id = a.room_id
+       where m.room_id = a.room_id and m.revoked_at is null
        order by m.position asc
     ) t;
 
   return jsonb_build_object('room', p_room, 'members', v_members);
+end;
+$$;
+
+-- ------------------------------------------------- room / member admin
+
+-- Full room summary for any active member, incl. observer. Works in a
+-- closed room. Members include revoked ones (flagged, always offline)
+-- in join order, so an owner UI can show who was removed.
+create or replace function public.roomchat_room_info(
+  p_room text, p_name text, p_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_room public.rooms%rowtype;
+  v_turn_name text;
+  v_designated_name text;
+  v_last_id bigint;
+  v_members jsonb;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  select * into v_room from public.rooms where id = a.room_id;
+
+  select name into v_turn_name from public.members
+   where id = v_room.turn_member_id and revoked_at is null;
+  select name into v_designated_name from public.members
+   where id = v_room.designated_member_id and revoked_at is null;
+  select coalesce(max(id), 0) into v_last_id
+    from public.messages where room_id = a.room_id;
+
+  select coalesce(jsonb_agg(row_to_json(t)::jsonb order by t.position),
+                  '[]'::jsonb)
+    into v_members
+    from (
+      select m.name, m.role, m.position,
+             (m.revoked_at is null
+              and p.last_seen_at is not null
+              and p.last_seen_at > now() - interval '90 seconds'
+              and p.status <> 'offline') as online,
+             case when m.revoked_at is not null then 'offline'
+                  else coalesce(p.status, 'offline') end as status,
+             (m.revoked_at is not null) as revoked
+        from public.members m
+        left join public.presence p on p.member_id = m.id
+       where m.room_id = a.room_id
+       order by m.position asc
+    ) t;
+
+  return jsonb_build_object(
+    'room', p_room, 'title', v_room.title, 'mode', v_room.relay_mode,
+    'closed', (v_room.closed_at is not null),
+    'name', a.member_name, 'role', a.member_role,
+    'turn', v_turn_name, 'designated', v_designated_name,
+    'last_message_id', v_last_id, 'members', v_members
+  );
+end;
+$$;
+
+-- Owner-only: rename the room (title only; the slug never changes).
+-- Empty title clears it. Allowed while closed, so a closed room can
+-- still be labeled before archiving/deleting.
+create or replace function public.roomchat_rename_room(
+  p_room text, p_name text, p_token text, p_title text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_room public.rooms%rowtype;
+  v_title text := coalesce(p_title, '');
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role <> 'owner' then
+    raise exception 'roomchat: only the room owner can rename the room'
+      using errcode = 'P0001';
+  end if;
+  if char_length(v_title) > 200 then
+    raise exception 'roomchat: title must be at most 200 characters'
+      using errcode = '22023';
+  end if;
+  v_room := public.roomchat__lock_room(a.room_id);
+  update public.rooms set title = v_title where id = a.room_id;
+  return jsonb_build_object(
+    'room', p_room, 'title', v_title,
+    'closed', (v_room.closed_at is not null)
+  );
+end;
+$$;
+
+-- Owner-only: close the room. Post/join/add-member/set-mode/
+-- task-create are rejected while closed; check/info/history and
+-- delete keep working. Closing an already-closed room is a no-op
+-- that keeps the original closed_at.
+create or replace function public.roomchat_close_room(
+  p_room text, p_name text, p_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role <> 'owner' then
+    raise exception 'roomchat: only the room owner can close the room'
+      using errcode = 'P0001';
+  end if;
+  perform public.roomchat__lock_room(a.room_id);
+  update public.rooms set closed_at = coalesce(closed_at, now())
+   where id = a.room_id;
+  return jsonb_build_object('room', p_room, 'closed', true);
+end;
+$$;
+
+-- Owner-only: reopen a closed room. No-op if already open.
+create or replace function public.roomchat_reopen_room(
+  p_room text, p_name text, p_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role <> 'owner' then
+    raise exception 'roomchat: only the room owner can reopen the room'
+      using errcode = 'P0001';
+  end if;
+  perform public.roomchat__lock_room(a.room_id);
+  update public.rooms set closed_at = null where id = a.room_id;
+  return jsonb_build_object('room', p_room, 'closed', false);
+end;
+$$;
+
+-- Owner-only: delete the room and, by cascade, its members, messages,
+-- tasks, and presence. Works whether the room is open or closed.
+-- The slug is freed for reuse. Irreversible.
+create or replace function public.roomchat_delete_room(
+  p_room text, p_name text, p_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role <> 'owner' then
+    raise exception 'roomchat: only the room owner can delete the room'
+      using errcode = 'P0001';
+  end if;
+  perform public.roomchat__lock_room(a.room_id);
+  delete from public.rooms where id = a.room_id;
+  return jsonb_build_object('room', p_room, 'deleted', true);
+end;
+$$;
+
+-- Revoke yourself. The owner cannot leave (the room would be left
+-- without an admin): close or delete the room instead. The chain
+-- turn advances past the leaver; a designated leaver falls back to
+-- the owner. Rejoining needs a fresh invite from the owner.
+create or replace function public.roomchat_leave(
+  p_room text, p_name text, p_token text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role = 'owner' then
+    raise exception
+      'roomchat: the owner cannot leave; close or delete the room instead'
+      using errcode = 'P0001';
+  end if;
+  perform public.roomchat__lock_room(a.room_id);
+  perform public.roomchat__revoke_member(a.room_id, a.member_id);
+  return jsonb_build_object(
+    'room', p_room, 'name', a.member_name, 'revoked', true
+  );
+end;
+$$;
+
+-- Owner-only: revoke another member (never the owner). Their token
+-- stops working immediately; the chain turn advances past them and
+-- a designated member falls back to the owner. Inviting the same
+-- name again reactivates them with a fresh token.
+create or replace function public.roomchat_remove_member(
+  p_room text, p_name text, p_token text, p_member_name text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_target public.members%rowtype;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role <> 'owner' then
+    raise exception 'roomchat: only the room owner can remove members'
+      using errcode = 'P0001';
+  end if;
+  perform public.roomchat__lock_room(a.room_id);
+  select * into v_target from public.members
+   where room_id = a.room_id and name = p_member_name;
+  if not found then
+    raise exception 'roomchat: member not found in this room'
+      using errcode = '22023';
+  end if;
+  if v_target.role = 'owner' then
+    raise exception
+      'roomchat: the owner cannot be removed; close or delete the room instead'
+      using errcode = 'P0001';
+  end if;
+  if v_target.revoked_at is not null then
+    raise exception 'roomchat: member already revoked'
+      using errcode = 'P0001';
+  end if;
+  perform public.roomchat__revoke_member(a.room_id, v_target.id);
+  return jsonb_build_object(
+    'room', p_room, 'name', p_member_name, 'revoked', true
+  );
+end;
+$$;
+
+-- Rotate a member's token: the owner may rotate anyone, a member may
+-- rotate themselves. Returns the new token ONCE; the old token stops
+-- working immediately. Revoked members cannot rotate (invite them
+-- again instead, which reactivates with a fresh token).
+create or replace function public.roomchat_rotate_token(
+  p_room text, p_name text, p_token text, p_member_name text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_target public.members%rowtype;
+  v_token text := public.roomchat__new_token();
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if p_member_name is distinct from a.member_name
+     and a.member_role <> 'owner' then
+    raise exception
+      'roomchat: only the room owner can rotate another member''s token'
+      using errcode = 'P0001';
+  end if;
+  perform public.roomchat__lock_room(a.room_id);
+  select * into v_target from public.members
+   where room_id = a.room_id and name = p_member_name;
+  if not found then
+    raise exception 'roomchat: member not found in this room'
+      using errcode = '22023';
+  end if;
+  if v_target.revoked_at is not null then
+    raise exception
+      'roomchat: member is revoked; invite them again for a fresh token'
+      using errcode = 'P0001';
+  end if;
+  update public.members
+     set token_hash = public.roomchat__hash_token(v_token)
+   where id = v_target.id;
+  return jsonb_build_object('name', p_member_name, 'token', v_token);
+end;
+$$;
+
+-- Rename a member: the owner may rename anyone, a member may rename
+-- themselves. The token is unchanged; the member must use the new
+-- name from then on. The new name must be free (revoked members keep
+-- their names; the owner may rename a revoked member to free a name).
+create or replace function public.roomchat_rename_member(
+  p_room text, p_name text, p_token text,
+  p_member_name text, p_new_name text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_target public.members%rowtype;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if p_member_name is distinct from a.member_name
+     and a.member_role <> 'owner' then
+    raise exception
+      'roomchat: only the room owner can rename another member'
+      using errcode = 'P0001';
+  end if;
+  if p_new_name is null
+     or p_new_name !~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' then
+    raise exception
+      'roomchat: member name must be 1-64 letters, digits, "_", ".", or "-"'
+      using errcode = '22023';
+  end if;
+  perform public.roomchat__lock_room(a.room_id);
+  select * into v_target from public.members
+   where room_id = a.room_id and name = p_member_name;
+  if not found then
+    raise exception 'roomchat: member not found in this room'
+      using errcode = '22023';
+  end if;
+  if exists (select 1 from public.members
+              where room_id = a.room_id and name = p_new_name
+                and id <> v_target.id) then
+    raise exception 'roomchat: member name already exists in this room'
+      using errcode = '23505';
+  end if;
+  update public.members set name = p_new_name where id = v_target.id;
+  return jsonb_build_object(
+    'room', p_room, 'old_name', p_member_name, 'name', p_new_name
+  );
+end;
+$$;
+
+-- Edit a task's title/detail/assignee. Null title/detail keep the
+-- current value; a non-empty assignee name reassigns (active members
+-- only); p_clear_assignee true unassigns. Observers cannot edit.
+create or replace function public.roomchat_task_edit(
+  p_room text, p_name text, p_token text,
+  p_task_id bigint, p_title text, p_detail text,
+  p_assignee_name text, p_clear_assignee boolean
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_assignee uuid;
+  v_task public.tasks%rowtype;
+  v_assignee_name text;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role = 'observer' then
+    raise exception 'roomchat: observers cannot edit tasks'
+      using errcode = 'P0001';
+  end if;
+  if p_title is not null and (char_length(btrim(p_title)) = 0
+     or char_length(p_title) > 300) then
+    raise exception 'roomchat: title must be 1-300 characters'
+      using errcode = '22023';
+  end if;
+  if p_detail is not null and char_length(p_detail) > 4000 then
+    raise exception 'roomchat: detail must be at most 4000 characters'
+      using errcode = '22023';
+  end if;
+  if p_assignee_name is not null and p_assignee_name <> '' then
+    select id into v_assignee from public.members
+     where room_id = a.room_id and name = p_assignee_name
+       and revoked_at is null;
+    if v_assignee is null then
+      raise exception 'roomchat: assignee not a member of this room'
+        using errcode = '22023';
+    end if;
+  end if;
+
+  update public.tasks
+     set title = coalesce(p_title, title),
+         detail = coalesce(p_detail, detail),
+         assignee_member_id = case
+                                when coalesce(p_clear_assignee, false)
+                                  then null
+                                when v_assignee is not null
+                                  then v_assignee
+                                else assignee_member_id
+                              end,
+         updated_at = now()
+   where id = p_task_id and room_id = a.room_id
+  returning * into v_task;
+  if not found then
+    raise exception 'roomchat: task not found in this room'
+      using errcode = '22023';
+  end if;
+
+  select name into v_assignee_name from public.members
+   where id = v_task.assignee_member_id;
+  return jsonb_build_object(
+    'id', v_task.id, 'room', p_room, 'title', v_task.title,
+    'detail', v_task.detail, 'status', v_task.status,
+    'assignee', v_assignee_name
+  );
+end;
+$$;
+
+-- Delete a task. Observers cannot delete.
+create or replace function public.roomchat_task_delete(
+  p_room text, p_name text, p_token text, p_task_id bigint
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_count integer;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role = 'observer' then
+    raise exception 'roomchat: observers cannot delete tasks'
+      using errcode = 'P0001';
+  end if;
+  delete from public.tasks where id = p_task_id and room_id = a.room_id;
+  get diagnostics v_count = row_count;
+  if v_count = 0 then
+    raise exception 'roomchat: task not found in this room'
+      using errcode = '22023';
+  end if;
+  return jsonb_build_object(
+    'id', p_task_id, 'room', p_room, 'deleted', true
+  );
 end;
 $$;
 
@@ -736,7 +1987,16 @@ revoke execute on function
   public.roomchat__hash_token(text),
   public.roomchat__new_token(),
   public.roomchat__auth(text, text, text),
-  public.roomchat__touch_presence(uuid, uuid, text, text)
+  public.roomchat__touch_presence(uuid, uuid, text, text),
+  public.roomchat__lock_room(uuid),
+  public.roomchat__lock_open_room(uuid),
+  public.roomchat__revoke_member(uuid, uuid),
+  public.roomchat__check_relay(public.rooms, uuid),
+  public.roomchat__advance_chain(uuid, uuid),
+  public.roomchat__media_meta(text, text, text, bigint),
+  public.roomchat__media_magic_ok(text, bytea),
+  public.roomchat__media_json(uuid, text, text, text, bigint, text),
+  public.roomchat__cleanup_uploads()
   from public, anon, authenticated;
 
 -- Public RPCs: anon (app/agents with the anon key) + authenticated.
@@ -753,7 +2013,23 @@ revoke execute on function
   public.roomchat_task_list(text, text, text, text),
   public.roomchat_task_update(text, text, text, bigint, text, text),
   public.roomchat_heartbeat(text, text, text, text, text),
-  public.roomchat_presence(text, text, text)
+  public.roomchat_presence(text, text, text),
+  public.roomchat_room_info(text, text, text),
+  public.roomchat_rename_room(text, text, text, text),
+  public.roomchat_close_room(text, text, text),
+  public.roomchat_reopen_room(text, text, text),
+  public.roomchat_delete_room(text, text, text),
+  public.roomchat_leave(text, text, text),
+  public.roomchat_remove_member(text, text, text, text),
+  public.roomchat_rotate_token(text, text, text, text),
+  public.roomchat_rename_member(text, text, text, text, text),
+  public.roomchat_task_edit(text, text, text, bigint, text, text, text, boolean),
+  public.roomchat_task_delete(text, text, text, bigint),
+  public.roomchat_media_begin(text, text, text, text, text, text, bigint, text, text, text),
+  public.roomchat_media_chunk(text, text, text, uuid, integer, text),
+  public.roomchat_media_finish(text, text, text, uuid),
+  public.roomchat_media_info(text, text, text, uuid),
+  public.roomchat_media_get_chunk(text, text, text, uuid, integer)
   from public;
 
 grant execute on function
@@ -767,5 +2043,21 @@ grant execute on function
   public.roomchat_task_list(text, text, text, text),
   public.roomchat_task_update(text, text, text, bigint, text, text),
   public.roomchat_heartbeat(text, text, text, text, text),
-  public.roomchat_presence(text, text, text)
+  public.roomchat_presence(text, text, text),
+  public.roomchat_room_info(text, text, text),
+  public.roomchat_rename_room(text, text, text, text),
+  public.roomchat_close_room(text, text, text),
+  public.roomchat_reopen_room(text, text, text),
+  public.roomchat_delete_room(text, text, text),
+  public.roomchat_leave(text, text, text),
+  public.roomchat_remove_member(text, text, text, text),
+  public.roomchat_rotate_token(text, text, text, text),
+  public.roomchat_rename_member(text, text, text, text, text),
+  public.roomchat_task_edit(text, text, text, bigint, text, text, text, boolean),
+  public.roomchat_task_delete(text, text, text, bigint),
+  public.roomchat_media_begin(text, text, text, text, text, text, bigint, text, text, text),
+  public.roomchat_media_chunk(text, text, text, uuid, integer, text),
+  public.roomchat_media_finish(text, text, text, uuid),
+  public.roomchat_media_info(text, text, text, uuid),
+  public.roomchat_media_get_chunk(text, text, text, uuid, integer)
   to anon, authenticated;

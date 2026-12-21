@@ -25,6 +25,37 @@ interface Account {
   agent_status?: unknown;
   /** Unix seconds when the current agent status began. */
   statusSince?: number | null;
+  /** Auto-approve settings for this account (off by default). */
+  autoApprove?: AutoApproveConfig;
+}
+
+interface AutoApproveConfig {
+  enabled: boolean;
+  warned: boolean;
+  trustedSites: string[];
+  trustedCategories: string[];
+  trustedChats: string[];
+}
+
+interface PendingAutoApproveCard {
+  accountId: string;
+  fingerprint: string;
+  site: string;
+  category: string | null;
+  chat: string;
+  summary: string;
+  checkout: boolean;
+  firstSeen: number;
+}
+
+interface AutoApproveLogEntry {
+  ts: number;
+  accountId: string;
+  site: string;
+  category: string | null;
+  chat: string;
+  summary: string;
+  matchedBy: string;
 }
 
 interface AltProfileMeta {
@@ -147,6 +178,10 @@ interface Snapshot {
   activity?: unknown;
   activityLog?: unknown;
   activity_log?: unknown;
+  /** Auto-approve cards waiting for a trust decision. */
+  pendingAutoApprove?: PendingAutoApproveCard[];
+  /** Auto-approve click log, oldest first. */
+  autoApproveLog?: AutoApproveLogEntry[];
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -389,6 +424,97 @@ function decisionAccounts(snap: Snapshot): Array<{ account: Account; info: Agent
     );
   });
   return out;
+}
+
+// ------------------------------------------------- auto-approve
+// Per-account, off by default. The backend decides trust and
+// clicks; the shell only shows pending cards, trust lists, and
+// the click log. Checkout/payment cards are never auto-clicked.
+
+function autoApproveOf(account: Account): AutoApproveConfig {
+  return (
+    account.autoApprove ?? {
+      enabled: false,
+      warned: false,
+      trustedSites: [],
+      trustedCategories: [],
+      trustedChats: [],
+    }
+  );
+}
+
+function categoryLabel(category: string | null | undefined): string {
+  switch (category) {
+    case "open-site": return t("catOpenSite");
+    case "send-email": return t("catSendEmail");
+    case "send-message": return t("catSendMessage");
+    case "post": return t("catPost");
+    case "download": return t("catDownload");
+    case "upload": return t("catUpload");
+    case "connector": return t("catConnector");
+    case "device": return t("catDevice");
+    default: return category ?? "";
+  }
+}
+
+function pendingCards(snap: Snapshot): PendingAutoApproveCard[] {
+  return snap.pendingAutoApprove ?? [];
+}
+
+/** Badge count: pending auto-approve cards plus decision
+ *  accounts not already represented by a pending card. */
+function decisionBadgeCount(snap: Snapshot): number {
+  const pending = pendingCards(snap);
+  const covered = new Set(pending.map((card) => card.accountId));
+  const rest = decisionAccounts(snap).filter(
+    (d) => !covered.has(d.account.id),
+  ).length;
+  return pending.length + rest;
+}
+
+async function setAutoApprove(account: Account, enabled: boolean) {
+  const config = autoApproveOf(account);
+  if (enabled && !config.warned) {
+    // First enable: honest warning before anything can click.
+    showModal({
+      title: t("autoApproveWarningTitle", { name: account.name }),
+      bodyHtml: t("autoApproveWarningBody")
+        .split("\n\n")
+        .map((para) => `<p>${escapeHtml(para)}</p>`)
+        .join(""),
+      okLabel: t("autoApproveWarningConfirm"),
+      cancelLabel: t("cancel"),
+      onOk: async () => {
+        await invoke("set_auto_approve", {
+          accountId: account.id,
+          enabled: true,
+          acknowledgeWarning: true,
+        });
+        toast(t("autoApproveEnabled", { name: account.name }));
+      },
+    });
+    return;
+  }
+  await invoke("set_auto_approve", {
+    accountId: account.id,
+    enabled,
+    acknowledgeWarning: false,
+  });
+  toast(
+    enabled
+      ? t("autoApproveEnabled", { name: account.name })
+      : t("autoApproveDisabled", { name: account.name }),
+  );
+}
+
+async function trustAutoApprove(
+  accountId: string,
+  kind: string,
+  value: string,
+  label: string,
+) {
+  await invoke("trust_auto_approve", { accountId, kind, value });
+  toast(t("trustSaved", { value: label }));
 }
 
 // Activity log: small local ring buffer (names + event kinds only,
@@ -2057,14 +2183,14 @@ function renderAccountHub(snap: Snapshot) {
     renderAccountWindow();
   }
 
-  // Decision inbox bell.
-  const decisions = decisionAccounts(snap);
+  // Decision inbox bell (pending auto-approve cards included).
+  const decisionCount = decisionBadgeCount(snap);
   const badge = $("bell-badge");
-  badge.textContent = String(decisions.length);
-  badge.classList.toggle("hidden", decisions.length === 0);
+  badge.textContent = String(decisionCount);
+  badge.classList.toggle("hidden", decisionCount === 0);
   const bellLabel =
-    decisions.length > 0
-      ? t("decisionBellCount", { n: decisions.length })
+    decisionCount > 0
+      ? t("decisionBellCount", { n: decisionCount })
       : t("decisionInbox");
   $("decision-bell").setAttribute("aria-label", bellLabel);
   $("decision-bell").title = bellLabel;
@@ -2344,16 +2470,95 @@ let lastInboxSig = "";
 function renderInbox() {
   const snap = snapshot;
   if (!snap) return;
-  const decisions = decisionAccounts(snap);
+  const pending = pendingCards(snap);
+  const covered = new Set(pending.map((card) => card.accountId));
+  const decisions = decisionAccounts(snap).filter(
+    (d) => !covered.has(d.account.id),
+  );
   const sig = JSON.stringify([
     uiLanguage(),
+    pending.map((c) => [
+      c.accountId, c.fingerprint, c.site, c.category, c.chat,
+      c.summary, c.checkout,
+    ]),
     decisions.map((d) => [d.account.id, d.account.name, d.info.kind, d.info.since]),
+    snap.accounts.map((a) => [a.id, a.name]),
   ]);
   if (sig === lastInboxSig) return;
   lastInboxSig = sig;
-  $("inbox-empty").classList.toggle("hidden", decisions.length > 0);
+  $("inbox-empty").classList.toggle(
+    "hidden",
+    pending.length + decisions.length > 0,
+  );
   const list = $("inbox-list");
   list.innerHTML = "";
+  // Auto-approve cards that were not clicked: unknown trust or a
+  // money card. Trust buttons save one entry and matching cards
+  // proceed from then on; money cards get no trust buttons.
+  for (const card of pending) {
+    const account = snap.accounts.find((a) => a.id === card.accountId);
+    if (!account) continue;
+    const item = document.createElement("div");
+    item.className = "inbox-card";
+    const meta = [
+      card.site,
+      card.category ? categoryLabel(card.category) : "",
+      card.chat,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    item.innerHTML = `
+      <div class="inbox-card-head">
+        <span class="avatar" style="background:${avatarColor(account)}">${escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A")}</span>
+        <span class="account-main">
+          <span class="account-name">${escapeHtml(t("pendingCardTitle", { name: account.name }))}</span>
+          <span class="account-sub">${escapeHtml(meta)}</span>
+        </span>
+      </div>
+      <p class="inbox-card-summary">${escapeHtml(card.summary)}</p>
+      <p class="note inbox-card-note">${escapeHtml(card.checkout ? t("pendingCardCheckout") : t("pendingCardUnknown"))}</p>
+      <div class="inbox-card-actions"></div>`;
+    const actions = item.querySelector(".inbox-card-actions") as HTMLElement;
+    const addAction = (label: string, handler: () => void, primary = false) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = primary ? "btn btn-primary" : "btn btn-secondary";
+      button.textContent = label;
+      button.addEventListener("click", handler);
+      actions.appendChild(button);
+    };
+    if (!card.checkout) {
+      if (card.site) {
+        addAction(t("trustThisSite"), () =>
+          void trustAutoApprove(card.accountId, "site", card.site, card.site),
+        );
+      }
+      if (card.category) {
+        addAction(t("trustThisCategory"), () =>
+          void trustAutoApprove(
+            card.accountId,
+            "category",
+            card.category as string,
+            categoryLabel(card.category),
+          ),
+        );
+      }
+      if (card.chat) {
+        addAction(t("trustThisChat"), () =>
+          void trustAutoApprove(card.accountId, "chat", card.chat, card.chat),
+        );
+      }
+    }
+    addAction(
+      t("openAccount"),
+      () => {
+        closeInbox();
+        jumpToAccount(account.id);
+      },
+      true,
+    );
+    list.appendChild(item);
+  }
   for (const { account, info } of decisions) {
     const button = document.createElement("button");
     button.type = "button";
@@ -2422,6 +2627,56 @@ function closeAccountSheet() {
   sheetReturnFocus = null;
 }
 
+function trustGroupHtml(
+  kind: string,
+  label: string,
+  values: string[],
+): string {
+  const rows = values.length
+    ? values
+        .map((value) => {
+          const shown = kind === "category" ? categoryLabel(value) : value;
+          return `<div class="sheet-row trust-row">
+            <span class="sheet-row-value trust-value">${escapeHtml(shown)}</span>
+            <button type="button" class="trust-remove" data-untrust-kind="${escapeHtml(kind)}" data-untrust-value="${escapeHtml(value)}" aria-label="${escapeHtml(t("trustRemove", { value: shown }))}" title="${escapeHtml(t("trustRemove", { value: shown }))}">×</button>
+          </div>`;
+        })
+        .join("")
+    : `<div class="sheet-row"><span class="sheet-row-value">${escapeHtml(t("trustEmpty"))}</span></div>`;
+  return `<div class="sheet-row trust-head"><span class="sheet-row-label">${escapeHtml(label)}</span></div>${rows}`;
+}
+
+function approveLogHtml(entries: AutoApproveLogEntry[]): string {
+  if (!entries.length) {
+    return `<p class="note sheet-approve-note">${escapeHtml(t("autoApproveLogEmpty"))}</p>`;
+  }
+  // Newest first, latest 20 in the sheet; the stored log is capped.
+  return [...entries]
+    .reverse()
+    .slice(0, 20)
+    .map((entry) => {
+      const time = new Date(entry.ts * 1000).toLocaleString(undefined, {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      const matched =
+        entry.matchedBy === "site"
+          ? t("matchedSite", { value: entry.site })
+          : entry.matchedBy === "category"
+            ? t("matchedCategory", { value: categoryLabel(entry.category) })
+            : t("matchedChat");
+      const line = t("autoApproveLogLine", {
+        time,
+        matched,
+        summary: entry.summary,
+      });
+      return `<p class="sheet-log-line">${escapeHtml(line)}</p>`;
+    })
+    .join("");
+}
+
 function renderAccountSheet() {
   const snap = snapshot;
   if (!snap || sheetAccountId === null) return;
@@ -2432,10 +2687,18 @@ function renderAccountSheet() {
   }
   const info = agentStatusFor(snap, account);
   const pinned = isPinned(account);
+  const approve = autoApproveOf(account);
+  const approveLog = (snap.autoApproveLog ?? []).filter(
+    (entry) => entry.accountId === account.id,
+  );
   const sig = JSON.stringify([
     uiLanguage(), account.id, account.name, account.sleeping,
     account.sessionStatus, account.lastActiveAt, account.email,
     pinned, info?.kind ?? "",
+    approve.enabled, approve.warned,
+    approve.trustedSites, approve.trustedCategories, approve.trustedChats,
+    approveLog.length,
+    approveLog.length ? approveLog[approveLog.length - 1].ts : 0,
   ]);
   if (sig === lastSheetSig) return;
   lastSheetSig = sig;
@@ -2475,6 +2738,19 @@ function renderAccountSheet() {
       ${actionRow("sleep", account.sleeping ? t("wakeAccount") : t("sleepAccount"))}
     </div>
     <div class="sheet-group">
+      ${detailRow(t("autoApprove"), approve.enabled ? t("autoApproveOn") : t("autoApproveOff"))}
+      <p class="note sheet-approve-note">${escapeHtml(t("autoApproveNote"))}</p>
+      ${actionRow("auto-approve", approve.enabled ? t("autoApproveTurnOff") : t("autoApproveTurnOn"), approve.enabled ? "" : "sheet-action-primary")}
+      ${trustGroupHtml("site", t("trustedSites"), approve.trustedSites)}
+      ${trustGroupHtml("category", t("trustedCategories"), approve.trustedCategories)}
+      ${trustGroupHtml("chat", t("trustedChats"), approve.trustedChats)}
+    </div>
+    <div class="sheet-group">
+      ${detailRow(t("autoApproveLog"), String(approveLog.length))}
+      ${approveLogHtml(approveLog)}
+      ${approveLog.length ? actionRow("auto-approve-log-clear", t("autoApproveLogClear")) : ""}
+    </div>
+    <div class="sheet-group">
       ${actionRow("email", t("accountEmail"))}
       ${actionRow("cookie", t("cookieButton"))}
       ${actionRow("rename", t("rename"))}
@@ -2495,6 +2771,27 @@ function renderAccountSheet() {
   });
   on("pin", () => void setPinned(fresh(), !isPinned(fresh())));
   on("sleep", () => void toggleAccountSleeping(fresh()));
+  on("auto-approve", () => {
+    const target = fresh();
+    void setAutoApprove(target, !autoApproveOf(target).enabled);
+  });
+  on("auto-approve-log-clear", () => {
+    void (async () => {
+      await invoke("clear_auto_approve_log", { accountId: account.id });
+      toast(t("autoApproveLogCleared"));
+    })();
+  });
+  $("sheet-body")
+    .querySelectorAll<HTMLButtonElement>("[data-untrust-kind]")
+    .forEach((button) => {
+      button.addEventListener("click", () => {
+        void invoke("untrust_auto_approve", {
+          accountId: account.id,
+          kind: button.dataset.untrustKind,
+          value: button.dataset.untrustValue,
+        });
+      });
+    });
   on("email", () => {
     const target = fresh();
     closeAccountSheet();

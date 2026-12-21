@@ -22,6 +22,7 @@
 //! `*.corrupt-<timestamp>` and the app starts from defaults instead of
 //! crashing.
 
+use crate::autoapprove::{AutoApproveConfig, LogEntry as AutoApproveLogEntry};
 use crate::isolation::IsolationSettings;
 use crate::media::MediaPermission;
 use crate::route::RoutePref;
@@ -66,6 +67,11 @@ pub struct Account {
     /// Absent in older state files: unpinned.
     #[serde(default)]
     pub pinned: bool,
+    /// Auto-approve for muse.ai approval cards. Off by default
+    /// for every account; absent in older state files = off with
+    /// empty trust lists (see `autoapprove.rs`).
+    #[serde(default)]
+    pub auto_approve: AutoApproveConfig,
 }
 
 /// Metadata for an optional alternative-route profile (VLESS/VMess
@@ -204,6 +210,11 @@ pub struct State {
     /// e-mails, file names/paths, hosts, IPs, or chat content.
     #[serde(default)]
     pub activity: Vec<ActivityEntry>,
+    /// Auto-approve click log, oldest first, capped. Unlike the
+    /// activity log this one carries the card summary the user
+    /// asked to be able to review; it never leaves the device.
+    #[serde(default)]
+    pub auto_approve_log: Vec<AutoApproveLogEntry>,
 }
 
 /// One activity-log entry. `ts` is unix seconds; `account_id` is
@@ -337,6 +348,7 @@ impl Default for State {
             notification_sound: true,
             sidebar_open: true,
             activity: Vec::new(),
+            auto_approve_log: Vec::new(),
         }
     }
 }
@@ -1197,6 +1209,7 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            auto_approve: AutoApproveConfig::default(),
         });
         state.route = RoutePref::Vpn;
         let text = serde_json::to_string(&state).unwrap();
@@ -1216,6 +1229,7 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            auto_approve: AutoApproveConfig::default(),
         }
     }
 

@@ -247,6 +247,61 @@ object EventNotifications {
         )
     }
 
+    /**
+     * Kartu auto-approve yang tidak diklik (tak dikenal atau kartu
+     * uang) menunggu pilihan percaya di panel keputusan. Ketuk
+     * hanya membuka akun itu; tidak ada persetujuan dari
+     * notifikasi.
+     */
+    fun notifyAutoApprovePending(
+        context: Context,
+        store: Store,
+        accountId: String,
+        accountName: String,
+        checkout: Boolean
+    ) {
+        if (!store.notifyAgentEvents) return
+        val id = indonesian(store)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_ACCOUNT_ID, accountId)
+        }
+        val notificationId = ID_AGENT_BASE +
+            (accountId.hashCode() and 0x3FF)
+        post(
+            context, store, notificationId,
+            channelBase = "agent_events",
+            channelName = if (id) "Status agent" else "Agent status",
+            title = if (id) {
+                "$accountName: kartu persetujuan menunggu"
+            } else {
+                "$accountName: approval card waiting"
+            },
+            body = when {
+                checkout && id ->
+                    "Kartu checkout/pembayaran tidak pernah " +
+                        "di-auto-klik. Buka akunnya dan putuskan " +
+                        "di sana."
+                checkout ->
+                    "Checkout/payment cards are never " +
+                        "auto-clicked. Open the account and " +
+                        "decide there."
+                id ->
+                    "Kartu ini belum dipercaya, jadi tidak " +
+                        "diklik. Buka kotak keputusan untuk " +
+                        "mempercayai situs/aksi/chat-nya."
+                else ->
+                    "This card is not trusted yet, so it was " +
+                        "not clicked. Open the decision inbox " +
+                        "to trust its site, action, or chat."
+            },
+            priority = NotificationCompat.PRIORITY_HIGH,
+            importance = NotificationManager.IMPORTANCE_HIGH,
+            contentIntent = intent
+        )
+    }
+
     private fun indonesian(store: Store): Boolean =
         resolveUiLanguage(store.uiLanguageRaw, null) == UiLanguage.INDONESIAN
 
