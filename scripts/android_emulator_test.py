@@ -296,8 +296,12 @@ def open_files():
 
 def projects_open(xml=None):
     xml = xml or dump_ui()
+    # Kolom cari yang terisi query tidak lagi menampilkan
+    # placeholder-nya, jadi judul + tombol + Project juga bukti.
     return (find(xml, contains="Cari project atau chat") is not None
-            or find(xml, contains="Search projects or chats") is not None)
+            or find(xml, contains="Search projects or chats") is not None
+            or (find(xml, contains="Project (") is not None
+                and find(xml, text="+ Project") is not None))
 
 
 def open_projects():
