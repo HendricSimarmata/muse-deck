@@ -1096,7 +1096,7 @@ def main():
     wait_for("yang baru langkah 1", contains="Langkah 1 dari 3",
              timeout=40)
     wait_for("yang baru: navigasi bawah",
-             contains="Yang baru: navigasi bawah 5 tab")
+             contains="Yang baru: navigasi bawah + tab Project")
     assert chat_open(), "yang baru langkah 1: harus di Chat"
     assert not hub_open(), "yang baru langkah 1: Akun tertutup"
     screenshot("whatsnew-step-1-nav")
