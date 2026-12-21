@@ -1142,12 +1142,12 @@ def main():
     assert find(xml, text="Ringkas") is None
     print("[ok] ultra-compact awet restart, tanpa toggle",
           flush=True)
-    # Lonceng = kotak keputusan: catatan persetujuan + kosong jujur.
+    # Lonceng = kotak keputusan: catatan auto-approve + kosong jujur.
     close_hub()
     node, _ = wait_for("lonceng kotak keputusan", text="\U0001f514")
     tap_node(node)
     wait_for("kotak keputusan: catatan persetujuan",
-             contains="Persetujuan hanya bisa diklik di halaman")
+             contains="kartu yang tidak di-auto-approve")
     wait_for("kotak keputusan: kosong jujur",
              contains="Tidak ada akun yang menunggu keputusan")
     assert hub_open(), "lonceng harus membuka hub kotak keputusan"
