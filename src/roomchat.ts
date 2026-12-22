@@ -307,18 +307,50 @@ export function buildChatExport(
   };
 }
 
+/** JSON inside an HTML comment: "--" would end the comment early
+ *  (a media name can contain it), so escape it as a JSON unicode
+ *  escape that JSON.parse restores exactly. */
+function commentJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/<!--/g, "\\u003c!--").replace(/--/g, "-\\u002d");
+}
+const oneLine = (s: string) => s.replace(/\s*\n\s*/g, " ").trim();
+
+/** Markdown export v2. The v1 shape ("**name** · time" + raw body)
+ *  was ambiguous: a body line that looked like a header split the
+ *  message, blank lines vanished, and a paperclip body line was
+ *  stolen as media. V2 keeps the readable header/body but wraps
+ *  each message in HTML-comment delimiters carrying exact metadata,
+ *  so the body round-trips verbatim. Body lines that could collide
+ *  with a delimiter get an invisible escape comment prefix. The
+ *  header marker is spelled so older builds reject v2 honestly
+ *  instead of mangling it through the v1 parser. */
 export function chatExportMarkdown(
   roomTitle: string, messages: RoomMessage[], exportedAt: string,
 ): string {
   const lines = [
-    `# ${roomTitle}`, "",
-    `<!-- muse-deck roomchat-export v1 · ${exportedAt} -->`, "",
+    `# ${oneLine(roomTitle)}`, "",
+    `<!-- muse-deck roomchat chat-export v2 ${
+      commentJson({ room: roomTitle, exported_at: exportedAt })} -->`, "",
   ];
   for (const m of messages) {
-    lines.push(`**${m.from}** · ${m.created_at || ""}`);
-    if (m.body) lines.push(m.body);
-    if (m.media) lines.push(`📎 ${m.media.name} (${formatBytes(m.media.size)})`);
+    const mediaLabel = m.media
+      ? `📎 ${oneLine(m.media.name)} (${formatBytes(m.media.size)})` : "";
+    lines.push(
+      `<!-- muse-deck-msg ${commentJson({
+        from: m.from, created_at: m.created_at || "",
+        mediaName: m.media?.name || "", mediaLabel })} -->`,
+      `**${oneLine(m.from)}** · ${oneLine(m.created_at || "")}`,
+    );
+    if (mediaLabel) lines.push(mediaLabel);
     lines.push("");
+    if (m.body) {
+      for (const line of m.body.split("\n")) {
+        lines.push(/^<!--\s*\/?muse-deck/.test(line)
+          ? `<!-- muse-deck-esc -->${line}` : line);
+      }
+    }
+    lines.push("<!-- /muse-deck-msg -->", "");
   }
   return lines.join("\n");
 }
@@ -327,57 +359,232 @@ export interface ChatImport {
   room: string;
   messages: Array<{ from: string; body: string; created_at: string;
                     mediaName: string }>;
+  /** Messages in the file; `messages` holds at most the load cap. */
+  total: number;
+  /** True when the file held more than the load cap — the preview
+   *  must say so instead of presenting the cap as the file count. */
+  truncated: boolean;
+}
+const CHAT_IMPORT_MAX = 10000;
+type ChatImportMessage = ChatImport["messages"][number];
+const finishImport = (room: string, all: ChatImportMessage[]): ChatImport => ({
+  room, messages: all.slice(0, CHAT_IMPORT_MAX),
+  total: all.length, truncated: all.length > CHAT_IMPORT_MAX,
+});
+const optString = (v: unknown): string | null =>
+  v === undefined ? "" : typeof v === "string" ? v : null;
+
+function parseChatImportJson(trimmed: string): ChatImport | null {
+  let data: unknown;
+  try { data = JSON.parse(trimmed); } catch { return null; }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const root = data as { app?: unknown; kind?: unknown; version?: unknown;
+    room?: unknown; messages?: unknown };
+  // Strict shape: only our export. A bare array / missing kind /
+  // future version is rejected, never coerced into a fake preview.
+  if (root.kind !== "roomchat-export") return null;
+  if (root.app !== undefined && root.app !== "muse-deck") return null;
+  if (root.version !== undefined && root.version !== 1) return null;
+  const room = optString(root.room);
+  if (room === null || !Array.isArray(root.messages)) return null;
+  const messages: ChatImportMessage[] = [];
+  for (const raw of root.messages) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const m = raw as { from?: unknown; body?: unknown;
+      created_at?: unknown; media?: unknown };
+    const body = optString(m.body);
+    const created = optString(m.created_at);
+    if (typeof m.from !== "string" || !m.from.trim() ||
+        body === null || created === null) return null;
+    let mediaName = "";
+    if (m.media !== undefined && m.media !== null) {
+      if (typeof m.media !== "object" || Array.isArray(m.media)) return null;
+      const name = (m.media as { name?: unknown }).name;
+      if (typeof name !== "string") return null;
+      mediaName = name;
+    }
+    messages.push({ from: m.from.trim(), body,
+      created_at: created, mediaName });
+  }
+  return finishImport(room, messages);
+}
+
+function parseChatImportMarkdown(lines: string[]): ChatImport | null {
+  // Header: optional "# title", then the export marker, before any
+  // other content. A marker merely mentioned in a foreign file's
+  // body must not validate it.
+  let room = "";
+  let version = 0;
+  let i = 0;
+  for (; i < lines.length && i < 20; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const v2 = /^<!-- muse-deck roomchat chat-export v(\d+)(?:\s+(.*))? -->$/
+      .exec(line);
+    const v1 = /^<!-- muse-deck roomchat-export v(\d+)(?:\s*·.*)? -->$/
+      .exec(line);
+    if (v2 || v1) {
+      version = Number((v2 || v1)![1]);
+      if (version !== (v2 ? 2 : 1)) return null; // unknown/future
+      if (v2?.[2]) {
+        try {
+          const meta = JSON.parse(v2[2]) as { room?: unknown };
+          if (typeof meta.room === "string") room = meta.room;
+        } catch { return null; }
+      }
+      i++;
+      break;
+    }
+    if (!room && /^#[ \t]/.test(lines[i])) {
+      room = lines[i].replace(/^#[ \t]*/, "").trim();
+      continue;
+    }
+    return null; // content before the marker: not our export
+  }
+  if (!version) return null;
+  const rest = lines.slice(i);
+  if (rest.every((l) => !l.trim())) return finishImport(room, []);
+
+  if (version === 2) {
+    const messages: ChatImportMessage[] = [];
+    let idx = 0;
+    while (idx < rest.length) {
+      if (!rest[idx].trim()) { idx++; continue; }
+      const head = /^\s{0,3}<!-- muse-deck-msg (.*) -->\s*$/.exec(rest[idx]);
+      if (!head) return null; // stray content between blocks
+      let meta: { from?: unknown; created_at?: unknown;
+        mediaName?: unknown; mediaLabel?: unknown };
+      try { meta = JSON.parse(head[1]); } catch { return null; }
+      const created = optString(meta.created_at);
+      const mediaName = optString(meta.mediaName);
+      const mediaLabel = optString(meta.mediaLabel);
+      if (typeof meta.from !== "string" || !meta.from.trim() ||
+          created === null || mediaName === null ||
+          mediaLabel === null) return null;
+      const block: string[] = [];
+      idx++;
+      while (idx < rest.length &&
+             !/^\s{0,3}<!-- \/muse-deck-msg -->\s*$/.test(rest[idx])) {
+        block.push(rest[idx++]);
+      }
+      if (idx >= rest.length) return null; // truncated file
+      idx++; // consume the end marker
+      // Skip the readable header lines; the metadata above is exact.
+      let pos = 0;
+      if (block[pos]?.startsWith("**")) pos++;
+      if (mediaLabel && block[pos] === mediaLabel) pos++;
+      if (block[pos] === "") pos++; // one blank separator
+      const body = block.slice(pos)
+        .map((l) => l.startsWith("<!-- muse-deck-esc -->")
+          ? l.slice("<!-- muse-deck-esc -->".length) : l)
+        .join("\n");
+      messages.push({ from: meta.from, body,
+        created_at: created, mediaName });
+    }
+    return messages.length ? finishImport(room, messages) : null;
+  }
+
+  // V1 legacy files: "**name** · time" blocks, raw body. Inherent
+  // ambiguity remains (a body header line with a date tail still
+  // splits), but require a date-shaped tail so ordinary bold-dot
+  // body lines stay body, keep blank lines, and only treat a
+  // trailing paperclip line as media.
+  const messages: ChatImportMessage[] = [];
+  let current: { from: string; created_at: string; lines: string[] } | null =
+    null;
+  const flush = () => {
+    if (!current) return;
+    const bodyLines = [...current.lines];
+    while (bodyLines.length && !bodyLines[0].trim()) bodyLines.shift();
+    while (bodyLines.length && !bodyLines[bodyLines.length - 1].trim()) {
+      bodyLines.pop();
+    }
+    let mediaName = "";
+    const media = bodyLines.length
+      ? /^📎\s+(.+)\s+\([^)]*\)$/.exec(bodyLines[bodyLines.length - 1])
+      : null;
+    if (media) {
+      mediaName = media[1].trim();
+      bodyLines.pop();
+      while (bodyLines.length && !bodyLines[bodyLines.length - 1].trim()) {
+        bodyLines.pop();
+      }
+    }
+    messages.push({ from: current.from, body: bodyLines.join("\n"),
+      created_at: current.created_at, mediaName });
+    current = null;
+  };
+  for (const line of rest) {
+    const head = /^\s{0,3}\*\*([^*]{1,64})\*\*[ \t]*·[ \t]*(.*)$/.exec(line);
+    const tail = head?.[2].trim() ?? "";
+    if (head && head[1].trim() &&
+        (tail === "" || /^\d{4}-\d{2}-\d{2}([T ].*)?$/.test(tail))) {
+      flush();
+      current = { from: head[1].trim(), created_at: tail, lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    } else if (line.trim()) {
+      return null; // content before the first message header
+    }
+  }
+  flush();
+  return messages.length ? finishImport(room, messages) : null;
 }
 
 /** Validate an imported chat file (our .json or .md export).
  *  Returns null for anything else — the caller shows one plain
- *  "not a chat export" message and imports nothing. Import is
- *  view-only: there is no bulk-post RPC, and silently re-posting
- *  history into a live room would wake every agent in it. */
+ *  "not a chat export" message and imports nothing. A valid but
+ *  empty export returns zero messages, distinct from invalid.
+ *  Import is view-only: there is no bulk-post RPC, and silently
+ *  re-posting history into a live room would wake every agent. */
 export function parseChatImport(text: string): ChatImport | null {
-  const trimmed = text.trim();
+  // Normalize BOM + CRLF/CR/unicode line breaks first: JS "." in
+  // the header regexes excludes \r, so a Windows-editor round-trip
+  // used to reject the whole file as "not an export".
+  const normalized = text.replace(/^\uFEFF/, "")
+    .replace(/\r\n?|\u2028|\u2029/g, "\n");
+  const trimmed = normalized.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    let data: unknown;
-    try { data = JSON.parse(trimmed); } catch { return null; }
-    const root = (Array.isArray(data) ? { messages: data } : data) as
-      { kind?: unknown; room?: unknown; messages?: unknown };
-    if (!Array.isArray(root.messages)) return null;
-    if (!Array.isArray(data) && root.kind !== undefined &&
-        root.kind !== "roomchat-export") return null;
-    const messages: ChatImport["messages"] = [];
-    for (const raw of root.messages.slice(0, 10000)) {
-      const m = raw as { from?: unknown; body?: unknown;
-        created_at?: unknown; media?: { name?: unknown } | null };
-      if (typeof m?.from !== "string" || !m.from) return null;
-      messages.push({
-        from: m.from,
-        body: typeof m.body === "string" ? m.body : "",
-        created_at: typeof m.created_at === "string" ? m.created_at : "",
-        mediaName: typeof m.media?.name === "string" ? m.media.name : "",
-      });
-    }
-    return { room: typeof root.room === "string" ? root.room : "", messages };
+    return parseChatImportJson(trimmed);
   }
-  // Markdown export: "# title" + "**name** · time" blocks.
-  if (!trimmed.includes("muse-deck roomchat-export")) return null;
-  const room = /^#\s+(.+)$/m.exec(trimmed)?.[1]?.trim() || "";
-  const messages: ChatImport["messages"] = [];
-  let current: ChatImport["messages"][number] | null = null;
-  for (const line of trimmed.split("\n")) {
-    const head = /^\*\*(.+?)\*\*\s*·\s*(.*)$/.exec(line);
-    if (head) {
-      current = { from: head[1], body: "", created_at: head[2], mediaName: "" };
-      messages.push(current);
-    } else if (current && line.startsWith("📎 ")) {
-      current.mediaName = line.replace(/^📎\s*/, "")
-        .replace(/\s*\([^)]*\)\s*$/, "");
-    } else if (current && line.trim()) {
-      current.body = current.body ? `${current.body}\n${line}` : line;
+  return parseChatImportMarkdown(normalized.split("\n"));
+}
+
+/** Copy text, returning whether it actually landed on the
+ *  clipboard. Every caller must branch on the boolean: claiming
+ *  "copied" after a failed copy sends the user to paste a stale
+ *  clipboard (possibly an old invite link) believing it is new.
+ *  Clipboard API first, textarea+execCommand fallback for webviews
+ *  without it; both failing is a plain false, never a throw. */
+export async function copyTextToClipboard(
+  text: string,
+  nav: { clipboard?: { writeText(t: string): Promise<void> } } = navigator,
+  doc: Document = document,
+): Promise<boolean> {
+  try {
+    if (nav.clipboard?.writeText) {
+      await nav.clipboard.writeText(text);
+      return true;
     }
-    if (messages.length > 10000) break;
+  } catch { /* fall through to the textarea path */ }
+  try {
+    const ta = doc.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    doc.body.appendChild(ta);
+    try {
+      ta.focus?.();
+      ta.select?.();
+      ta.setSelectionRange?.(0, text.length);
+      return doc.execCommand("copy");
+    } finally {
+      ta.remove();
+    }
+  } catch {
+    return false;
   }
-  return messages.length ? { room, messages } : null;
 }
 
 /** Invite as a downloadable file, so the secret token travels in
@@ -719,18 +926,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       return u.toString();
     } catch { return link; }
   }
-  async function copyText(text: string): Promise<boolean> {
-    try { await navigator.clipboard.writeText(text); return true; }
-    catch {
-      const ta = document.createElement("textarea");
-      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-      document.body.appendChild(ta); ta.select();
-      let ok = false;
-      try { ok = document.execCommand("copy"); } catch { ok = false; }
-      ta.remove();
-      return ok;
-    }
-  }
+  const copyText = (text: string): Promise<boolean> =>
+    copyTextToClipboard(text);
   /** Save text as a real named file (invite .txt/.env, chat
    *  export). Blob download navigation is not img-src, so the
    *  shell CSP allows it; the name+extension are exact. */
@@ -760,7 +957,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (adv) adv.open = true;
     inviteName = name;
     input("room-invite").value = link;
-    $("room-invite-title").textContent = t("roomLinkFor", { name });
+    // Neutral title: showing the link is not copying it. The
+    // copied/manual outcome is announced by the copy callers.
+    $("room-invite-title").textContent = t("roomLinkTitle", { name });
     // File download next to Copy: the token then travels inside
     // a file sent privately, not as chat text. Injected here so
     // index.html needs no new ids; rebuilt per show for i18n.
@@ -1461,10 +1660,10 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       persist();
       membersSig = "";
       showInvite(name, link);
-      await copyText(link);
-      toast(t("roomCopied"));
+      const copied = await copyText(link);
+      toast(t(copied ? "roomCopied" : "roomCopyFailed"));
       input("room-member-name").value = "";
-      status(t("roomLinkFor", { name }));
+      status(t(copied ? "roomLinkFor" : "roomLinkForManual", { name }));
       renderMembers();
       void poll(true);
     } catch (e) {
@@ -1482,8 +1681,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   $("room-copy").addEventListener("click", async () => {
     const link = input("room-invite").value.trim();
     if (!link) { status(t("roomNeedRoom")); return; }
-    await copyText(link);
-    toast(t("roomCopied"));
+    const copied = await copyText(link);
+    announce(t(copied ? "roomCopied" : "roomCopyFailed"));
   });
 
   $("room-member-list").addEventListener("click", async (ev) => {
@@ -1528,9 +1727,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         const link = entry.links[name];
         if (!link) { status(t("roomNoLinkStored")); return; }
         showInvite(name, link);
-        await copyText(link);
-        toast(t("roomCopied"));
-        status(t("roomLinkFor", { name }));
+        const copied = await copyText(link);
+        toast(t(copied ? "roomCopied" : "roomCopyFailed"));
+        status(t(copied ? "roomLinkFor" : "roomLinkForManual", { name }));
       } else if (action === "rotate") {
         const yes = await askModal({
           title: t("roomConfirmRotateTitle", { name }),
@@ -1548,9 +1747,10 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         if (name === entry.name) entry.token = token;
         persist();
         showInvite(name, link);
-        await copyText(link);
-        toast(t("roomCopied"));
-        status(t("roomRotateDone", { name }));
+        const copied = await copyText(link);
+        toast(t(copied ? "roomCopied" : "roomCopyFailed"));
+        status(t(copied ? "roomRotateDone" : "roomRotateDoneManual",
+          { name }));
       } else if (action === "rename") {
         const typed = await askModal({
           title: t("roomRenameMemberTitle", { name }),
@@ -2230,11 +2430,18 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     importPreview.innerHTML = "";
     const head = document.createElement("p");
     head.className = "note";
+    // Honest counts: the file total, how many rows are actually
+    // shown, and whether the load cap cut the file short.
+    const shown = Math.min(100, parsed.messages.length);
     head.textContent = t("roomImportOk", {
-      count: parsed.messages.length,
+      count: parsed.total,
       room: parsed.room
         ? t("roomImportRoomSuffix", { room: parsed.room }) : "",
-    });
+    }) + (shown < parsed.total
+      ? ` ${t("roomImportShowing", { shown, total: parsed.total })}` : "")
+      + (parsed.truncated
+        ? ` ${t("roomImportCapped", { stored: parsed.messages.length })}`
+        : "");
     const list = document.createElement("div");
     list.className = "room-import-list";
     for (const m of parsed.messages.slice(0, 100)) {
@@ -2246,8 +2453,11 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       when.textContent = m.created_at ? ` · ${m.created_at}` : "";
       const body = document.createElement("div");
       body.className = "room-msg-body";
-      body.textContent = m.body ||
-        (m.mediaName ? `📎 ${m.mediaName}` : "");
+      // Body and media both: hiding the attachment behind a
+      // caption made the preview claim less than the file holds.
+      body.textContent = [m.body,
+        m.mediaName ? `📎 ${m.mediaName}` : ""]
+        .filter(Boolean).join("\n");
       row.append(who, when, body);
       list.appendChild(row);
     }
@@ -2264,19 +2474,28 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const file = importInput.files?.[0];
     importInput.value = "";
     if (!file) return;
-    if (file.size > 25 * 1024 * 1024) {
-      announce(t("roomImportTooBig"));
+    // A failed pick must not leave the previous file's preview on
+    // screen reading as this file's result.
+    const fail = (key: "roomImportTooBig" | "roomImportBad" |
+      "roomImportEmpty" | "roomImportReadFail") => {
+      importPreview.classList.add("hidden");
+      importPreview.innerHTML = "";
+      announce(t(key));
+    };
+    if (file.size > 25 * 1024 * 1024) { fail("roomImportTooBig"); return; }
+    let text: string;
+    try {
+      text = await file.text();
+    } catch {
+      fail("roomImportReadFail");
       return;
     }
-    const parsed = parseChatImport(await file.text());
-    if (!parsed) { announce(t("roomImportBad")); return; }
-    if (!parsed.messages.length) {
-      announce(t("roomImportEmpty"));
-      return;
-    }
+    const parsed = parseChatImport(text);
+    if (!parsed) { fail("roomImportBad"); return; }
+    if (!parsed.total) { fail("roomImportEmpty"); return; }
     showImportPreview(parsed);
     announce(t("roomImportOk", {
-      count: parsed.messages.length,
+      count: parsed.total,
       room: parsed.room
         ? t("roomImportRoomSuffix", { room: parsed.room }) : "",
     }));

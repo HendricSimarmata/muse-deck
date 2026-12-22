@@ -240,6 +240,47 @@ fun isolationScript(effective: EffectiveIsolation): String {
           var v = offsetFor(this);
           return v === null ? 0 : v;
         };
+        // Getter lokal bawaan (getHours dkk) membaca zona SISTEM:
+        // tanpa ini halaman membandingkan getHours vs getUTCHours
+        // dan zona asli bocor walau Intl/getTimezoneOffset sudah
+        // dispoof. Samakan dengan desktop (isolation.rs getters).
+        var numericFmt = new OrigDTF('en-US', {
+          timeZone: ZONE, weekday: 'short', year: 'numeric',
+          month: '2-digit', day: '2-digit', hour: '2-digit',
+          minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+        });
+        var numericParts = function (date) {
+          var out = {};
+          var parts = numericFmt.formatToParts(date);
+          for (var i = 0; i < parts.length; i++) {
+            out[parts[i].type] = parts[i].value;
+          }
+          return out;
+        };
+        var getters = {
+          getFullYear: function (p) { return +p.year; },
+          getMonth: function (p) { return +p.month - 1; },
+          getDate: function (p) { return +p.day; },
+          getDay: function (p) {
+            return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+              .indexOf(p.weekday);
+          },
+          getHours: function (p) { return +p.hour % 24; },
+          getMinutes: function (p) { return +p.minute; },
+          getSeconds: function (p) { return +p.second; }
+        };
+        Object.keys(getters).forEach(function (name) {
+          Date.prototype[name] = function () {
+            if (isNaN(this.getTime())) return NaN;
+            return getters[name](numericParts(this));
+          };
+        });
+        if (Date.prototype.getYear) {
+          Date.prototype.getYear = function () {
+            if (isNaN(this.getTime())) return NaN;
+            return +numericParts(this).year - 1900;
+          };
+        }
         // Date.toString()/toTimeString() bawaan memuat offset +
         // nama zona SISTEM ("GMT+07:00 (Waktu Indonesia Barat)"):
         // itu membocorkan zona asli walau Intl sudah dispoof.

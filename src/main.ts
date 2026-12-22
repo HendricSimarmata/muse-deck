@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PROVIDERS, providerById } from "./providers";
 import { applyStaticI18n, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
-import { initRoomchat } from "./roomchat";
+import { copyTextToClipboard, initRoomchat } from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 
 interface Account {
@@ -1845,8 +1845,11 @@ function showDiagnostics() {
       <pre id="diagnostics-text" class="diagnostics">${escapeHtml(lines.join("\n"))}</pre>`,
     okLabel: t("copyDiagnostics"),
     onOk: async () => {
-      await navigator.clipboard.writeText(lines.join("\n"));
-      toast(t("diagnosticsCopied"));
+      const copied = await copyTextToClipboard(lines.join("\n"));
+      toast(t(copied ? "diagnosticsCopied" : "diagnosticsCopyFailed"));
+      // Keep the modal open on failure so the text stays visible
+      // for a manual copy instead of vanishing with a false toast.
+      return copied ? undefined : false;
     },
   });
 }

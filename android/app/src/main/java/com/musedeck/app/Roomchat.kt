@@ -16,9 +16,10 @@ import org.json.JSONObject
  * Security invariants carried over from the desktop client:
  * - Only the anon/publishable key may live in the app; secret /
  *   service_role keys are rejected before they are ever saved.
- * - Member tokens are stored only in the app's private prefs, and
- *   only for members this phone created/rotated (so their invite
- *   link can be copied again). The server stores only token hashes.
+ * - Member tokens are stored only Keystore-encrypted in the app's
+ *   private prefs (never plaintext), and only for members this
+ *   phone created/rotated (so their invite link can be copied
+ *   again). The server stores only token hashes.
  */
 
 /** One room this phone can open, as saved in prefs JSON. */

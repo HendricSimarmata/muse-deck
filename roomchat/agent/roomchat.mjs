@@ -19,7 +19,8 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { chmod, readFile, stat, writeFile } from 'node:fs/promises';
+import { chmod, link, open, readFile, rename, stat, unlink, writeFile }
+  from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 
 const HELP = `roomchat — Muse Deck roomchat agent CLI (zero-dep, Node >= 18)
@@ -905,6 +906,126 @@ function tunedNumber(flags, flag, envName, fallback) {
   return value;
 }
 
+// --- shared --state file: lock + atomic write ------------------------
+// One state file may serve every room, and several wait processes
+// (different rooms, or the same room twice) save to it at the same
+// moment. Re-read+merge alone races: two writers read the same doc,
+// then truncate-write in place — entries vanish and readers see
+// half-written JSON. So every save holds an exclusive lockfile
+// (open 'wx', works on Windows too) across read-merge-write, and
+// the write itself is tmp-file + rename in the same directory, so
+// a reader only ever sees the old or the new complete document.
+// A lock older than the stale threshold belongs to a crashed
+// holder (a save takes milliseconds) and is stolen; a lock that
+// cannot be acquired in time skips the save with a warning —
+// replaying from an older cursor beats clobbering another room.
+const STATE_LOCK_STALE_MS = 10_000;
+async function acquireStateLock(statePath) {
+  const lockPath = `${statePath}.lock`;
+  const token = `${process.pid} ${randomUUID()}`;
+  const timeoutMs = Math.max(50,
+    Number(process.env.ROOMCHAT_STATE_LOCK_TIMEOUT_MS) || 10_000);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const fh = await open(lockPath, 'wx', 0o600);
+      try { await fh.writeFile(token); } finally { await fh.close(); }
+      const release = async () => {
+        // Only remove our own lock: if it was stolen as stale, the
+        // file now belongs to another writer.
+        try {
+          if ((await readFile(lockPath, 'utf8')) === token) {
+            await unlink(lockPath);
+          }
+        } catch { /* already gone */ }
+      };
+      // A holder suspended past the stale threshold (laptop sleep)
+      // may wake to find its lock stolen; it must then re-merge
+      // instead of renaming its stale doc over a newer one.
+      release.isMine = async () =>
+        (await readFile(lockPath, 'utf8').catch(() => null)) === token;
+      return release;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    try {
+      const info = await stat(lockPath);
+      if (Date.now() - info.mtimeMs > STATE_LOCK_STALE_MS) {
+        // Steal by rename, not unlink: rename is atomic, so only
+        // one stealer wins and a fresh lock created in the race
+        // window is never deleted from under its holder. If the
+        // renamed file is not the stale lock we saw, put it back.
+        const before = await readFile(lockPath, 'utf8').catch(() => null);
+        const aside = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
+        await rename(lockPath, aside);
+        const stolen = await readFile(aside, 'utf8').catch(() => null);
+        const stolenInfo = await stat(aside).catch(() => null);
+        if (stolen === before && stolenInfo &&
+            Date.now() - stolenInfo.mtimeMs > STATE_LOCK_STALE_MS) {
+          await unlink(aside).catch(() => {});
+        } else {
+          // link() never overwrites a lock created meanwhile.
+          await link(aside, lockPath).catch(() => {});
+          await unlink(aside).catch(() => {});
+        }
+        continue;
+      }
+    } catch {
+      if (Date.now() >= deadline) {
+        throw new Error(`state lock ${lockPath} held by another process`);
+      }
+      continue; /* lock vanished; retry create */
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`state lock ${lockPath} held by another process`);
+    }
+    await sleep(5 + Math.random() * 20);
+  }
+}
+
+// Read the state doc; null when absent. A parse failure is retried
+// briefly (a pre-lock writer may still be mid-write), then reported
+// as {corrupt:true} so the caller can set it aside instead of
+// silently treating every room's entry as fresh and clobbering it.
+async function readStateDoc(statePath) {
+  for (let attempt = 0; ; attempt += 1) {
+    let text;
+    try {
+      text = await readFile(statePath, 'utf8');
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    }
+    try {
+      const doc = JSON.parse(text);
+      return doc && typeof doc === 'object' ? doc : { corrupt: true };
+    } catch {
+      if (attempt >= 10) return { corrupt: true };
+      await sleep(20);
+    }
+  }
+}
+
+async function writeStateAtomic(statePath, text, stillLocked) {
+  const tmpPath = `${statePath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    const fh = await open(tmpPath, 'wx', 0o600);
+    try {
+      await fh.writeFile(text);
+      await fh.sync().catch(() => {});
+    } finally { await fh.close(); }
+    if (stillLocked && !(await stillLocked())) {
+      throw Object.assign(new Error('state lock lost while saving'),
+        { code: 'ELOCKLOST' });
+    }
+    await rename(tmpPath, statePath);
+    await chmod(statePath, 0o600).catch(() => {});
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
 async function runWait(cfg, flags) {
   const intervalMs = secondsFlag(flags, 'interval', 3, { min: 1, max: 30 }) * 1000;
   const timeoutSec = secondsFlag(flags, 'timeout', 540, { min: 0 });
@@ -935,9 +1056,10 @@ async function runWait(cfg, flags) {
   };
   if (statePath) {
     try {
-      const doc = JSON.parse(await readFile(statePath, 'utf8'));
-      if (doc.rooms?.[stateKey]) entry = { ...entry, ...doc.rooms[stateKey] };
-      else if (!doc.rooms && Number.isInteger(doc.cursor) && doc.cursor >= 0) {
+      const doc = await readStateDoc(statePath);
+      if (doc?.rooms?.[stateKey]) entry = { ...entry, ...doc.rooms[stateKey] };
+      else if (doc && !doc.rooms && !doc.corrupt &&
+          Number.isInteger(doc.cursor) && doc.cursor >= 0) {
         // Legacy bare {cursor}: adopt once. With a rooms map the
         // top-level cursor is only a mirror of the last writer —
         // adopting it would hand this room another room's cursor.
@@ -953,24 +1075,86 @@ async function runWait(cfg, flags) {
       if (!Number.isInteger(entry[k]) || entry[k] < 0) entry[k] = 0;
     }
   }
-  const saveState = async () => {
+  // Two deliberate decreases must survive the monotonic merge
+  // below: a report resets the counters, and a cursor found ahead
+  // of the room head resets to the head. Each flag covers the
+  // saves until one succeeds.
+  let reportResetPending = false;
+  let cursorRegressOk = false;
+  const doSaveState = async () => {
     if (!statePath) return;
+    // ELOCKLOST (suspended past the stale threshold, lock stolen):
+    // re-acquire and re-merge from the newer doc, bounded.
+    for (let attempt = 0; ; attempt += 1) {
+    let release = null;
     try {
-      // Re-read + merge so two rooms finishing at once keep both
-      // entries instead of last-writer-wins on the whole file.
-      let doc = {};
-      try { doc = JSON.parse(await readFile(statePath, 'utf8')); } catch { /* new */ }
-      const rooms = { ...(doc.rooms || {}), [stateKey]: entry };
-      await writeFile(statePath,
+      release = await acquireStateLock(statePath);
+      // Re-read + merge under the lock so two rooms finishing at
+      // once keep both entries instead of last-writer-wins.
+      let doc = await readStateDoc(statePath);
+      if (doc?.corrupt) {
+        // Never silently overwrite an unreadable doc (that is how
+        // every other room's entry would vanish): set it aside.
+        const aside = `${statePath}.corrupt-${Date.now()}`;
+        await rename(statePath, aside).catch(() => {});
+        console.error(
+          `warning: state file ${statePath} was unreadable; moved to ${aside}`);
+        doc = null;
+      }
+      const rooms = { ...(doc?.rooms || {}) };
+      const disk = rooms[stateKey];
+      if (disk) {
+        // Same room, another process saved while we waited: its
+        // newer cursor/counters must not regress to our stale
+        // copy. (Our live cursor is untouched — we still deliver
+        // what we saw; only the stored entry stays monotonic.)
+        const merged = { ...disk, ...entry };
+        if (!cursorRegressOk &&
+            Number.isInteger(disk.cursor) && Number.isInteger(entry.cursor)) {
+          merged.cursor = Math.max(disk.cursor, entry.cursor);
+        }
+        if (!reportResetPending) {
+          for (const k of ['messages_since_report', 'errors_since_report']) {
+            if (Number.isInteger(disk[k]) && Number.isInteger(entry[k])) {
+              merged[k] = Math.max(disk[k], entry[k]);
+            }
+          }
+          if (Number.isFinite(disk.last_report_at)) {
+            merged.last_report_at =
+              Math.max(disk.last_report_at, entry.last_report_at);
+          }
+        }
+        if (Number.isFinite(disk.standby_since)) {
+          merged.standby_since =
+            Math.min(disk.standby_since, entry.standby_since);
+        }
+        entry = merged;
+      }
+      rooms[stateKey] = entry;
+      await writeStateAtomic(statePath,
         JSON.stringify({ cursor: entry.cursor, rooms }, null, 2) + '\n',
-        { mode: 0o600 });
-      await chmod(statePath, 0o600).catch(() => {});
+        release.isMine);
+      reportResetPending = false;
+      cursorRegressOk = false;
+      return;
     } catch (err) {
-      if (!saveState.warned) {
-        saveState.warned = true;
+      if (err.code === 'ELOCKLOST' && attempt < 2) continue;
+      if (!doSaveState.warned) {
+        doSaveState.warned = true;
         console.error(`warning: cannot save state file ${statePath}: ${err.message}`);
       }
+      return;
+    } finally {
+      if (release) await release();
     }
+    }
+  };
+  // Serialize saves within this process too: overlapping saveState
+  // calls would otherwise contend on our own lockfile.
+  let saveQueue = Promise.resolve();
+  const saveState = () => {
+    saveQueue = saveQueue.then(doSaveState, doSaveState);
+    return saveQueue;
   };
   let cursor = afterOverride ?? entry.cursor;
   let stopping = false;
@@ -1061,6 +1245,7 @@ async function runWait(cfg, flags) {
       entry.messages_since_report = 0;
       entry.errors_since_report = 0;
       entry.last_report_at = Date.now();
+      reportResetPending = true;
     }
     await saveState();
     console.log(JSON.stringify({
@@ -1123,6 +1308,7 @@ async function runWait(cfg, flags) {
         `warning: cursor ${cursor} ahead of room head ` +
         `${joined.last_message_id}; resetting`);
       cursor = joined.last_message_id;
+      cursorRegressOk = true;
     }
     entry.cursor = cursor;
     state.mode = joined.mode; state.turn = joined.turn ?? null;

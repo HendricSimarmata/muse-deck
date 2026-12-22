@@ -129,6 +129,22 @@ class IsolationTest {
     }
 
     @Test
+    fun `script getter lokal Date ikut zona target bukan sistem`() {
+        val script = isolationScript(
+            EffectiveIsolation("America/New_York", "en-US")
+        )
+        // getHours dkk bawaan membaca zona sistem: halaman bisa
+        // membandingkannya dengan getUTCHours dan zona asli bocor.
+        for (name in listOf(
+            "getFullYear", "getMonth", "getDate", "getDay",
+            "getHours", "getMinutes", "getSeconds", "getYear"
+        )) {
+            assertTrue(name, script.contains(name))
+        }
+        assertTrue(script.contains("numericParts(this)"))
+    }
+
+    @Test
     fun `kode negara rute dari zona lalu bahasa`() {
         assertEquals(
             "SG", countryCodeForRoute("Asia/Singapore", "en-SG")

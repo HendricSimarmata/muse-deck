@@ -571,42 +571,174 @@ class MainActivity : AppCompatActivity() {
         }
 
     // Room media picker (SAF): the open RoomPage handles the result.
+    // Process death while the picker is open recreates the activity
+    // with no RoomPage: say so instead of silently dropping the pick.
     private var activeRoomPage: RoomPage? = null
     private val roomMediaLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) activeRoomPage?.onMediaPicked(uri)
+            if (uri != null) {
+                val page = activeRoomPage
+                if (page != null) {
+                    page.onMediaPicked(uri)
+                } else {
+                    toastRoomPickLost()
+                }
+            }
         }
 
     // Room invite .txt/.env save (SAF): the token lives only in
-    // the chosen file, never in a visible field.
+    // the chosen file, never in a visible field. The pending
+    // content is persisted ENCRYPTED (see persistPendingRoomFileSave)
+    // so process death in the picker cannot lose it: the result
+    // below still writes the file even with no RoomPage alive.
     private val roomInviteSaveLauncher =
         registerForActivityResult(
             ActivityResultContracts.CreateDocument("text/plain")
-        ) { uri ->
-            if (uri != null) {
-                activeRoomPage?.onRoomFileSaveChosen(uri)
-            } else {
-                activeRoomPage?.clearPendingFileSave()
-            }
-        }
+        ) { uri -> onRoomFileSaveResult(uri) }
 
     // Room chat export .json save (SAF).
     private val roomExportSaveLauncher =
         registerForActivityResult(
             ActivityResultContracts.CreateDocument("application/json")
-        ) { uri ->
-            if (uri != null) {
-                activeRoomPage?.onRoomFileSaveChosen(uri)
-            } else {
-                activeRoomPage?.clearPendingFileSave()
-            }
-        }
+        ) { uri -> onRoomFileSaveResult(uri) }
 
     // Room chat import picker (SAF): a previous export .json.
     private val roomImportLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) activeRoomPage?.onChatImportPicked(uri)
+            if (uri != null) {
+                val page = activeRoomPage
+                if (page != null) {
+                    page.onChatImportPicked(uri)
+                } else {
+                    toastRoomPickLost()
+                }
+            }
         }
+
+    private fun toastRoomPickLost() {
+        toast(
+            s(
+                "File terpilih tidak bisa dipakai karena halaman room sudah tertutup (aplikasi dimuat ulang). Buka room lagi, lalu pilih file-nya ulang.",
+                "The picked file cannot be used because the room page is closed (the app was reloaded). Open the room again and pick the file again."
+            )
+        )
+    }
+
+    /**
+     * SAF save result, with or without a live RoomPage. Cancel
+     * drops the pending content; a chosen URI writes it (the
+     * RoomPage announces in-page when it is still open).
+     */
+    private fun onRoomFileSaveResult(uri: Uri?) {
+        val page = activeRoomPage
+        if (uri == null) {
+            clearPendingRoomFileSave()
+            page?.clearPendingFileSave()
+            return
+        }
+        if (page != null) {
+            page.onRoomFileSaveChosen(uri)
+            return
+        }
+        val pending = takePendingRoomFileSave()
+        if (pending == null) {
+            toast(
+                s(
+                    "✗ Isi file yang mau disimpan sudah tidak ada (aplikasi dimuat ulang). Buka room lagi dan ulangi simpan file-nya.",
+                    "✗ The file content to save is gone (the app was reloaded). Open the room again and repeat the save."
+                )
+            )
+            return
+        }
+        writeRoomFileSave(uri, pending.first, pending.second) { msg, _ ->
+            toast(msg)
+        }
+    }
+
+    /**
+     * Persist the SAF-save pending content encrypted (it can carry
+     * a member token) BEFORE launching the picker, with commit():
+     * apply() may not reach disk before the process dies in the
+     * picker, which used to leave an empty chosen file. Returns
+     * false when encryption/storage failed; the caller then keeps
+     * the old in-memory-only behaviour, never plaintext prefs.
+     */
+    private fun persistPendingRoomFileSave(
+        name: String,
+        content: String
+    ): Boolean = try {
+        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
+            .putString("pending_save_name", name)
+            .putString("pending_save_enc", store.encryptSecret(content))
+            .commit()
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Read + clear the persisted pending save (one-shot). */
+    private fun takePendingRoomFileSave(): Pair<String, String>? {
+        if (!::store.isInitialized) return null
+        val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
+        val enc = prefs.getString("pending_save_enc", null)
+            ?: return null
+        val name = prefs.getString("pending_save_name", "")
+            .orEmpty()
+        clearPendingRoomFileSave()
+        val content = try {
+            store.decryptSecret(enc)
+        } catch (_: Exception) {
+            return null
+        }
+        return name to content
+    }
+
+    private fun clearPendingRoomFileSave() {
+        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
+            .remove("pending_save_name")
+            .remove("pending_save_enc")
+            .commit()
+    }
+
+    /** Write a chosen SAF save file; [done] gets (message, isError). */
+    private fun writeRoomFileSave(
+        uri: Uri,
+        name: String,
+        content: String,
+        done: (String, Boolean) -> Unit
+    ) {
+        Thread {
+            var failure: String? = null
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException(
+                    "openOutputStream null"
+                )
+            } catch (e: Exception) {
+                failure = e.message
+            }
+            val failText = failure
+            runOnUiThread {
+                if (failText == null) {
+                    done(
+                        s(
+                            "✓ File $name tersimpan.",
+                            "✓ File $name saved."
+                        ),
+                        false
+                    )
+                } else {
+                    done(
+                        s(
+                            "✗ File $name gagal disimpan ($failText). Coba lagi atau pakai Bagikan file.",
+                            "✗ File $name could not be saved ($failText). Try again or use Share file."
+                        ),
+                        true
+                    )
+                }
+            }
+        }.start()
+    }
 
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -2308,9 +2440,9 @@ class MainActivity : AppCompatActivity() {
     /**
      * Room & broadcast: halaman FULL-SCREEN (overlay ScrollView di
      * rootFrame), bukan dialog sempit. Daftar room tersimpan di
-     * prefs "roomchat" sebagai JSON multi-room ("rooms_json");
-     * link undangan lama ("invite") dimigrasi jadi satu room
-     * tersimpan pada kunjungan pertama. Semua target sentuh
+     * prefs "roomchat" terenkripsi Keystore ("rooms_json_enc",
+     * token di dalamnya); plaintext lama ("rooms_json"/"invite")
+     * dimigrasi lalu dihapus pada kunjungan pertama. Semua target sentuh
      * >= 48dp, teks wrap (tidak pernah ellipsize), font besar.
      * Kunci rahasia (sb_secret_/service_role) ditolak: aplikasi
      * hanya boleh memegang anon/publishable key, akses room lewat
@@ -2342,10 +2474,18 @@ class MainActivity : AppCompatActivity() {
         val clientId: String = UUID.randomUUID().toString()
     )
 
-    private inner class RoomPage(private val frame: FrameLayout) {
+    private inner class RoomPage(private var frame: FrameLayout) {
         private val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
-        private var rooms: MutableList<SavedRoom> =
-            savedRoomsFromJson(prefs.getString("rooms_json", null))
+        // Rooms carry member tokens: at rest they live only in the
+        // Keystore-encrypted "rooms_json_enc" blob. Plaintext
+        // "rooms_json"/"invite" from older builds are read once
+        // here / in migrateLegacyInvite, then scrubbed by
+        // persistAll. A blob that no longer decrypts (keystore key
+        // gone) is preserved untouched instead of overwritten with
+        // an empty list: the rooms are unrecoverable either way,
+        // but destroying the blob helps nobody.
+        private var roomsDecryptFailed: Boolean = false
+        private var rooms: MutableList<SavedRoom> = loadSavedRooms()
         private var sharedUrl: String = prefs.getString("url", "").orEmpty()
         private var sharedAnon: String = prefs.getString("anon", "").orEmpty()
 
@@ -2358,6 +2498,12 @@ class MainActivity : AppCompatActivity() {
         private var statusError: Boolean = false
         private var busy: Boolean = false
         private var loading: Boolean = false
+        // Refresh generation: bumped on every refresh start and on
+        // navigation (open/back/close). A slow refresh for room A
+        // finishing after room B opened must not paint or persist
+        // over B, and must not clear B's loading flag.
+        @Volatile
+        private var refreshSeq: Int = 0
         private var oldSchemaWarned: Boolean = false
         // Retained (not just warned once): new-schema-only buttons
         // check this at click time. Reset when another room opens;
@@ -2486,20 +2632,85 @@ class MainActivity : AppCompatActivity() {
         }
 
         /**
+         * Shell rebuilt (language/theme/font): the overlay was
+         * attached to the OLD root frame, which buildUi discarded.
+         * Without this the page is orphaned — invisible, yet its
+         * poll loop and Back callback stay live and a second page
+         * can open on the new frame. Move the overlay over and
+         * re-render so colours/language match the new shell
+         * (drafts are captured by render; message cards are
+         * force-rebuilt via messagesSig).
+         */
+        fun reattachTo(newFrame: FrameLayout) {
+            val ov = overlay ?: return
+            (ov.parent as? ViewGroup)?.removeView(ov)
+            frame = newFrame
+            ov.setBackgroundColor(canvas)
+            newFrame.addView(
+                ov,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            messagesSig = ""
+            render()
+        }
+
+        private fun loadSavedRooms(): MutableList<SavedRoom> {
+            val enc = prefs.getString("rooms_json_enc", null)
+            if (enc != null) {
+                try {
+                    return savedRoomsFromJson(
+                        store.decryptSecret(enc)
+                    )
+                } catch (_: Exception) {
+                    // A readable pre-encryption copy next to a dead
+                    // blob (crash mid-migration) still wins; only
+                    // with no plaintext at all is the blob preserved
+                    // untouched and the list honestly empty.
+                    val plain = prefs.getString("rooms_json", null)
+                    if (plain == null) {
+                        roomsDecryptFailed = true
+                        return mutableListOf()
+                    }
+                    return savedRoomsFromJson(plain)
+                }
+            }
+            // Pre-encryption build: plaintext rooms (tokens inside).
+            // persistAll migrates + scrubs on first show.
+            return savedRoomsFromJson(
+                prefs.getString("rooms_json", null)
+            )
+        }
+
+        /**
          * Versi lama hanya menyimpan satu link undangan + url/anon.
          * Ubah jadi satu room tersimpan supaya tidak ada yang
          * hilang; nama diambil dari link (bisa kosong — halaman
          * detail akan meminta nama, tidak mengarang nama).
          */
         private fun migrateLegacyInvite() {
-            // Once only: after migration the legacy key is kept in
-            // sync on close for older builds, and a room the user
-            // deliberately removed must not resurrect from it.
+            // Once only: a room the user deliberately removed must
+            // not resurrect from the legacy invite key. The key
+            // itself (token inside) is scrubbed by persistAll on
+            // every path below — it is no longer kept in sync for
+            // older builds, that was plaintext token storage.
             if (prefs.getBoolean("rooms_migrated", false)) {
                 setupExpanded =
                     sharedUrl.isEmpty() || sharedAnon.isEmpty()
                 setupUrlDraft = sharedUrl
                 setupKeyDraft = sharedAnon
+                persistAll()
+                if (roomsDecryptFailed) {
+                    setStatus(
+                        s(
+                            "✗ Room tersimpan tidak bisa dibuka (kunci enkripsi perangkat berubah). Gabung lagi pakai link undangan; room lama tidak ditimpa.",
+                            "✗ Saved rooms cannot be opened (the device encryption key changed). Join again with an invite link; the old rooms were not overwritten."
+                        ),
+                        error = true
+                    )
+                }
                 return
             }
             val legacy = prefs.getString("invite", "").orEmpty()
@@ -2531,12 +2742,40 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun persistAll() {
-            prefs.edit()
-                .putString("rooms_json", savedRoomsToJson(rooms))
+            val editor = prefs.edit()
                 .putString("url", sharedUrl)
                 .putString("anon", sharedAnon)
                 .putString("draft", broadcastDraft)
-                .apply()
+            if (roomsDecryptFailed && rooms.isEmpty()) {
+                // Undecryptable blob: preserve it. The legacy
+                // plaintext invite (token inside) is still scrubbed;
+                // rooms_json cannot exist in this state (a readable
+                // copy would have been loaded instead).
+                editor.remove("invite").apply()
+                return
+            }
+            try {
+                editor.putString(
+                    "rooms_json_enc",
+                    store.encryptSecret(savedRoomsToJson(rooms))
+                )
+                // Scrub pre-encryption plaintext (tokens inside)
+                // only once the encrypted copy exists.
+                editor.remove("rooms_json").remove("invite")
+                roomsDecryptFailed = false
+            } catch (_: Exception) {
+                // Never fall back to plaintext tokens. Rooms stay
+                // usable this session; say honestly they may not
+                // survive a restart.
+                setStatus(
+                    s(
+                        "✗ Room tidak bisa disimpan terenkripsi di HP ini; room tetap bisa dipakai sekarang, tapi mungkin hilang saat aplikasi dimuat ulang.",
+                        "✗ Rooms cannot be saved encrypted on this phone; they still work now, but may be gone when the app reloads."
+                    ),
+                    error = true
+                )
+            }
+            editor.apply()
         }
 
         private fun currentRoom(): SavedRoom? =
@@ -2733,6 +2972,11 @@ class MainActivity : AppCompatActivity() {
         ) {
             pendingFileSaveName = fileName
             pendingFileSaveContent = content
+            // Persist encrypted BEFORE the picker opens: process
+            // death in the picker used to lose the content and
+            // leave the chosen file empty. In-memory copy stays as
+            // the same-process fallback if encryption failed.
+            persistPendingRoomFileSave(fileName, content)
             try {
                 if (json) {
                     roomExportSaveLauncher.launch(fileName)
@@ -2741,6 +2985,8 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 pendingFileSaveContent = ""
+                pendingFileSaveName = ""
+                clearPendingRoomFileSave()
                 setStatus(
                     s(
                         "✗ Pemilih file tidak bisa dibuka di HP ini.",
@@ -2759,42 +3005,29 @@ class MainActivity : AppCompatActivity() {
 
         /** SAF save result: write the pending content. */
         fun onRoomFileSaveChosen(uri: Uri) {
-            val content = pendingFileSaveContent
-            val name = pendingFileSaveName
+            // Persisted copy first (survives process death); the
+            // in-memory copy only covers encryption failure.
+            val persisted = takePendingRoomFileSave()
+            val content = persisted?.second
+                ?: pendingFileSaveContent
+            val name = persisted?.first
+                ?.ifEmpty { pendingFileSaveName }
+                ?: pendingFileSaveName
             pendingFileSaveContent = ""
             pendingFileSaveName = ""
-            if (content.isEmpty()) return
-            Thread {
-                var failure: String? = null
-                try {
-                    contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(content.toByteArray(Charsets.UTF_8))
-                    } ?: throw IllegalStateException(
-                        "openOutputStream null"
-                    )
-                } catch (e: Exception) {
-                    failure = e.message
-                }
-                val failText = failure
-                runOnUiThread {
-                    if (failText == null) {
-                        announce(
-                            s(
-                                "✓ File $name tersimpan.",
-                                "✓ File $name saved."
-                            )
-                        )
-                    } else {
-                        announce(
-                            s(
-                                "✗ File $name gagal disimpan ($failText). Coba lagi atau pakai Bagikan file.",
-                                "✗ File $name could not be saved ($failText). Try again or use Share file."
-                            ),
-                            error = true
-                        )
-                    }
-                }
-            }.start()
+            if (content.isEmpty()) {
+                announce(
+                    s(
+                        "✗ Isi file yang mau disimpan sudah tidak ada. Ulangi simpan file-nya.",
+                        "✗ The file content to save is gone. Repeat the save."
+                    ),
+                    error = true
+                )
+                return
+            }
+            writeRoomFileSave(uri, name, content) { msg, isError ->
+                announce(msg, error = isError)
+            }
         }
 
         /**
@@ -3356,8 +3589,15 @@ class MainActivity : AppCompatActivity() {
             if (scrollTop) overlay?.scrollTo(0, 0)
         }
 
+        /** Invalidate any in-flight refresh (navigation wins). */
+        private fun invalidateRefresh() {
+            refreshSeq++
+            loading = false
+        }
+
         private fun openRoom(room: SavedRoom) {
             captureDrafts()
+            invalidateRefresh()
             openSlug = room.slug
             room.lastOpenedMs = System.currentTimeMillis()
             modeChoice = room.mode
@@ -3387,6 +3627,7 @@ class MainActivity : AppCompatActivity() {
 
         private fun backToList() {
             captureDrafts()
+            invalidateRefresh()
             pollHandler.removeCallbacks(pollRunnable)
             openSlug = null
             persistAll()
@@ -3395,25 +3636,11 @@ class MainActivity : AppCompatActivity() {
 
         private fun closePage() {
             captureDrafts()
-            // Keep the legacy single-invite key pointing at the most
-            // recently opened room, for anything still reading it.
-            val last = rooms.maxByOrNull { it.lastOpenedMs }
-            val editor = prefs.edit()
-                .putString("rooms_json", savedRoomsToJson(rooms))
-                .putString("url", sharedUrl)
-                .putString("anon", sharedAnon)
-                .putString("draft", broadcastDraft)
-            if (last != null && last.myToken.isNotEmpty()) {
-                editor.putString(
-                    "invite",
-                    buildInviteLink(
-                        last.slug, last.myName, last.myToken,
-                        effectiveUrl(last), effectiveAnon(last),
-                        last.title
-                    )
-                )
-            }
-            editor.apply()
+            invalidateRefresh()
+            // Encrypted rooms only: the legacy plaintext "invite"
+            // key (token inside) is scrubbed by persistAll, never
+            // rewritten for older builds.
+            persistAll()
             pollHandler.removeCallbacks(pollRunnable)
             if (activeRoomPage === this) activeRoomPage = null
             backCallback?.remove()
@@ -4178,13 +4405,28 @@ class MainActivity : AppCompatActivity() {
                     "(function(){var b=document.querySelector(" +
                         "'textarea,[contenteditable=\"true\"]');" +
                         "if(!b)return 'no-composer';" +
+                        // Never overwrite an unsent draft in the
+                        // account's composer (selectAll+insertText
+                        // used to destroy it, then auto-send).
+                        // A composer already holding exactly this
+                        // broadcast text may be re-filled/sent.
+                        "var cur=(b.value!==undefined?b.value:" +
+                        "(b.innerText||'')).trim();" +
+                        "if(cur&&cur!==$json)return 'has-draft';" +
                         "b.focus();document.execCommand('selectAll',false,null);" +
                         "document.execCommand('insertText',false,$json);" +
                         "setTimeout(function(){var bs=[...document.querySelectorAll('button')];" +
                         "var s=bs.find(x=>/send|kirim/i.test(x.getAttribute('aria-label')||''));" +
                         "if(s)s.click();},350);return 'ok';})()"
                 ) { value ->
-                    if (value != null && value.contains("ok")) {
+                    if (value != null && value.contains("has-draft")) {
+                        lines.add(
+                            "✗ ${account.name} — " + s(
+                                "kotak chat ada draft belum terkirim, dilewati supaya draft tidak tertimpa",
+                                "chat box holds an unsent draft, skipped so the draft is not overwritten"
+                            )
+                        )
+                    } else if (value != null && value.contains("ok")) {
                         filled++
                         lines.add("✓ ${account.name}")
                     } else {
@@ -7427,6 +7669,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             loading = true
+            val seq = ++refreshSeq
             if (!silent) {
                 setStatus(s("Memuat room…", "Loading the room…"))
             }
@@ -7537,7 +7780,9 @@ class MainActivity : AppCompatActivity() {
                             if (arr.length() < 200) break
                         }
                         // 5) Heartbeat: watching counts as online.
-                        if (heartbeatDue) {
+                        // A superseded refresh must not stamp the
+                        // heartbeat clock for the room now open.
+                        if (heartbeatDue && seq == refreshSeq) {
                             lastHeartbeatMs = System.currentTimeMillis()
                             try {
                                 postRpcRaw(
@@ -7556,11 +7801,17 @@ class MainActivity : AppCompatActivity() {
                     failure = 0 to (e.message ?: "network failed")
                 }
                 runOnUiThread {
+                    // Superseded by navigation or a newer refresh:
+                    // drop everything. Applying info/oldSchema/
+                    // persistAll here (the old code did, before its
+                    // stillOpen check) overwrote the newly opened
+                    // room's state with this stale room's, and
+                    // clearing loading let polls double up.
+                    if (seq != refreshSeq) return@runOnUiThread
                     loading = false
-                    // Room closed/switched while loading: keep the
-                    // persisted facts, skip painting stale boxes.
-                    val stillOpen = openSlug == room.slug &&
-                        overlay != null
+                    if (openSlug != room.slug || overlay == null) {
+                        return@runOnUiThread
+                    }
                     val prevRole = room.myRole
                     val prevTitle = room.title
                     val prevClosed = room.closed
@@ -7604,7 +7855,6 @@ class MainActivity : AppCompatActivity() {
                         }
                         persistAll()
                     }
-                    if (!stillOpen) return@runOnUiThread
                     if (newMembers != null) members = newMembers
                     // Presence knows our own role even on the
                     // old schema (room_info 404s there). Derive
@@ -11943,6 +12193,10 @@ class MainActivity : AppCompatActivity() {
             applyDarkening(web)
         }
         buildUi()
+        // An open Room & broadcast page lives on the old root
+        // frame: move it to the new one instead of orphaning it
+        // (invisible page, live poll/Back, duplicate page on top).
+        rootFrame?.let { activeRoomPage?.reattachTo(it) }
         renderAccounts()
         activeAccountId?.let { showAccount(it, loadHome = false) }
         renderState()

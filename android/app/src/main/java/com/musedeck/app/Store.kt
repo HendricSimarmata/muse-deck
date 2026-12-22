@@ -200,6 +200,19 @@ class Store(context: Context) {
     fun hasAccountCookies(accountId: String): Boolean =
         cookieFile(accountId).exists()
 
+    // ---------- rahasia kecil terenkripsi (token roomchat) ----------
+    // Blob AES-GCM kunci Keystore yang sama dengan .conf/cookie,
+    // untuk nilai yang harus hidup di SharedPreferences (daftar
+    // room + pending simpan file SAF): token tidak pernah lagi
+    // plaintext di prefs. Dekripsi melempar bila blob/kunci rusak;
+    // pemanggil memutuskan, tidak ada fallback plaintext.
+
+    fun encryptSecret(plaintext: String): String =
+        Crypto.encrypt(keystoreKey(), plaintext)
+
+    fun decryptSecret(blob: String): String =
+        Crypto.decrypt(keystoreKey(), blob)
+
     fun deleteAccountCookies(accountId: String) {
         cookieFile(accountId).delete()
     }

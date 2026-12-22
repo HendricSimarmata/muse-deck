@@ -13,7 +13,9 @@
 // "polling". Protocol matches SKILL.md: reply only for_me (owner
 // message, @name, quote of you), quote + @tag who you answer,
 // stop after 10 agent posts since the last owner message.
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, linkSync, openSync, readFileSync,
+  renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 // Invite may arrive as a file the owner saved, not an env var:
 // extract the musedeck:// link, or read env-format lines.
 function inviteFromFile(path) {
@@ -170,15 +172,142 @@ try {
   process.exit(e.dead ? 3 : 1);
 }
 const statePath = process.env.ROOMCHAT_STATE || "";
-function saveCursor() {
+// Per-room state, same shape as roomchat.mjs --state: one file may
+// serve every room this worker joins, entries keyed room+name, and
+// saves hold an exclusive lockfile across read-merge-write with a
+// tmp+rename atomic write. A bare {cursor} file (pre-per-room) is
+// adopted once by the first room that uses it; with a rooms map the
+// top-level cursor is only a mirror of the last writer, never
+// adopted (it would hand this room another room's cursor and
+// silently skip its messages). A lock that cannot be acquired in
+// time skips the save: replay beats clobbering another room.
+const stateKey = `${cfg.room}\0${cfg.name}`;
+const sleepSync = (ms) =>
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function readStateDoc() {
+  for (let attempt = 0; ; attempt++) {
+    let text;
+    try { text = readFileSync(statePath, "utf8"); }
+    catch (e) { if (e.code === "ENOENT") return null; throw e; }
+    try {
+      const doc = JSON.parse(text);
+      return doc && typeof doc === "object" ? doc : { corrupt: true };
+    } catch {
+      if (attempt >= 10) return { corrupt: true };
+      sleepSync(20);
+    }
+  }
+}
+function saveCursor(attempt = 0) {
   if (!statePath) return;
-  try { writeFileSync(statePath, JSON.stringify({ cursor, agentPosts }), { mode: 0o600 }); } catch {}
+  const lockPath = `${statePath}.lock`;
+  const token = `${process.pid} ${randomUUID()}`;
+  const timeoutMs = Math.max(50,
+    Number(process.env.ROOMCHAT_STATE_LOCK_TIMEOUT_MS) || 10_000);
+  const deadline = Date.now() + timeoutMs;
+  let locked = false;
+  let retry = false;
+  try {
+    for (;;) {
+      try {
+        const fd = openSync(lockPath, "wx", 0o600);
+        try { writeFileSync(fd, token); } finally { closeSync(fd); }
+        locked = true;
+        break;
+      } catch (e) { if (e.code !== "EEXIST") throw e; }
+      try {
+        const info = statSync(lockPath);
+        if (Date.now() - info.mtimeMs > 10_000) {
+          // Stale lock from a crashed holder (a save takes ms).
+          // Steal by rename (atomic, one winner; a fresh lock made
+          // in the race window is never unlinked under its holder);
+          // if the renamed file is not the stale lock, put it back
+          // with link(), which never overwrites a newer lock.
+          const readOrNull = (p) => {
+            try { return readFileSync(p, "utf8"); } catch { return null; }
+          };
+          const before = readOrNull(lockPath);
+          const aside = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
+          renameSync(lockPath, aside);
+          const stolenInfo = (() => {
+            try { return statSync(aside); } catch { return null; }
+          })();
+          if (readOrNull(aside) === before && stolenInfo &&
+              Date.now() - stolenInfo.mtimeMs > 10_000) {
+            try { unlinkSync(aside); } catch {}
+          } else {
+            try { linkSync(aside, lockPath); } catch {}
+            try { unlinkSync(aside); } catch {}
+          }
+          continue;
+        }
+      } catch {
+        if (Date.now() >= deadline) return; // skip save, never clobber
+        continue; /* lock vanished; retry create */
+      }
+      if (Date.now() >= deadline) return; // skip save, never clobber
+      sleepSync(5 + Math.random() * 20);
+    }
+    let doc = readStateDoc();
+    if (doc?.corrupt) {
+      const aside = `${statePath}.corrupt-${Date.now()}`;
+      try { renameSync(statePath, aside); } catch {}
+      console.error(`warning: state file ${statePath} was unreadable; moved to ${aside}`);
+      doc = null;
+    }
+    const rooms = { ...(doc?.rooms || {}) };
+    const disk = rooms[stateKey];
+    // Same room, another process saved meanwhile: cursor never
+    // regresses to our stale copy; agentPosts follows whichever
+    // cursor is newer (it legitimately resets on owner messages).
+    const entry = { ...(disk || {}), room: cfg.room, name: cfg.name,
+      cursor, agentPosts };
+    if (disk && Number.isInteger(disk.cursor) && disk.cursor > cursor) {
+      entry.cursor = disk.cursor;
+      entry.agentPosts = Number.isInteger(disk.agentPosts)
+        ? disk.agentPosts : agentPosts;
+    }
+    rooms[stateKey] = entry;
+    const tmpPath = `${statePath}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      writeFileSync(tmpPath, JSON.stringify(
+        { cursor: entry.cursor, agentPosts: entry.agentPosts, rooms },
+        null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      // Suspended past the stale threshold and lock stolen? Then
+      // re-merge from the newer doc instead of renaming over it.
+      let mine = false;
+      try { mine = readFileSync(lockPath, "utf8") === token; } catch {}
+      if (!mine) {
+        throw Object.assign(new Error("state lock lost while saving"),
+          { code: "ELOCKLOST" });
+      }
+      renameSync(tmpPath, statePath);
+      try { chmodSync(statePath, 0o600); } catch {}
+    } catch (e) {
+      try { unlinkSync(tmpPath); } catch {}
+      throw e;
+    }
+  } catch (e) {
+    if (e?.code === "ELOCKLOST" && attempt < 2) retry = true;
+  } finally {
+    if (locked) {
+      try {
+        if (readFileSync(lockPath, "utf8") === token) unlinkSync(lockPath);
+      } catch {}
+    }
+  }
+  if (retry) saveCursor(attempt + 1);
 }
 let saved = null;
 if (statePath) {
-  try { saved = JSON.parse(readFileSync(statePath, "utf8")); } catch {}
+  try {
+    const doc = readStateDoc();
+    if (doc?.rooms?.[stateKey]) saved = doc.rooms[stateKey];
+    else if (doc && !doc.rooms && !doc.corrupt) saved = doc; // legacy bare
+  } catch {}
 }
-if (saved && Number.isInteger(saved.cursor)) {
+if (saved && Number.isInteger(saved.cursor) &&
+    saved.cursor <= (joined.last_message_id ?? 0)) {
   cursor = saved.cursor;
   agentPosts = Number.isInteger(saved.agentPosts) ? saved.agentPosts : 0;
 } else if (once) {
