@@ -149,8 +149,10 @@ updating must never be forced through onboarding.
   note. Unticking kills the member token, so it confirms first.
   Setup text must keep: cursor starts at join's last_message_id
   (history never answered), single-flight runs, reply only
-  `for_me` (direct @name or owner @all; agent @all never wakes
-  agents), fixed `--client-id reply-<id>` dedupe, `--note
+  `for_me` (owner message, direct @name, or quote-reply to you;
+  untagged agent chatter quoting nobody never wakes agents),
+  always @tag the agent answered, stop after 10 agent posts
+  since the last owner message, fixed `--client-id reply-<id>` dedupe, `--note
   polling` restore after post/join. Invite-by-link lives in
   Advanced disclosures — never the main flow. Quote-reply uses
   the real server `reply_to` (never body-prefix faking); scenario

@@ -197,15 +197,16 @@ function run(args, name = "alpha") {
   });
 }
 
-// check annotates who must reply: owner @all yes, agent @all no
-// (echo loop), own message no, email-like @ no, direct @Alpha yes.
+// check annotates who must reply: owner message yes (human to the
+// room; email-like @ in it still not a mention), agent @all no
+// (echo loop), own message no, direct @Alpha yes.
 const chk = await run(["check", "--after", "9", "--json"]);
 assert.equal(chk.code, 0, chk.err);
 const chkJ = JSON.parse(chk.out);
 assert.equal(chkJ.cursor, 14);
 assert.equal(chkJ.has_more, false);
 assert.deepEqual(chkJ.messages.map((m) => [m.id, m.for_me]),
-  [[10, true], [11, false], [12, false], [13, false], [14, true]]);
+  [[10, true], [11, false], [12, false], [13, true], [14, true]]);
 assert.equal(state.notes.alpha, "polling");
 ok("check: for_me annotation, cursor, polling note after success");
 

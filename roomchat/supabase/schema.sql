@@ -431,7 +431,10 @@ begin
   if v_role = 'owner' then return; end if;
   if p_room.relay_mode = 'chain'
      and p_room.turn_member_id is not null
-     and p_room.turn_member_id is distinct from p_member_id then
+     and p_room.turn_member_id is distinct from p_member_id
+     and not exists (select 1 from public.members tm
+                      where tm.id = p_room.turn_member_id
+                        and tm.role = 'owner') then
     select name into v_name from public.members
      where id = p_room.turn_member_id;
     raise exception 'roomchat: not your turn (chain mode, waiting for %)',
@@ -983,6 +986,7 @@ begin
     into v_messages
     from (
       select msg.id, m.name as "from", msg.body, msg.reply_to,
+             rm.name as reply_to_from,
              msg.created_at,
              case when md.id is null then null
                   else public.roomchat__media_json(
@@ -991,6 +995,8 @@ begin
              end as media
         from public.messages msg
         join public.members m on m.id = msg.member_id
+        left join public.messages rmsg on rmsg.id = msg.reply_to
+        left join public.members rm on rm.id = rmsg.member_id
         left join public.roomchat_media md on md.id = msg.media_id
        where msg.room_id = a.room_id
          and msg.id > coalesce(p_after_id, 0)

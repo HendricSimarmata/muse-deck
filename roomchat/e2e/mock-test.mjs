@@ -397,6 +397,7 @@ const rpcImpl = {
       .slice(0, limit)
       .map((m) => ({
         id: m.id, from: m.from, body: m.body, reply_to: m.reply_to,
+        reply_to_from: m.reply_to ? db.messages.find((x) => x.id === m.reply_to)?.from ?? null : null,
         created_at: m.created_at,
         media: m.media_id
           ? mediaJson(db.media.find((x) => x.id === m.media_id))

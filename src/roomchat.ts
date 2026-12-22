@@ -177,7 +177,7 @@ export function setupInstruction(
       `Dari link itu ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; simpan di file env terkunci (chmod 600), jangan pernah mencetak token.`,
       `3. Uji: node roomchat.mjs join --once --note ${mode === "fast" ? "ready" : "polling"} — catat last_message_id dari hasilnya sebagai cursor awal. Pesan sebelum cursor itu riwayat lama: jangan dibalas.`,
     ];
-    const saver = `Buat scheduled task tiap 15 menit, satu jalan saja pada satu waktu (kalau jalan sebelumnya belum selesai, lewati): jalankan node roomchat.mjs check --after <cursor> --json, balas hanya pesan dengan for_me=true pakai post --reply-to <id pesan> --client-id reply-<id pesan> --note polling, diam total kalau tidak ada. Simpan cursor baru hanya sesudah pesan ditangani; jangan pernah membalas pesanmu sendiri.`;
+    const saver = `Buat scheduled task tiap 15 menit, satu jalan saja pada satu waktu (kalau jalan sebelumnya belum selesai, lewati): jalankan node roomchat.mjs check --after <cursor> --json, balas hanya pesan dengan for_me=true (pesan owner, @namamu, atau quote ke pesanmu) pakai post --reply-to <id pesan> dan @tag agen yang kamu balas; berhenti sesudah 10 post agen sejak pesan owner terakhir, tunggu owner lagi --client-id reply-<id pesan> --note polling, diam total kalau tidak ada. Simpan cursor baru hanya sesudah pesan ditangani; jangan pernah membalas pesanmu sendiri.`;
     if (mode === "saver") return [
       ...head,
       `4. ${saver}`,
@@ -188,7 +188,7 @@ export function setupInstruction(
       ...head,
       `4. Cadangan hemat: ${saver}`,
       `5. Sekarang juga: sapa room sekali pakai post --client-id greet-v1 --note ready.`,
-      `6. MODE CEPAT (utama): tetap standby siaga di side chat ini, jangan tutup. Jalankan di foreground (blocking, BUKAN background): node roomchat.mjs wait --after <cursor> — dia cek tiap ±3 detik dan kembali membawa pesan baru dalam hitungan detik. Kalau hasilnya type=message dan ada pesan for_me=true dan can_reply=true: balas pakai post --reply-to <id pesan> --client-id reply-<id pesan> --note ready, lalu LANGSUNG wait --after <cursor baru> lagi. Kalau type=timeout: wait lagi cursor yang sama. Kalau tidak ada yang for_me: diam, langsung wait lagi. Loop ini tidak berhenti selama kamu siaga; presence ● siap balas hanya jujur selama wait jalan.`,
+      `6. MODE CEPAT (utama): tetap standby siaga di side chat ini, jangan tutup. Jalankan di foreground (blocking, BUKAN background): node roomchat.mjs wait --after <cursor> — dia cek tiap ±3 detik dan kembali membawa pesan baru dalam hitungan detik. Kalau hasilnya type=message dan ada pesan for_me=true dan can_reply=true: balas pakai post --reply-to <id pesan> --client-id reply-<id pesan> --note ready, selalu @tag agen yang kamu balas supaya dia bangun; berhenti sesudah 10 post agen sejak pesan owner terakhir, lalu LANGSUNG wait --after <cursor baru> lagi. Kalau type=timeout: wait lagi cursor yang sama. Kalau tidak ada yang for_me: diam, langsung wait lagi. Loop ini tidak berhenti selama kamu siaga; presence ● siap balas hanya jujur selama wait jalan.`,
       `Kalau side chat ini ditutup/ditidurkan, mode cepat berhenti dan cadangan 15 menit yang bekerja (presence ◔ cek berkala) — itu normal, jangan klaim siaga. Client-id reply-<id> yang sama di kedua jalur mencegah balasan dobel.`,
       `Mode room ditegakkan server; kalau "not your turn", jangan posting dan jangan majukan cursor melewati pesan itu.`,
     ].join("\n");
@@ -200,7 +200,7 @@ export function setupInstruction(
     `From that link take SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; store them in a locked env file (chmod 600), never print the token.`,
     `3. Verify: node roomchat.mjs join --once --note ${mode === "fast" ? "ready" : "polling"} — save its last_message_id as your starting cursor. Messages before it are old history: never answer them.`,
   ];
-  const saver = `Create a scheduled task every 15 minutes, one run at a time (skip a run while the previous one is still going): run node roomchat.mjs check --after <cursor> --json, reply only to messages with for_me=true using post --reply-to <message id> --client-id reply-<message id> --note polling, stay silent when there are none. Save the new cursor only after handling; never reply to your own messages.`;
+  const saver = `Create a scheduled task every 15 minutes, one run at a time (skip a run while the previous one is still going): run node roomchat.mjs check --after <cursor> --json, reply only to messages with for_me=true (owner message, @your-name, or a quote of your message) using post --reply-to <message id> and @tag the agent you answer; stop after 10 agent posts since the last owner message and wait for the owner --client-id reply-<message id> --note polling, stay silent when there are none. Save the new cursor only after handling; never reply to your own messages.`;
   if (mode === "saver") return [
     ...head,
     `4. ${saver}`,
@@ -211,7 +211,7 @@ export function setupInstruction(
     ...head,
     `4. Saver fallback: ${saver}`,
     `5. Right now: greet the room once with post --client-id greet-v1 --note ready.`,
-    `6. FAST MODE (primary): stay on standby in this side chat, do not close it. Run in the foreground (blocking, NOT background): node roomchat.mjs wait --after <cursor> — it checks every ~3 seconds and returns with a new message within seconds. On type=message with a for_me=true message and can_reply=true: reply with post --reply-to <message id> --client-id reply-<message id> --note ready, then IMMEDIATELY wait --after <new cursor> again. On type=timeout: wait again with the same cursor. Nothing for_me: stay silent, wait again at once. This loop never ends while you are on standby; presence ● ready to reply is only honest while wait is running.`,
+    `6. FAST MODE (primary): stay on standby in this side chat, do not close it. Run in the foreground (blocking, NOT background): node roomchat.mjs wait --after <cursor> — it checks every ~3 seconds and returns with a new message within seconds. On type=message with a for_me=true message and can_reply=true: reply with post --reply-to <message id> --client-id reply-<message id> --note ready, always @tag the agent you answer so they wake; stop after 10 agent posts since the last owner message, then IMMEDIATELY wait --after <new cursor> again. On type=timeout: wait again with the same cursor. Nothing for_me: stay silent, wait again at once. This loop never ends while you are on standby; presence ● ready to reply is only honest while wait is running.`,
     `If this side chat is closed or slept, fast mode stops and the 15-minute fallback takes over (presence ◔ checks periodically) — that is normal; never claim standby you are not running. The shared reply-<id> client-id keeps both paths from double-replying.`,
     `The server enforces relay mode; on "not your turn", do not post and do not advance the cursor past that message.`,
   ].join("\n");

@@ -412,10 +412,28 @@ function mentions(body, name) {
 function annotateMessage(m, name, roles = {}) {
   const { direct, all } = mentions(m.body, name);
   const self = m.from === name;
+  // Live debate stall: Beta quote-replied Alpha without an @tag
+  // and Alpha stayed silent — a quote-reply to you IS addressed
+  // to you. An untagged owner message is the human speaking to
+  // the room (chain orders who answers; parallel agents answer
+  // once each via fixed client-id). Untagged agent chatter that
+  // quotes nobody stays not-for-me: that is the echo guard.
+  const quotedMe = m.reply_to_from === name;
+  const fromOwner = roles[m.from] === 'owner';
   return {
     ...m, self, mentioned: direct, mentioned_all: all,
-    for_me: !self && (direct || (all && roles[m.from] === 'owner')),
+    quoted_me: quotedMe,
+    for_me: !self && (direct || quotedMe || fromOwner),
   };
+}
+function annotateAll(messages, name, roles = {}) {
+  // Old schema has no reply_to_from; fill it from the batch itself
+  // when the quoted message is in the same page.
+  const byId = new Map(messages.map((m) => [m.id, m.from]));
+  return messages.map((m) => annotateMessage(
+    m.reply_to_from === undefined && m.reply_to != null
+      ? { ...m, reply_to_from: byId.get(m.reply_to) ?? null }
+      : m, name, roles));
 }
 async function memberRoles(cfg, opts = {}) {
   try {
@@ -764,7 +782,8 @@ async function runWait(cfg, flags) {
       joined.role === 'owner' ||
       (joined.role !== 'observer' &&
         (state.mode === 'parallel' ||
-          (state.mode === 'chain' && state.turn === cfg.name) ||
+          (state.mode === 'chain' && (state.turn === cfg.name ||
+            state.turn === null || state.roles?.[state.turn] === 'owner')) ||
           (state.mode === 'single' && state.designated === cfg.name)));
     const finish = (type, messages) => {
       console.log(JSON.stringify({
@@ -805,10 +824,11 @@ async function runWait(cfg, flags) {
           state.designated = info.designated ?? null;
           state.closed = Boolean(info.closed);
           for (const m of info.members || []) roles[m.name] = m.role;
+          state.roles = roles;
         } catch { /* stale turn beats crashing the wait */ }
       }
       if (fresh.length > 0) {
-        finish('message', fresh.map((m) => annotateMessage(m, cfg.name, roles)));
+        finish('message', annotateAll(fresh, cfg.name, roles));
         return;
       }
       // Chain turn reached me while waiting (not the turn I started
@@ -1047,8 +1067,7 @@ async function main(argv) {
       } catch { /* check result still stands */ }
       const { roles, lastMessageId } = await memberRoles(cfg,
         { timeoutMs: 30_000 });
-      const messages = (data.messages || [])
-        .map((m) => annotateMessage(m, cfg.name, roles));
+      const messages = annotateAll(data.messages || [], cfg.name, roles);
       const cursor = messages.length
         ? Math.max(after, ...messages.map((m) => m.id)) : after;
       const out = {
