@@ -51,7 +51,10 @@ pub enum PageSignal {
     /// Usage screen values read off the page itself: weekly
     /// percent used and additional (referral/bonus) tokens left
     /// in millions. Either may be absent; never invented.
-    Usage { weekly_used_pct: Option<u8>, additional_millions: Option<u64> },
+    Usage {
+        weekly_used_pct: Option<u8>,
+        additional_millions: Option<u64>,
+    },
     Idle,
     Working,
     WorkingQuiet,
@@ -79,9 +82,13 @@ pub fn parse_signal(url: &Url) -> Option<PageSignal> {
             "x" => None,
             v => Some(v.parse::<u64>().ok().filter(|n| *n <= 1_000_000)?),
         };
-        if weekly.is_none() && additional.is_none() { return None; }
+        if weekly.is_none() && additional.is_none() {
+            return None;
+        }
         return Some(PageSignal::Usage {
-            weekly_used_pct: weekly, additional_millions: additional });
+            weekly_used_pct: weekly,
+            additional_millions: additional,
+        });
     }
     match token {
         "idle" => Some(PageSignal::Idle),
@@ -150,7 +157,11 @@ impl Tracker {
     }
 
     pub fn apply(&mut self, account_id: &str, signal: PageSignal, now: u64) -> bool {
-        if let PageSignal::Usage { weekly_used_pct, additional_millions } = signal {
+        if let PageSignal::Usage {
+            weekly_used_pct,
+            additional_millions,
+        } = signal
+        {
             let next = (weekly_used_pct, additional_millions);
             let changed = self.usage.get(account_id) != Some(&next);
             self.usage.insert(account_id.to_string(), next);
