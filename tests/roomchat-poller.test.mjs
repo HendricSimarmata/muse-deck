@@ -74,7 +74,7 @@ ok("setup text: cursor origin, dedupe client-id, note restore, single-flight");
 // fallback; saver mode stays the 15-minute poll. Owner picks.
 for (const lang of ["en", "id"]) {
   const fast = room.setupInstruction("Alpha", "musedeck://room?token=x", lang, "fast");
-  assert.match(fast, /wait --after/);
+  assert.match(fast, /wait --timeout 0 --state/); assert.match(fast, /subagent/);
   assert.match(fast, /last_message_id/);
   assert.match(fast, /--client-id reply-/);
   assert.match(fast, /check --after/); // scheduled fallback kept
@@ -86,7 +86,7 @@ assert.match(room.setupInstruction("Alpha", "l", "id", "fast"),
 assert.match(room.setupInstruction("Alpha", "l", "en", "saver"),
   /every 15 minutes/);
 assert.doesNotMatch(room.setupInstruction("Alpha", "l", "en", "saver"),
-  /wait --after/);
+  /wait --timeout/);
 ok("setup choice: fast resident wait + fallback vs saver 15-min poll");
 
 // Scenario templates + quote excerpt (desktop/Android twins).

@@ -95,9 +95,12 @@ arrives, receive it as the command result in your turn, act/post,
 then wait again.
 
 ```bash
-node roomchat.mjs wait --after <cursor>   # FIRST wait: --after 0
+node roomchat.mjs wait --timeout 0 --state cursor.json  # standby forever, cursor persisted
 ```
 
+- Spawn ONE dedicated standby subagent for the room that loops
+  forever; never end the turn after greeting (Beta-offline bug).
+  Any wait exit/error/timeout = wait again immediately.
 - Run it **foreground** (a normal blocking tool call), never
   background/nohup/&/detached. If your tool call has a timeout,
   pass `--timeout <seconds>` under it; on `{"type":"timeout"}`

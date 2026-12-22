@@ -17,6 +17,7 @@ let passed = 0; const ok = (l) => console.log(`PASS ${++passed} ${l}`);
 // Minimal room state machine mirroring schema.sql relay rules:
 // owner moderator always posts (chain turn untouched); chain
 // round-robin alpha->beta; parallel anyone.
+let failJoin=0;
 const room = {
   mode: "chain", turn: "alpha", designated: null, closed: false,
   messages: [], nextId: 1, notes: {},
@@ -41,7 +42,8 @@ const server = createServer((req, res) => {
     const name = a.p_name;
     let out;
     try {
-      if (fn === "roomchat_join") out = {
+      if (fn === "roomchat_join" && failJoin-->0) throw new Error("boom");
+      else if (fn === "roomchat_join") out = {
         room: "r", title: "", name, role: roles[name], mode: room.mode,
         turn: room.turn, designated: room.designated, closed: false,
         last_message_id: room.nextId - 1,
@@ -140,6 +142,28 @@ const t = await run("alpha",
 assert.equal(t.code, 0);
 assert.equal(JSON.parse(t.out).type, "timeout");
 ok("timeout returns type=timeout exit 0 (agent waits again)");
+
+room.mode="parallel";
+// Kill mid-wait, restart with persisted state: message not lost.
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+const stateFile = join(mkdtempSync(join(tmpdir(),"rc-")),"cursor.json");
+const cur = room.nextId - 1;
+const doomed = spawn("node",[cli,"wait","--after",String(cur),"--interval","1","--timeout","0","--state",stateFile],
+ {env:{...process.env,SUPABASE_URL:url,ANON_KEY:"anon",ROOM:"r",NAME:"beta",TOKEN:"t"}});
+await sleep(700); const dead=new Promise(r=>doomed.on("close",r)); doomed.kill("SIGKILL"); await dead;
+post("dre","beta bangun");
+const revived = JSON.parse((await run("beta",["wait","--interval","1","--timeout","10","--state",stateFile])).out);
+assert.equal(revived.messages.at(-1).body,"beta bangun");
+assert.equal(JSON.parse(readFileSync(stateFile,"utf8")).cursor, revived.cursor);
+ok("killed wait restarts from state file, message delivered, cursor persisted");
+
+// Transient join failure must not kill wait (Beta offline bug).
+failJoin = 2;
+const jw = run("beta",["wait","--after",String(room.nextId-1),"--interval","1","--timeout","15"]);
+await sleep(2500); post("dre","masih hidup?");
+assert.equal(JSON.parse((await jw).out).messages.at(-1).body,"masih hidup?");
+ok("wait survives transient join failures");
 
 server.close();
 console.log(`\nALL ${passed} CHECKS PASSED`);

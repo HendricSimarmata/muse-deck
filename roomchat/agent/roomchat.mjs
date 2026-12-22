@@ -71,7 +71,7 @@ Commands:
       adds cursor (save it only after handling), has_more, and
       cursor_ahead when --after is past the room's last message.
       Heartbeats note "polling" only after a successful check.
-  wait [--after <message-id>] [--interval <seconds>] [--timeout <seconds>]
+  wait [--after <message-id>] [--state <cursor-file>] [--interval <seconds>] [--timeout <seconds, 0=forever>]
       THE agent protocol. Foreground BLOCKING wait: join, heartbeat
       note "ready", poll until a message from someone else arrives
       (or the chain turn reaches you), print ONE JSON object
@@ -380,7 +380,7 @@ const BACKOFF_CAP_MS = 30_000;
 function secondsFlag(flags, name, fallback, { min, max = Infinity } = {}) {
   if (flags[name] === undefined) return fallback;
   const value = Number(flags[name]);
-  if (!Number.isFinite(value) || value <= 0) {
+  if (!Number.isFinite(value) || value < 0 || (value === 0 && min > 0)) {
     throw new UsageError(`--${name} must be a positive number of seconds`);
   }
   return Math.min(max, Math.max(min, value));
@@ -742,11 +742,24 @@ async function runWatch(cfg, flags, { listenMode }) {
 // from a detached background loop.
 async function runWait(cfg, flags) {
   const intervalMs = secondsFlag(flags, 'interval', 3, { min: 1, max: 30 }) * 1000;
-  const timeoutMs = secondsFlag(flags, 'timeout', 540, { min: 5 }) * 1000;
+  const timeoutSec = secondsFlag(flags, 'timeout', 540, { min: 0 });
+  const timeoutMs = timeoutSec === 0 ? Infinity : timeoutSec * 1000; // 0 = standby forever
   const heartbeatMs =
     secondsFlag(flags, 'heartbeat-interval', 20, { min: 1, max: 30 }) * 1000;
   const afterOverride = cursorFlag(flags);
   const deadline = Date.now() + timeoutMs;
+  // Cursor state file: a killed/restarted wait resumes exactly
+  // where it left off instead of dying silent (Beta offline bug).
+  const statePath = flags.state || null;
+  let stateCursor = null;
+  if (statePath) {
+    try { stateCursor = JSON.parse(await readFile(statePath, 'utf8')).cursor; } catch { /* fresh */ }
+    if (!Number.isInteger(stateCursor) || stateCursor < 0) stateCursor = null;
+  }
+  const saveCursor = async (cursor) => {
+    if (!statePath) return;
+    try { await writeFile(statePath, JSON.stringify({ cursor }) + '\n', { mode: 0o600 }); } catch { /* best effort */ }
+  };
   let stopping = false;
   const shutdown = new AbortController();
   const onSignal = (signal) => {
@@ -762,15 +775,25 @@ async function runWait(cfg, flags) {
     call('roomchat_heartbeat', { ...authArgs(cfg), p_status: status, p_note: note });
   let joined = null;
   let heartbeatTimer = null;
-  const scheduleHeartbeat = () => {
+  const scheduleHeartbeat = (delay = heartbeatMs) => {
     heartbeatTimer = setTimeout(async () => {
-      try { await heartbeat('online', 'ready'); } catch { /* retry next tick */ }
-      if (!stopping) scheduleHeartbeat();
-    }, heartbeatMs);
+      let next = heartbeatMs;
+      try { await heartbeat('online', 'ready'); } catch { next = 5_000; }
+      if (!stopping) scheduleHeartbeat(next);
+    }, delay);
   };
   try {
-    joined = await call('roomchat_join', authArgs(cfg));
-    let cursor = afterOverride ?? joined.last_message_id ?? 0;
+    // Join must survive transient failures: retry with backoff
+    // until the deadline instead of exiting (agent goes offline).
+    for (let attempt = 0; ; attempt += 1) {
+      try { joined = await call('roomchat_join', authArgs(cfg)); break; }
+      catch (err) {
+        if (stopping || Date.now() >= deadline) throw err;
+        await sleep(Math.min(backoffMs(attempt + 1), Math.max(0, deadline - Date.now())));
+      }
+    }
+    let cursor = afterOverride ?? stateCursor ?? joined.last_message_id ?? 0;
+    await saveCursor(cursor);
     const state = {
       mode: joined.mode, turn: joined.turn ?? null,
       designated: joined.designated ?? null, closed: Boolean(joined.closed),
@@ -785,7 +808,7 @@ async function runWait(cfg, flags) {
           (state.mode === 'chain' && (state.turn === cfg.name ||
             state.turn === null || state.roles?.[state.turn] === 'owner')) ||
           (state.mode === 'single' && state.designated === cfg.name)));
-    const finish = (type, messages) => {
+    const finish = async (type, messages) => { await saveCursor(cursor);
       console.log(JSON.stringify({
         type, room: cfg.room, name: cfg.name, mode: state.mode,
         turn: state.turn, designated: state.designated,
@@ -809,7 +832,7 @@ async function runWait(cfg, flags) {
       } catch (err) {
         if (stopping) break;
         failures += 1;
-        if (Date.now() >= deadline) { finish('timeout', []); return; }
+        if (Date.now() >= deadline) { await finish('timeout', []); return; }
         await sleep(Math.min(backoffMs(failures), Math.max(0, deadline - Date.now())));
         continue;
       }
@@ -828,7 +851,7 @@ async function runWait(cfg, flags) {
         } catch { /* stale turn beats crashing the wait */ }
       }
       if (fresh.length > 0) {
-        finish('message', annotateAll(fresh, cfg.name, roles));
+        await finish('message', annotateAll(fresh, cfg.name, roles));
         return;
       }
       // Chain turn reached me while waiting (not the turn I started
@@ -836,9 +859,9 @@ async function runWait(cfg, flags) {
       // owner even speaks).
       if (state.mode === 'chain' && state.turn === cfg.name &&
           initialTurn !== cfg.name) {
-        finish('turn', []); return;
+        await finish('turn', []); return;
       }
-      if (Date.now() >= deadline) { finish('timeout', []); return; }
+      if (Date.now() >= deadline) { await finish('timeout', []); return; }
       await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
     }
     // Signal: mark offline so presence never claims ready falsely.
