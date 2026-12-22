@@ -1126,3 +1126,6 @@ html[data-theme="dark"] .room-warn { background: rgba(255,159,10,.18); }
 .room-quote-chip.hidden{display:none}
 .room-msg-quote{border-left:3px solid var(--accent,#0071e3);background:rgba(127,127,127,.12);border-radius:6px;padding:4px 8px;margin-top:4px;font-size:.8125rem;color:var(--ink-2);overflow-wrap:anywhere}
 .room-reply-btn{margin-left:auto}
+
+.account-main { display: flex; flex-direction: column; min-width: 0; line-height: 1.15; }
+.account-usage { font-size: 10px; opacity: .65; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -25,6 +25,10 @@ interface Account {
   agent_status?: unknown;
   /** Unix seconds when the current agent status began. */
   statusSince?: number | null;
+  /** Usage from the account's own Muse Usage screen; null
+   *  until seen. Never estimated. */
+  weeklyUsedPct?: number | null;
+  additionalMillions?: number | null;
   /** Auto-approve settings for this account (off by default). */
   autoApprove?: AutoApproveConfig;
   /** Folder grouping this account, or null/undefined ungrouped. */
@@ -2305,6 +2309,20 @@ function maybeRenderAzRail(snap: Snapshot) {
   renderAzRail(filteredAccounts(snap));
 }
 
+function usageLine(account: Account): string {
+  const parts: string[] = [];
+  if (typeof account.weeklyUsedPct === "number") {
+    parts.push(t("usageWeeklyLeft", { pct: 100 - account.weeklyUsedPct }));
+  }
+  if (typeof account.additionalMillions === "number") {
+    const m = account.additionalMillions;
+    const amount = m >= 1000 ? `${(m / 1000).toFixed(m % 1000 ? 1 : 0)}B`
+      : `${m}M`;
+    parts.push(t("usageBonus", { amount }));
+  }
+  return parts.join(" · ");
+}
+
 function buildAccountRow(account: Account, index: number, inFolder = false): HTMLLIElement {
   const snap = snapshot as Snapshot;
   const li = document.createElement("li");
@@ -2342,6 +2360,7 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
     </span>
     <span class="account-main">
       <span class="account-name">${escapeHtml(account.name)}</span>
+      <span class="account-usage" title="${escapeHtml(usageLine(account) || t("usageUnknown"))}">${escapeHtml(usageLine(account) || "—")}</span>
     </span>
     <span class="country-code" aria-hidden="true">${escapeHtml(currentCountryCode || "—")}</span>
     <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"

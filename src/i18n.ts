@@ -807,6 +807,9 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   accountSlept: { en: "Account put to sleep. Its login stays saved; click it to wake.", id: "Akun ditidurkan. Login-nya tetap tersimpan; klik untuk membangunkan." },
   sessionActive: { en: "Signed in", id: "Sudah login" },
   lastActive: { en: "Last active {when}", id: "Terakhir aktif {when}" },
+  usageWeeklyLeft: { en: "Weekly {pct}% left", id: "Mingguan sisa {pct}%" },
+  usageBonus: { en: "Bonus {amount}", id: "Bonus {amount}" },
+  usageUnknown: { en: "Usage — open Settings › Usage in this account once", id: "Token — buka Setelan › Usage di akun ini sekali" },
   quotaNote: {
     en: "Muse does not offer a stable way for other apps to read account quota/credits, so Muse Deck shows session status and last active instead of inventing numbers.",
     id: "Muse tidak menyediakan jalur stabil bagi aplikasi lain untuk membaca kuota/kredit akun, jadi Muse Deck menampilkan status sesi dan terakhir aktif daripada mengarang angka.",

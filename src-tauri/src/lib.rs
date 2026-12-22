@@ -255,6 +255,11 @@ struct AccountSnapshot {
     /// derivation (working, no page change > 10 min), so the
     /// shell labels the radar as an estimate.
     agent_status: radar::AgentStatus,
+    /// Usage read off the account's own Muse Usage screen by
+    /// the page probe; null until that screen has been seen.
+    /// Never estimated.
+    weekly_used_pct: Option<u8>,
+    additional_millions: Option<u64>,
     /// Unix seconds when the current agent status began; null
     /// while unknown.
     status_since: Option<u64>,
@@ -854,6 +859,8 @@ fn snapshot(app: &AppHandle) -> Snapshot {
                     },
                     agent_status,
                     status_since,
+                    weekly_used_pct: radar.usage(&account.id).0,
+                    additional_millions: radar.usage(&account.id).1,
                     account: account.clone(),
                 }
             })

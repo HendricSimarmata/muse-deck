@@ -48,6 +48,10 @@ pub enum AgentStatus {
 /// the last-change clock, which is what lets stuck be derived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageSignal {
+    /// Usage screen values read off the page itself: weekly
+    /// percent used and additional (referral/bonus) tokens left
+    /// in millions. Either may be absent; never invented.
+    Usage { weekly_used_pct: Option<u8>, additional_millions: Option<u64> },
     Idle,
     Working,
     WorkingQuiet,
@@ -63,7 +67,23 @@ pub fn is_signal(url: &Url) -> bool {
 /// segments or unknown tokens are refused (the navigation is still
 /// denied by the caller).
 pub fn parse_signal(url: &Url) -> Option<PageSignal> {
-    match url.path().strip_prefix(SIGNAL_PREFIX)? {
+    let token = url.path().strip_prefix(SIGNAL_PREFIX)?;
+    if let Some(rest) = token.strip_prefix("usage-") {
+        // usage-w<0..100|x>-a<millions|x>, exact shape only.
+        let (w, a) = rest.split_once("-a")?;
+        let weekly = match w.strip_prefix('w')? {
+            "x" => None,
+            v => Some(v.parse::<u8>().ok().filter(|n| *n <= 100)?),
+        };
+        let additional = match a {
+            "x" => None,
+            v => Some(v.parse::<u64>().ok().filter(|n| *n <= 1_000_000)?),
+        };
+        if weekly.is_none() && additional.is_none() { return None; }
+        return Some(PageSignal::Usage {
+            weekly_used_pct: weekly, additional_millions: additional });
+    }
+    match token {
         "idle" => Some(PageSignal::Idle),
         "working" => Some(PageSignal::Working),
         "working-quiet" => Some(PageSignal::WorkingQuiet),
@@ -118,13 +138,24 @@ impl Entry {
 #[derive(Debug, Default)]
 pub struct Tracker {
     entries: HashMap<String, Entry>,
+    usage: HashMap<String, (Option<u8>, Option<u64>)>,
 }
 
 impl Tracker {
     /// Apply one page signal for an account Rust already validated.
     /// Returns true when the shell-visible status changed and a
     /// fresh snapshot should be emitted.
+    pub fn usage(&self, account_id: &str) -> (Option<u8>, Option<u64>) {
+        self.usage.get(account_id).copied().unwrap_or((None, None))
+    }
+
     pub fn apply(&mut self, account_id: &str, signal: PageSignal, now: u64) -> bool {
+        if let PageSignal::Usage { weekly_used_pct, additional_millions } = signal {
+            let next = (weekly_used_pct, additional_millions);
+            let changed = self.usage.get(account_id) != Some(&next);
+            self.usage.insert(account_id.to_string(), next);
+            return changed;
+        }
         let before = self.view(account_id, now);
         let entry = self.entries.entry(account_id.to_string()).or_insert(Entry {
             status: AgentStatus::Unknown,
@@ -133,6 +164,7 @@ impl Tracker {
             stuck_reported: false,
         });
         let next = match signal {
+            PageSignal::Usage { .. } => unreachable!("handled above"),
             PageSignal::Idle => AgentStatus::Idle,
             PageSignal::Working | PageSignal::WorkingQuiet => AgentStatus::Working,
             PageSignal::WaitingApproval => AgentStatus::WaitingApproval,
@@ -177,10 +209,12 @@ impl Tracker {
     /// a stale working entry must not resurrect as stuck on wake.
     pub fn forget(&mut self, account_id: &str) {
         self.entries.remove(account_id);
+        self.usage.remove(account_id);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.usage.clear();
     }
 
     /// True once per account when it newly crosses into derived
@@ -305,8 +339,35 @@ pub fn init_script() -> &'static str {
     location.assign('/__muse-deck-agent/' + token);
   }
 
+  var lastUsage = null;
+  function scanUsage() {
+    // Honest source: the account's own Usage screen text only.
+    // Weekly bar shows percent used; additional (referral/bonus)
+    // tokens show an amount left. Absent text = no signal, the
+    // shell shows an em dash instead of inventing numbers.
+    var text = (document.body && document.body.innerText || '')
+      .slice(0, 20000);
+    var weekly = null, additional = null;
+    var wm = text.match(/(\d{1,3})%\s*(used|terpakai)[\s\S]{0,80}?(weekly|mingguan|resets)/i) ||
+      text.match(/(weekly|mingguan)[\s\S]{0,80}?(\d{1,3})%\s*(used|terpakai)/i);
+    if (wm) weekly = Number(wm[1].length <= 3 && /^\d+$/.test(wm[1]) ? wm[1] : wm[2]);
+    var am = text.match(/additional tokens[\s\S]{0,120}?([\d.]+)\s*([BMK])?\s*tokens?\s*(left|remaining)/i) ||
+      text.match(/([\d.]+)\s*([BMK])\s*tokens?\s*left/i);
+    if (am) {
+      var mult = am[2] === 'B' ? 1000 : am[2] === 'K' ? 0.001 : 1;
+      additional = Math.round(parseFloat(am[1]) * mult);
+    }
+    if (weekly === null && additional === null) return;
+    var token = 'usage-w' + (weekly === null ? 'x' : weekly) +
+      '-a' + (additional === null ? 'x' : additional);
+    if (token === lastUsage) return;
+    lastUsage = token;
+    location.assign('/__muse-deck-agent/' + token);
+  }
+
   function scan() {
     if (document.readyState !== 'complete') return;
+    try { scanUsage(); } catch (e) {}
     var raw = null;
     try { raw = classify(); } catch (e) { return; }
     if (raw === 'waiting-approval') {
@@ -359,6 +420,43 @@ mod tests {
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn usage_signal_is_strictly_shaped() {
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w3-a1000")),
+            Some(PageSignal::Usage {
+                weekly_used_pct: Some(3),
+                additional_millions: Some(1000)
+            })
+        );
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wx-a250")),
+            Some(PageSignal::Usage {
+                weekly_used_pct: None,
+                additional_millions: Some(250)
+            })
+        );
+        for raw in [
+            "https://muse.ai/__muse-deck-agent/usage-w101-a1",
+            "https://muse.ai/__muse-deck-agent/usage-wx-ax",
+            "https://muse.ai/__muse-deck-agent/usage-3-1000",
+            "https://muse.ai/__muse-deck-agent/usage-w3-a99999999",
+        ] {
+            assert_eq!(parse_signal(&url(raw)), None, "{raw}");
+        }
+        let mut tracker = Tracker::default();
+        assert!(tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Some(3),
+                additional_millions: Some(1000)
+            },
+            10
+        ));
+        assert_eq!(tracker.usage("a"), (Some(3), Some(1000)));
+        assert_eq!(tracker.usage("b"), (None, None));
     }
 
     #[test]
