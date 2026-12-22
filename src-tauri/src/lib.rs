@@ -2,6 +2,7 @@ mod altroute;
 mod autoapprove;
 mod autofill;
 mod backup;
+mod bridge;
 mod cookie;
 mod diag;
 mod download;
@@ -4949,6 +4950,82 @@ async fn broadcast_to_account(
         .map_err(|e| format!("Could not deliver: {e}"))
 }
 
+
+/// In-app room bridge: ask one account in its own chat and return
+/// its reply text. The page script (bridge.rs) injects the prompt
+/// and watches for a stable reply; Rust polls its state. Same
+/// gates as broadcast: awake account, route proven, app unlocked.
+#[tauri::command]
+async fn bridge_ask(app: AppHandle, account_id: String, prompt: String) -> Result<String, String> {
+    if prompt.trim().is_empty() {
+        return Err("Message is empty.".into());
+    }
+    let (account, allowed) = {
+        let state = app.state::<AppState>();
+        let allowed =
+            state.machine.lock().unwrap().traffic_allowed() && !*state.locked.lock().unwrap();
+        let store = state.store.lock().unwrap();
+        (
+            store.state.accounts.iter().find(|a| a.id == account_id).cloned(),
+            allowed,
+        )
+    };
+    let account = account.ok_or("That account no longer exists.")?;
+    if account.sleeping {
+        return Err("Account is sleeping.".into());
+    }
+    if !allowed {
+        return Err("Route is blocked (fail-closed).".into());
+    }
+    create_account_webview(&app, &account)?;
+    let webview = app
+        .get_webview(&account_label(&account.id))
+        .ok_or("Account view not ready.")?;
+    let nonce = format!("b{}-{}", now_secs(), account.id.chars().filter(|c| c.is_alphanumeric()).take(12).collect::<String>());
+    webview
+        .eval(bridge::ask_script(&prompt, &nonce))
+        .map_err(|e| format!("Could not deliver: {e}"))?;
+    // Poll the page job; replies can take minutes on long tasks.
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let script = bridge::poll_script(&nonce);
+        if webview
+            .eval_with_callback(script, move |v| {
+                let _ = tx.send(v);
+            })
+            .is_err()
+        {
+            continue;
+        }
+        let raw = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_default();
+        // wry hands back the JSON-encoded result string.
+        let inner: String = serde_json::from_str(&raw).unwrap_or(raw);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&inner) else {
+            continue;
+        };
+        match v.get("status").and_then(|x| x.as_str()) {
+            Some("done") => {
+                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                if text.is_empty() {
+                    return Err("The account replied with no readable text.".into());
+                }
+                return Ok(text);
+            }
+            Some("error") => {
+                return Err(format!(
+                    "Bridge failed: {}",
+                    v.get("error").and_then(|x| x.as_str()).unwrap_or("unknown")
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err("Timed out waiting for the account to reply.".into())
+}
+
 #[tauri::command]
 async fn export_chat(app: AppHandle, account_id: String) -> Result<(), String> {
     let account = {
@@ -6637,6 +6714,7 @@ pub fn run() {
             set_view_bounds,
             nav_action,
             broadcast_to_account,
+            bridge_ask,
             export_chat,
             find_in_page,
             ping_profile,
