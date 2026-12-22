@@ -1351,6 +1351,7 @@ mod tests {
     fn sanitized_config_caps_and_force_off() {
         let raw = AutoApproveConfig {
             enabled: true,
+            smart: true,
             warned: true,
             trusted_sites: vec![
                 "example.com".to_string(),
