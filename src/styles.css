@@ -1134,3 +1134,6 @@ html[data-theme="dark"] .room-warn { background: rgba(255,159,10,.18); }
 .room-media-file-icon { font-size: 2rem; line-height: 1.2; }
 .room-media-text { max-width: min(100%, 480px); max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--fill); border-radius: 10px; padding: 8px 10px; font-size: 0.8125rem; margin: 0; }
 .room-media-download { align-self: flex-start; }
+.room-export-bar { margin: 8px 0; }
+.room-import-preview { border: 1px solid var(--border, rgba(127,127,127,.35)); border-radius: 12px; padding: 10px 12px; margin: 8px 0; }
+.room-import-list { max-height: 320px; overflow: auto; display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }

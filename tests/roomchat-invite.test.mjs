@@ -133,7 +133,10 @@ assert.match(room, /validateMediaFile/);
 assert.match(room, /URL\.createObjectURL/);
 assert.match(room, /URL\.revokeObjectURL/);
 assert.match(room, /a\.download = cached\.name/);
-assert.match(room, /video\.controls = true/);
+// CSP img-src 'self' data: blocks blob: previews (broken PNG icon
+// field bug): images preview via data:, video is icon + download.
+assert.match(room, /img\.src = cached\.dataUrl/);
+assert.doesNotMatch(room, /img\.src = cached\.url/);
 assert.match(css, /\.room-msg-media img, \.room-msg-media video/);
 assert.ok(!/storage\/v1|getPublicUrl|createSignedUrl/.test(room),
   "media must not use a Storage bucket");

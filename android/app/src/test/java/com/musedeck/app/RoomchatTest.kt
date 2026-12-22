@@ -262,7 +262,7 @@ class RoomchatTest {
         for (action in listOf(
             "close", "reopen", "delete", "leave", "rename_room",
             "rotate_token", "rename_member", "remove_member",
-            "task_edit", "task_delete"
+            "task_edit", "task_delete", "set_role"
         )) {
             assertTrue(action, oldSchemaBlocks(action, oldSchema = true))
             assertFalse(action, oldSchemaBlocks(action, oldSchema = false))
@@ -393,5 +393,133 @@ class RoomchatTest {
         assertEquals("halo dunia", quoteExcerpt("  halo\n\n dunia  "))
         assertTrue(quoteExcerpt("x".repeat(300)).length <= 121)
         assertTrue(quoteExcerpt("x".repeat(300)).endsWith("…"))
+    }
+    @Test
+    fun `png sent as generic file still previews as image`() {
+        // Field bug: kind "file" + octet-stream PNG was rejected
+        // by parseMediaMeta / rendered as a file icon.
+        val meta = parseMediaMeta(
+            JSONObject(
+                "{\"id\":\"m1\",\"kind\":\"file\"," +
+                    "\"mime\":\"application/octet-stream\"," +
+                    "\"name\":\"screenshot.PNG\",\"size\":1234," +
+                    "\"sha256\":\"" + "b".repeat(64) + "\"}"
+            )
+        )
+        assertEquals("screenshot.PNG", meta?.name)
+        assertEquals(
+            MediaRenderPlan.IMAGE,
+            mediaRenderPlan(meta!!.kind, meta.mime, meta.name)
+        )
+        assertEquals(
+            "image/png",
+            effectiveMediaMime(meta.mime, meta.name)
+        )
+        assertEquals(
+            MediaRenderPlan.IMAGE,
+            mediaRenderPlan("image", "image/jpeg", "x.bin")
+        )
+        assertEquals(
+            MediaRenderPlan.VIDEO,
+            mediaRenderPlan("file", "application/octet-stream", "a.mp4")
+        )
+        assertEquals(
+            MediaRenderPlan.TEXT,
+            mediaRenderPlan("file", "application/octet-stream", "a.md")
+        )
+        assertEquals(
+            MediaRenderPlan.FILE,
+            mediaRenderPlan("file", "application/zip", "a.zip")
+        )
+        // Kind/mime omitted entirely still parses.
+        val bare = parseMediaMeta(
+            JSONObject(
+                "{\"id\":\"m2\",\"name\":\"foto.png\"," +
+                    "\"size\":10,\"sha256\":\"" +
+                    "c".repeat(64) + "\"}"
+            )
+        )
+        assertEquals("file", bare?.kind)
+        assertEquals(
+            MediaRenderPlan.IMAGE,
+            mediaRenderPlan(bare!!.kind, bare.mime, bare.name)
+        )
+    }
+
+    @Test
+    fun `observer role toggles only agent and observer`() {
+        assertEquals("observer", toggledMemberRole("agent"))
+        assertEquals("agent", toggledMemberRole("observer"))
+        assertNull(toggledMemberRole("owner"))
+        assertNull(toggledMemberRole(""))
+        assertNull(toggledMemberRole("unknown"))
+    }
+
+    @Test
+    fun `invite file names and contents`() {
+        assertEquals("invite-Sari.txt", inviteFileName("Sari", "txt"))
+        assertEquals("invite-bot-1.env", inviteFileName("bot-1", ".env"))
+        assertEquals(
+            "invite-member.txt", inviteFileName("///", "exe")
+        )
+        val link = "musedeck://room?room=r&name=Sari&token=rc_x"
+        val txt = inviteTxtContent("Sari", "Tim A", link, true)
+        assertTrue(txt.contains("Sari"))
+        assertTrue(txt.contains(link))
+        assertTrue(txt.contains("RAHASIA"))
+        val env = inviteEnvContent(link)
+        assertTrue(env.contains("ROOM_INVITE='$link'"))
+    }
+
+    @Test
+    fun `chat export whitelists fields and round-trips`() {
+        val members = org.json.JSONArray(
+            "[{\"name\":\"Budi\",\"role\":\"owner\"," +
+                "\"token\":\"rc_secret\"},{\"name\":\"Sari\"," +
+                "\"role\":\"observer\"}]"
+        )
+        val messages = listOf(
+            JSONObject(
+                "{\"id\":7,\"from\":\"Sari\",\"body\":\"halo\"," +
+                    "\"created_at\":\"2026-12-22T10:00:00Z\"," +
+                    "\"reply_to\":0,\"token\":\"rc_secret\"}"
+            ),
+            JSONObject(
+                "{\"id\":8,\"from\":\"Budi\",\"body\":\"\"," +
+                    "\"created_at\":\"2026-12-22T10:01:00Z\"," +
+                    "\"media\":{\"id\":\"m1\",\"kind\":\"file\"," +
+                    "\"mime\":\"application/octet-stream\"," +
+                    "\"name\":\"shot.png\",\"size\":99," +
+                    "\"sha256\":\"" + "d".repeat(64) + "\"}}"
+            )
+        )
+        val json = buildRoomExportJson(
+            "tim-a-x", "Tim A", "parallel",
+            "2026-12-23T00:00:00Z", members, null, messages
+        )
+        // No credential material may enter an export file.
+        assertFalse(json.contains("rc_secret"))
+        assertFalse(json.contains("anon"))
+        val back = parseRoomExport(json)
+        assertEquals("tim-a-x", back?.slug)
+        assertEquals(2, back?.messages?.size)
+        assertEquals("halo", back?.messages?.get(0)?.body)
+        assertEquals("shot.png", back?.messages?.get(1)?.mediaName)
+        assertNull(parseRoomExport("bukan json"))
+        assertNull(parseRoomExport("{\"format\":\"lain\"}"))
+        assertNull(parseRoomExport(""))
+        val body = importMessageBody(back!!.messages[1], true)
+        assertTrue(body.contains("[Impor] Budi"))
+        assertTrue(body.contains("shot.png"))
+        assertTrue(body.contains("tidak ikut terimpor"))
+        // Deterministic: re-import dedupes on the server.
+        assertEquals(
+            importClientId("tim-a-x", back.messages[0]),
+            importClientId("tim-a-x", back.messages[0])
+        )
+        assertTrue(
+            importClientId("tim-a-x", back.messages[0])
+                .startsWith("import-")
+        )
     }
 }

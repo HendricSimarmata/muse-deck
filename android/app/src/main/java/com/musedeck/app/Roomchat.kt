@@ -379,7 +379,7 @@ fun roomClosedFromInfo(obj: JSONObject?): Boolean {
 val NEW_SCHEMA_ROOM_ACTIONS = setOf(
     "close", "reopen", "delete", "leave", "rename_room",
     "rotate_token", "rename_member", "remove_member",
-    "task_edit", "task_delete"
+    "task_edit", "task_delete", "set_role"
 )
 
 /** True when [action] cannot work until schema.sql is re-Run. */
@@ -578,17 +578,60 @@ data class RoomMediaMeta(
 fun parseMediaMeta(obj: JSONObject?): RoomMediaMeta? {
     if (obj == null) return null
     val id = obj.optString("id").trim()
+    // Generic attachments arrive as kind "file" (and older rows
+    // may omit kind/mime entirely). Rejecting them here made the
+    // attachment vanish from the stream — a PNG uploaded as a
+    // generic file showed nothing at all, not even an icon.
+    // mediaRenderPlan decides the preview from kind/mime/name.
     val kind = obj.optString("kind").trim()
+        .lowercase(Locale.US).ifEmpty { "file" }
     val mime = obj.optString("mime").trim()
+        .ifEmpty { "application/octet-stream" }
     val name = obj.optString("name").trim()
     val size = obj.optLong("size", 0L)
     val sha = obj.optString("sha256").trim()
-    if (id.isEmpty() || kind !in listOf("image", "video") ||
-        mime.isEmpty() || name.isEmpty() || size <= 0 || sha.length != 64
+    if (id.isEmpty() || kind !in listOf("image", "video", "file") ||
+        name.isEmpty() || size <= 0 || sha.length != 64
     ) {
         return null
     }
     return RoomMediaMeta(id, kind, mime, name, size, sha)
+}
+
+/** How an attachment previews in the stream. */
+enum class MediaRenderPlan { IMAGE, VIDEO, TEXT, FILE }
+
+private val IMAGE_EXTS = setOf(
+    "png", "jpg", "jpeg", "webp", "gif", "bmp"
+)
+private val VIDEO_EXTS = setOf("mp4", "webm", "mov")
+private val TEXT_EXTS = setOf("txt", "md", "log", "csv", "json")
+
+/**
+ * Preview plan from kind, mime, AND file-name extension. The
+ * extension fallback is the point: a PNG sent as a generic
+ * "file" with mime application/octet-stream (agent uploads do
+ * this) must still preview as an image, not a broken/file icon.
+ * Mirrors desktop mediaRenderPlan plus the extension fallback.
+ */
+fun mediaRenderPlan(
+    kind: String,
+    mime: String,
+    name: String
+): MediaRenderPlan {
+    val k = kind.trim().lowercase(Locale.US)
+    val m = mime.trim().lowercase(Locale.US)
+    val ext = name.substringAfterLast('.', "")
+        .lowercase(Locale.US)
+    return when {
+        k == "image" || m.startsWith("image/") ||
+            ext in IMAGE_EXTS -> MediaRenderPlan.IMAGE
+        k == "video" || m.startsWith("video/") ||
+            ext in VIDEO_EXTS -> MediaRenderPlan.VIDEO
+        m.startsWith("text/") || ext in TEXT_EXTS ->
+            MediaRenderPlan.TEXT
+        else -> MediaRenderPlan.FILE
+    }
 }
 
 /** Why a picked file cannot be sent; the UI explains it plainly. */
@@ -657,4 +700,288 @@ fun formatMediaBytes(sizeBytes: Long): String = when {
     else -> String.format(
         Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0)
     )
+}
+
+/**
+ * Role an owner may switch a member to via roomchat_set_role
+ * (owner-only RPC), or null when the member's role cannot be
+ * toggled (owner, unknown). Agent <-> observer only.
+ */
+fun toggledMemberRole(role: String): String? =
+    when (role.trim().lowercase(Locale.US)) {
+        "agent" -> "observer"
+        "observer" -> "agent"
+        else -> null
+    }
+
+// ---------------- invite files (.txt / .env) ----------------
+// The invite link carries the member token, so it is never
+// rendered on screen any more: copy, save-to-file, or share the
+// file. These builders are the file contents; the token only
+// exists inside the file/clipboard, never in a visible field.
+
+/** Safe invite file name, e.g. "invite-Sari.txt". */
+fun inviteFileName(memberName: String, extension: String): String {
+    val safe = memberName.replace(Regex("[^A-Za-z0-9_.-]"), "-")
+        .trim('-', '.').ifEmpty { "member" }
+    val ext = extension.trim().trimStart('.')
+        .lowercase(Locale.US)
+        .takeIf { it == "txt" || it == "env" } ?: "txt"
+    return "invite-$safe.$ext"
+}
+
+/** Human invite .txt: who it is for, the secret warning, link. */
+fun inviteTxtContent(
+    memberName: String,
+    roomTitle: String,
+    link: String,
+    indonesian: Boolean
+): String = if (indonesian) {
+    "Link undangan roomchat untuk $memberName" +
+        (if (roomTitle.isNotBlank()) " — room \"$roomTitle\"" else "") +
+        "\n\nRAHASIA: siapa pun yang memegang link ini bisa " +
+        "masuk dan posting sebagai $memberName. Kirim hanya " +
+        "ke $memberName, jangan dibagikan ke orang lain.\n\n" +
+        "$link\n"
+} else {
+    "Roomchat invite link for $memberName" +
+        (if (roomTitle.isNotBlank()) " — room \"$roomTitle\"" else "") +
+        "\n\nSECRET: anyone holding this link can join and " +
+        "post as $memberName. Send it only to $memberName; " +
+        "do not share it with anyone else.\n\n$link\n"
+}
+
+/** Machine invite .env for agents: ROOM_INVITE='...' only. */
+fun inviteEnvContent(link: String): String =
+    "# Muse Deck roomchat invite (secret — do not share)\n" +
+        "ROOM_INVITE='" + link.replace("'", "'\\''") + "'\n"
+
+// ---------------- room chat export / import ----------------
+// Export is a whitelist JSON envelope: messages, member
+// names/roles, tasks. Tokens, the anon key, and the Supabase
+// URL are NEVER written — an export is safe to share as a
+// transcript, and importing it cannot resurrect credentials.
+// Attachment bytes are not embedded; only their metadata is
+// noted, and import says so on the re-posted message.
+
+const val ROOM_EXPORT_FORMAT = "musedeck-roomchat-export"
+const val ROOM_EXPORT_MAX_MESSAGES = 10000
+
+data class RoomExportMessage(
+    val id: Long,
+    val from: String,
+    val body: String,
+    val createdAt: String,
+    val replyTo: Long,
+    val mediaName: String
+)
+
+data class RoomExport(
+    val slug: String,
+    val title: String,
+    val messages: List<RoomExportMessage>
+)
+
+/**
+ * Build the export JSON from raw server rows. Only whitelisted
+ * fields are copied, so a stray token/anon field in a server
+ * row can never leak into the file.
+ */
+fun buildRoomExportJson(
+    slug: String,
+    title: String,
+    mode: String,
+    exportedAtIso: String,
+    members: JSONArray?,
+    tasks: JSONArray?,
+    messages: List<JSONObject>
+): String {
+    val memberArr = JSONArray()
+    if (members != null) {
+        for (i in 0 until members.length()) {
+            val member = members.optJSONObject(i) ?: continue
+            if (member.optBoolean("revoked", false)) continue
+            val name = member.optString("name").trim()
+            if (name.isEmpty()) continue
+            memberArr.put(
+                JSONObject()
+                    .put("name", name)
+                    .put("role", member.optString("role"))
+            )
+        }
+    }
+    val taskArr = JSONArray()
+    if (tasks != null) {
+        for (i in 0 until tasks.length()) {
+            val task = tasks.optJSONObject(i) ?: continue
+            taskArr.put(
+                JSONObject()
+                    .put("id", task.optLong("id", 0L))
+                    .put("title", task.optString("title"))
+                    .put("status", task.optString("status"))
+                    .put(
+                        "assignee",
+                        optStringAny(task, "assignee", "assignee_name")
+                    )
+            )
+        }
+    }
+    val messageArr = JSONArray()
+    for (message in messages.take(ROOM_EXPORT_MAX_MESSAGES)) {
+        val media = parseMediaMeta(message.optJSONObject("media"))
+        val row = JSONObject()
+            .put("id", message.optLong("id", 0L))
+            .put(
+                "from",
+                optStringAny(message, "from", "name", "sender")
+            )
+            .put("body", message.optString("body"))
+            .put("created_at", message.optString("created_at"))
+            .put("reply_to", message.optLong("reply_to", 0L))
+        if (media != null) {
+            row.put(
+                "media",
+                JSONObject()
+                    .put("name", media.name)
+                    .put("kind", media.kind)
+                    .put("mime", media.mime)
+                    .put("size", media.size)
+            )
+        }
+        messageArr.put(row)
+    }
+    return JSONObject()
+        .put("format", ROOM_EXPORT_FORMAT)
+        .put("version", 1)
+        .put("exported_at", exportedAtIso)
+        .put(
+            "room",
+            JSONObject()
+                .put("slug", slug)
+                .put("title", title)
+                .put("mode", mode)
+        )
+        .put("members", memberArr)
+        .put("tasks", taskArr)
+        .put("messages", messageArr)
+        .toString(2)
+}
+
+/**
+ * Parse an export file back. Accepts only our envelope (or a
+ * bare object with a messages array); anything else is null so
+ * the UI can say "that is not a room export" honestly.
+ */
+fun parseRoomExport(raw: String?): RoomExport? {
+    val text = raw?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    val root = try {
+        JSONObject(text)
+    } catch (_: Exception) {
+        return null
+    }
+    val format = root.optString("format")
+    if (format.isNotEmpty() && format != ROOM_EXPORT_FORMAT) {
+        return null
+    }
+    val arr = root.optJSONArray("messages") ?: return null
+    val room = root.optJSONObject("room")
+    val messages = mutableListOf<RoomExportMessage>()
+    for (i in 0 until arr.length()) {
+        if (messages.size >= ROOM_EXPORT_MAX_MESSAGES) break
+        val row = arr.optJSONObject(i) ?: continue
+        val body = row.optString("body")
+        val mediaName = row.optJSONObject("media")
+            ?.optString("name")?.trim().orEmpty()
+        if (body.isBlank() && mediaName.isEmpty()) continue
+        messages.add(
+            RoomExportMessage(
+                id = row.optLong("id", 0L),
+                from = optStringAny(row, "from", "name", "sender")
+                    .ifBlank { "?" },
+                body = body.take(8000),
+                createdAt = row.optString("created_at"),
+                replyTo = row.optLong("reply_to", 0L),
+                mediaName = mediaName
+            )
+        )
+    }
+    if (messages.isEmpty()) return null
+    return RoomExport(
+        slug = room?.optString("slug")?.trim().orEmpty(),
+        title = room?.optString("title")?.trim().orEmpty(),
+        messages = messages
+    )
+}
+
+/**
+ * Body re-posted on import. Import posts as the importing
+ * member (the server cannot post as someone else), so the
+ * original sender/time stay visible in the text and a missing
+ * attachment is named, never silently dropped.
+ */
+fun importMessageBody(
+    message: RoomExportMessage,
+    indonesian: Boolean
+): String {
+    val head = StringBuilder()
+    head.append(if (indonesian) "[Impor] " else "[Imported] ")
+        .append(message.from)
+    if (message.createdAt.isNotBlank()) {
+        head.append(" · ")
+            .append(message.createdAt.take(16).replace('T', ' '))
+    }
+    val out = StringBuilder(head)
+    if (message.body.isNotBlank()) {
+        out.append("\n").append(message.body.trim())
+    }
+    if (message.mediaName.isNotEmpty()) {
+        out.append("\n📎 ").append(message.mediaName).append(
+            if (indonesian) {
+                " (lampiran tidak ikut terimpor)"
+            } else {
+                " (attachment not imported)"
+            }
+        )
+    }
+    return out.toString()
+}
+
+/**
+ * Deterministic client_id for an imported message, so
+ * importing the same file twice dedupes on the server
+ * (roomchat_post client_id) instead of doubling the room.
+ */
+fun importClientId(slug: String, message: RoomExportMessage): String {
+    val seed = slug + "\n" + message.id + "\n" + message.from +
+        "\n" + message.createdAt + "\n" + message.body
+    return "import-" + sha256Hex(seed.toByteArray(Charsets.UTF_8))
+        .take(32)
+}
+
+/**
+ * Mime to hand an external viewer. A generic-file PNG often
+ * carries application/octet-stream, which no gallery app
+ * claims; the extension names the real type.
+ */
+fun effectiveMediaMime(mime: String, name: String): String {
+    val m = mime.trim().lowercase(Locale.US)
+    if (m.isNotEmpty() && m != "application/octet-stream") return m
+    return when (
+        name.substringAfterLast('.', "").lowercase(Locale.US)
+    ) {
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "bmp" -> "image/bmp"
+        "mp4" -> "video/mp4"
+        "webm" -> "video/webm"
+        "mov" -> "video/quicktime"
+        "txt", "md", "log" -> "text/plain"
+        "csv" -> "text/csv"
+        "json" -> "application/json"
+        "pdf" -> "application/pdf"
+        else -> "application/octet-stream"
+    }
 }

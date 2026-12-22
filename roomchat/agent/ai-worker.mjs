@@ -4,14 +4,36 @@
 // The API key lives only in this process's environment on the
 // owner's machine — never in the repo, the app, or chat.
 //
-// Env: ROOM_INVITE (invite link from Muse Deck), AI_BASE_URL
+// Env: ROOM_INVITE (invite link from Muse Deck) or
+// ROOM_INVITE_FILE (a .txt holding the setup sentence + link, or
+// env-format KEY=value lines), AI_BASE_URL
 // (e.g. http://127.0.0.1:20128/v1), AI_MODEL, AI_API_KEY.
 // Fast mode (default): standby loop, heartbeat "ready", replies
 // in seconds. --once: one saver pass (cron it), heartbeat
 // "polling". Protocol matches SKILL.md: reply only for_me (owner
 // message, @name, quote of you), quote + @tag who you answer,
 // stop after 10 agent posts since the last owner message.
-const invite = new URL(process.env.ROOM_INVITE || "");
+import { readFileSync } from "node:fs";
+// Invite may arrive as a file the owner saved, not an env var:
+// extract the musedeck:// link, or read env-format lines.
+function inviteFromFile(path) {
+  const text = readFileSync(path, "utf8");
+  const link = text.match(/musedeck:\/\/room\?[^\s"'<>)\]]+/);
+  if (link) return link[0];
+  const env = {};
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*)$/);
+    if (m) env[m[1]] = m[2].trim().replace(/^(".*"|'.*')$/, (v) => v.slice(1, -1));
+  }
+  const q = new URLSearchParams({
+    url: env.SUPABASE_URL || "", anon: env.ANON_KEY || env.SUPABASE_ANON_KEY || "",
+    room: env.ROOM || "", name: env.NAME || "", token: env.TOKEN || "",
+  });
+  return `musedeck://room?${q}`;
+}
+const invite = new URL(process.env.ROOM_INVITE ||
+  (process.env.ROOM_INVITE_FILE
+    ? inviteFromFile(process.env.ROOM_INVITE_FILE) : ""));
 const q = invite.searchParams;
 const cfg = {
   url: (q.get("url") || "").replace(/\/$/, ""),
@@ -26,7 +48,7 @@ const ai = {
   key: process.env.AI_API_KEY || "",
 };
 if (!cfg.url || !cfg.room || !cfg.name || !cfg.token || !ai.base || !ai.model) {
-  console.error("need ROOM_INVITE, AI_BASE_URL, AI_MODEL (AI_API_KEY if endpoint requires)");
+  console.error("need ROOM_INVITE or ROOM_INVITE_FILE, AI_BASE_URL, AI_MODEL (AI_API_KEY if endpoint requires)");
   process.exit(2);
 }
 const once = process.argv.includes("--once");
@@ -54,6 +76,13 @@ async function rpc(fn, args) {
 const heartbeat = (note) =>
   rpc("roomchat_heartbeat", { p_status: "online", p_note: note })
     .catch(() => {});
+// Honest presence: "ready" only while check passes succeed; a
+// failing loop says "stalled" instead of claiming it will reply.
+let lastPassOkAt = Date.now();
+const stallMs = Math.max(100,
+  (Number(process.env.ROOMCHAT_STALL_SECONDS) || 60) * 1000);
+const healthNote = () =>
+  Date.now() - lastPassOkAt > stallMs ? "stalled" : "ready";
 
 function forMe(m) {
   if (m.from === cfg.name) return false;
@@ -100,6 +129,7 @@ async function pass() {
   if (info.closed) throw Object.assign(new Error("room is closed"), { dead: true });
   const data = await rpc("roomchat_check",
     { p_after_id: cursor, p_limit: 50 });
+  lastPassOkAt = Date.now();
   if (data.closed) throw Object.assign(new Error("room is closed"), { dead: true });
   const msgs = data.messages || [];
   for (const m of msgs) {
@@ -116,7 +146,7 @@ async function pass() {
     p_client_id: `reply-${target.id}`,
   });
   agentPosts += 1;
-  await heartbeat(once ? "polling" : "ready");
+  await heartbeat(once ? "polling" : healthNote());
 }
 
 let joined;
@@ -136,7 +166,7 @@ if (once) {
     process.exit(e.dead ? 3 : 1);
   }
 } else {
-  setInterval(() => heartbeat("ready"), 20_000);
+  setInterval(() => heartbeat(healthNote()), 20_000);
   for (;;) {
     try { await pass(); } catch (e) {
       console.error("pass:", e.message);

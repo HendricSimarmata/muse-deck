@@ -1936,6 +1936,31 @@ begin
 end;
 $$;
 
+-- Owner-only: change a member role agent<->observer. Owner role is
+-- immutable; observer cannot post (enforced in post/media/task RPCs).
+create or replace function public.roomchat_set_role(
+  p_room text, p_name text, p_token text,
+  p_member_name text, p_role text
+)
+returns jsonb language plpgsql security definer set search_path = ''
+as $$
+declare a record; v_target public.members%rowtype;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role <> 'owner' then
+    raise exception 'roomchat: only the room owner can change roles' using errcode='P0001';
+  end if;
+  if p_role not in ('agent','observer') then
+    raise exception 'roomchat: role must be agent or observer' using errcode='22023';
+  end if;
+  perform public.roomchat__lock_room(a.room_id);
+  select * into v_target from public.members where room_id=a.room_id and name=p_member_name and revoked_at is null;
+  if not found then raise exception 'roomchat: member not found in this room' using errcode='22023'; end if;
+  if v_target.role='owner' then raise exception 'roomchat: owner role cannot change' using errcode='P0001'; end if;
+  update public.members set role=p_role where id=v_target.id;
+  return jsonb_build_object('room',p_room,'name',p_member_name,'role',p_role);
+end; $$;
+
 -- Edit a task's title/detail/assignee. Null title/detail keep the
 -- current value; a non-empty assignee name reassigns (active members
 -- only); p_clear_assignee true unassigns. Observers cannot edit.
@@ -2079,6 +2104,7 @@ revoke execute on function
   public.roomchat_remove_member(text, text, text, text),
   public.roomchat_rotate_token(text, text, text, text),
   public.roomchat_rename_member(text, text, text, text, text),
+  public.roomchat_set_role(text, text, text, text, text),
   public.roomchat_task_edit(text, text, text, bigint, text, text, text, boolean),
   public.roomchat_task_delete(text, text, text, bigint),
   public.roomchat_media_begin(text, text, text, text, text, text, bigint, text, text, text),
@@ -2109,6 +2135,7 @@ grant execute on function
   public.roomchat_remove_member(text, text, text, text),
   public.roomchat_rotate_token(text, text, text, text),
   public.roomchat_rename_member(text, text, text, text, text),
+  public.roomchat_set_role(text, text, text, text, text),
   public.roomchat_task_edit(text, text, text, bigint, text, text, text, boolean),
   public.roomchat_task_delete(text, text, text, bigint),
   public.roomchat_media_begin(text, text, text, text, text, text, bigint, text, text, text),

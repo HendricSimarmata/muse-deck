@@ -248,6 +248,174 @@ interface RoomMessage {
   media?: RoomMedia | null;
 }
 
+/** MIME that actually renders in an <img>. A PNG uploaded by an
+ *  agent can arrive stored as application/octet-stream; a data:
+ *  URL carrying that type never paints (broken-image icon), so
+ *  the file extension wins for known image types. */
+export function previewMime(mime: string, name: string): string {
+  const ext = (name || "").toLowerCase().split(".").pop() ?? "";
+  const byExt = MEDIA_TYPES[ext]?.mime;
+  const m = (mime || "").toLowerCase();
+  if (byExt && byExt.startsWith("image/")) return byExt;
+  if (m.startsWith("image/")) return m;
+  return byExt || m || "application/octet-stream";
+}
+
+/** Inline preview source. The shell CSP is
+ *  `img-src 'self' data:` (src-tauri/tauri.conf.json) — blob:
+ *  object URLs are blocked there, which is exactly why every
+ *  sender's PNG showed a broken icon while the Download button
+ *  (an <a download> navigation, not img-src) still worked.
+ *  data: is allowed, so previews use it; downloads keep blob:. */
+export function bytesToDataUrl(
+  bytes: Uint8Array, mime: string, name: string,
+): string {
+  return `data:${previewMime(mime, name)};base64,${bytesToB64(bytes)}`;
+}
+
+/** Role flip offered in the member row; owner/unknown never flip. */
+export function nextMemberRole(role: string): "agent" | "observer" | null {
+  if (role === "agent") return "observer";
+  if (role === "observer") return "agent";
+  return null;
+}
+
+export interface ChatExportMessage {
+  id: number; from: string; body: string;
+  created_at: string; reply_to: number | null;
+  media: { name: string; kind: string; mime: string; size: number } | null;
+}
+
+/** Export shape is deliberately token-free: no room slug secret,
+ *  no member tokens, no anon key — safe to share as a file. */
+export function buildChatExport(
+  roomTitle: string, messages: RoomMessage[], exportedAt: string,
+): { app: string; kind: string; version: number; room: string;
+     exported_at: string; messages: ChatExportMessage[] } {
+  return {
+    app: "muse-deck", kind: "roomchat-export", version: 1,
+    room: roomTitle, exported_at: exportedAt,
+    messages: messages.map((m) => ({
+      id: m.id, from: m.from, body: m.body || "",
+      created_at: m.created_at || "",
+      reply_to: m.reply_to ?? null,
+      media: m.media ? {
+        name: m.media.name, kind: m.media.kind,
+        mime: m.media.mime, size: m.media.size,
+      } : null,
+    })),
+  };
+}
+
+export function chatExportMarkdown(
+  roomTitle: string, messages: RoomMessage[], exportedAt: string,
+): string {
+  const lines = [
+    `# ${roomTitle}`, "",
+    `<!-- muse-deck roomchat-export v1 · ${exportedAt} -->`, "",
+  ];
+  for (const m of messages) {
+    lines.push(`**${m.from}** · ${m.created_at || ""}`);
+    if (m.body) lines.push(m.body);
+    if (m.media) lines.push(`📎 ${m.media.name} (${formatBytes(m.media.size)})`);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+export interface ChatImport {
+  room: string;
+  messages: Array<{ from: string; body: string; created_at: string;
+                    mediaName: string }>;
+}
+
+/** Validate an imported chat file (our .json or .md export).
+ *  Returns null for anything else — the caller shows one plain
+ *  "not a chat export" message and imports nothing. Import is
+ *  view-only: there is no bulk-post RPC, and silently re-posting
+ *  history into a live room would wake every agent in it. */
+export function parseChatImport(text: string): ChatImport | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    let data: unknown;
+    try { data = JSON.parse(trimmed); } catch { return null; }
+    const root = (Array.isArray(data) ? { messages: data } : data) as
+      { kind?: unknown; room?: unknown; messages?: unknown };
+    if (!Array.isArray(root.messages)) return null;
+    if (!Array.isArray(data) && root.kind !== undefined &&
+        root.kind !== "roomchat-export") return null;
+    const messages: ChatImport["messages"] = [];
+    for (const raw of root.messages.slice(0, 10000)) {
+      const m = raw as { from?: unknown; body?: unknown;
+        created_at?: unknown; media?: { name?: unknown } | null };
+      if (typeof m?.from !== "string" || !m.from) return null;
+      messages.push({
+        from: m.from,
+        body: typeof m.body === "string" ? m.body : "",
+        created_at: typeof m.created_at === "string" ? m.created_at : "",
+        mediaName: typeof m.media?.name === "string" ? m.media.name : "",
+      });
+    }
+    return { room: typeof root.room === "string" ? root.room : "", messages };
+  }
+  // Markdown export: "# title" + "**name** · time" blocks.
+  if (!trimmed.includes("muse-deck roomchat-export")) return null;
+  const room = /^#\s+(.+)$/m.exec(trimmed)?.[1]?.trim() || "";
+  const messages: ChatImport["messages"] = [];
+  let current: ChatImport["messages"][number] | null = null;
+  for (const line of trimmed.split("\n")) {
+    const head = /^\*\*(.+?)\*\*\s*·\s*(.*)$/.exec(line);
+    if (head) {
+      current = { from: head[1], body: "", created_at: head[2], mediaName: "" };
+      messages.push(current);
+    } else if (current && line.startsWith("📎 ")) {
+      current.mediaName = line.replace(/^📎\s*/, "")
+        .replace(/\s*\([^)]*\)\s*$/, "");
+    } else if (current && line.trim()) {
+      current.body = current.body ? `${current.body}\n${line}` : line;
+    }
+    if (messages.length > 10000) break;
+  }
+  return messages.length ? { room, messages } : null;
+}
+
+/** Invite as a downloadable file, so the secret token travels in
+ *  a file the owner sends privately — never pasted into chat
+ *  text. .env carries the five values roomchat/agent expects;
+ *  .txt carries the same plus the one-line install instruction. */
+export function inviteFileContents(
+  link: string, memberName: string, lang: string,
+): { txt: string; env: string } | null {
+  let u: URL;
+  try { u = new URL(link); } catch { return null; }
+  const room = u.searchParams.get("room") || "";
+  const name = u.searchParams.get("name") || memberName;
+  const token = u.searchParams.get("token") || "";
+  const url = u.searchParams.get("url") || "";
+  const anon = u.searchParams.get("anon") || "";
+  if (!room || !name || !token || !url || !anon) return null;
+  const q = (v: string) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  const env = [
+    "# Muse Deck roomchat invite — secret, keep private (chmod 600).",
+    `SUPABASE_URL=${q(url)}`,
+    `ANON_KEY=${q(anon)}`,
+    `ROOM=${q(room)}`,
+    `NAME=${q(name)}`,
+    `TOKEN=${q(token)}`,
+    "",
+  ].join("\n");
+  const warn = lang === "id"
+    ? "RAHASIA: file ini berisi token. Kirim hanya ke member yang disebut, jangan tempel ke chat publik."
+    : "SECRET: this file contains a token. Send it only to the named member, never paste it into a public chat.";
+  const txt = [
+    warn, "",
+    setupInstruction(name, link, lang, "fast"), "",
+    env,
+  ].join("\n");
+  return { txt, env };
+}
+
 // Media transfer mirrors roomchat/supabase/schema.sql: 512 KiB
 // chunks through token-validated RPCs, no public storage bucket.
 export const MEDIA_CHUNK = 512 * 1024;
@@ -563,16 +731,68 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       return ok;
     }
   }
+  /** Save text as a real named file (invite .txt/.env, chat
+   *  export). Blob download navigation is not img-src, so the
+   *  shell CSP allows it; the name+extension are exact. */
+  function downloadTextFile(filename: string, text: string, mime: string) {
+    const url = URL.createObjectURL(new Blob([text], { type: mime }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+  function downloadInvite(name: string, link: string, kind: "txt" | "env") {
+    const files = inviteFileContents(link, name, getUiLanguage());
+    if (!files) { announce(t("roomBadInvite")); return; }
+    downloadTextFile(
+      `muse-deck-invite-${name}.${kind}`,
+      kind === "txt" ? files.txt : files.env,
+      "text/plain;charset=utf-8",
+    );
+    announce(t("roomInviteDownloaded", { name }));
+  }
+  let inviteName = "";
   function showInvite(name: string, link: string) {
     const adv = document.getElementById("room-advanced") as HTMLDetailsElement | null;
     if (adv) adv.open = true;
+    inviteName = name;
     input("room-invite").value = link;
     $("room-invite-title").textContent = t("roomLinkFor", { name });
+    // File download next to Copy: the token then travels inside
+    // a file sent privately, not as chat text. Injected here so
+    // index.html needs no new ids; rebuilt per show for i18n.
+    document.getElementById("room-invite-files")?.remove();
+    const wrap = document.createElement("div");
+    wrap.id = "room-invite-files";
+    const row = document.createElement("div");
+    row.className = "room-member-actions";
+    const hint = document.createElement("p");
+    hint.className = "note";
+    hint.textContent = t("roomInviteFileHint");
+    for (const kind of ["txt", "env"] as const) {
+      const btn = document.createElement("button");
+      btn.className = "btn btn-secondary";
+      btn.type = "button";
+      btn.textContent = t(kind === "txt"
+        ? "roomInviteDownloadTxt" : "roomInviteDownloadEnv");
+      btn.addEventListener("click", () => {
+        const current = input("room-invite").value.trim();
+        if (current) downloadInvite(inviteName, current, kind);
+      });
+      row.appendChild(btn);
+    }
+    wrap.append(hint, row);
+    $("room-invite-result").appendChild(wrap);
     $("room-invite-result").classList.remove("hidden");
   }
   function clearInvite() {
+    inviteName = "";
     input("room-invite").value = "";
     $("room-invite-title").textContent = "";
+    document.getElementById("room-invite-files")?.remove();
     $("room-invite-result").classList.add("hidden");
   }
   function busy(id: string, on: boolean, label?: string) {
@@ -821,21 +1041,26 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         : seated ? `${roleLabel(m.role)} · ${memberPresenceLabel(m)}`
         : m.name === entry.name ? `${roleLabel(m.role)} · ${t("roomYouHere")}`
         : `${roleLabel(m.role)} · ${memberPresenceLabel(m)}`;
-      // Link actions are advanced-only: the main flow is the
-      // checkboxes, and Salin link rows confused first-time users.
+      // Rename + role flip are everyday owner controls and stay
+      // visible; only link handling (copy/rotate/remove/invite
+      // file) is advanced-only, per the invite-in-Advanced rule.
+      // Burying rename behind the closed Advanced disclosure read
+      // as "no rename button" in the field.
       const actions: string[] = [];
-      if (!advOpen) {
-        return `<div class="room-member-row${m.revoked ? " revoked" : ""}">` +
-          `<span class="room-member-main"><span aria-hidden="true">${memberPresenceMark(presenceOf(m))}</span> ` +
-          `<strong>${esc(m.name)}</strong>${m.name === entry.name ? ` <span class="room-badge">${esc(t("roomYouBadge"))}</span>` : ""}` +
-          `<span class="room-member-meta">${esc(label)}</span></span></div>`;
-      }
-      if (hasLink && !m.revoked) {
-        actions.push(`<button class="mini-btn" type="button" data-member-action="copy" data-member="${esc(m.name)}">${esc(t("roomCopyLink"))}</button>`);
-      }
       if (!m.revoked && (ownerControls || m.name === entry.name)) {
-        actions.push(`<button class="mini-btn" type="button" data-member-action="rotate" data-member="${esc(m.name)}">${esc(t("roomRotate"))}</button>`);
         actions.push(`<button class="mini-btn" type="button" data-member-action="rename" data-member="${esc(m.name)}">${esc(t("roomRenameMember"))}</button>`);
+      }
+      const flip = nextMemberRole(m.role);
+      if (!m.revoked && ownerControls && flip && m.name !== entry.name) {
+        actions.push(`<button class="mini-btn" type="button" data-member-action="role" data-member="${esc(m.name)}">${esc(t(flip === "observer" ? "roomMakeObserver" : "roomMakeAgent"))}</button>`);
+      }
+      if (advOpen && hasLink && !m.revoked) {
+        actions.push(`<button class="mini-btn" type="button" data-member-action="copy" data-member="${esc(m.name)}">${esc(t("roomCopyLink"))}</button>`);
+        actions.push(`<button class="mini-btn" type="button" data-member-action="invite-txt" data-member="${esc(m.name)}">${esc(t("roomInviteDownloadTxt"))}</button>`);
+        actions.push(`<button class="mini-btn" type="button" data-member-action="invite-env" data-member="${esc(m.name)}">${esc(t("roomInviteDownloadEnv"))}</button>`);
+      }
+      if (advOpen && !m.revoked && (ownerControls || m.name === entry.name)) {
+        actions.push(`<button class="mini-btn" type="button" data-member-action="rotate" data-member="${esc(m.name)}">${esc(t("roomRotate"))}</button>`);
         if (ownerControls && m.name !== entry.name) {
           actions.push(`<button class="mini-btn danger" type="button" data-member-action="remove" data-member="${esc(m.name)}">${esc(t("roomRemoveMember"))}</button>`);
         }
@@ -844,7 +1069,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         `<span class="room-member-main"><span aria-hidden="true">${memberPresenceMark(presenceOf(m))}</span> ` +
         `<strong>${esc(m.name)}</strong>${m.name === entry.name ? ` <span class="room-badge">${esc(t("roomYouBadge"))}</span>` : ""}` +
         `<span class="room-member-meta">${esc(label)}` +
-        `${!hasLink && !m.revoked ? ` · ${esc(t("roomNoLinkStored"))}` : ""}</span></span>` +
+        `${advOpen && !hasLink && !m.revoked ? ` · ${esc(t("roomNoLinkStored"))}` : ""}</span></span>` +
         (actions.length ? `<span class="room-member-actions">${actions.join("")}</span>` : "") +
         `</div>`;
     }).join("");
@@ -1266,10 +1491,39 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (!btn || !entry) return;
     const name = btn.dataset.member ?? "";
     const action = btn.dataset.memberAction;
-    // Copy works on any schema; rotate/rename/remove are new RPCs.
-    if (action !== "copy" && schemaGate()) return;
+    // Copy + invite-file download are local and work on any
+    // schema; rotate/rename/remove/set-role are new RPCs.
+    if (action !== "copy" && action !== "invite-txt" &&
+        action !== "invite-env" && schemaGate()) return;
     try {
-      if (action === "copy") {
+      if (action === "invite-txt" || action === "invite-env") {
+        const link = entry.links[name];
+        if (!link) { status(t("roomNoLinkStored")); return; }
+        downloadInvite(name, link, action === "invite-txt" ? "txt" : "env");
+      } else if (action === "role") {
+        const member = members.find((m) => m.name === name);
+        const target = member ? nextMemberRole(member.role) : null;
+        if (!target) return;
+        const yes = await askModal({
+          title: t("roomConfirmRoleTitle",
+            { name, role: roleLabel(target) }),
+          body: t(target === "observer"
+            ? "roomConfirmRoleBodyObserver" : "roomConfirmRoleBodyAgent",
+            { name }),
+          confirmLabel: t(target === "observer"
+            ? "roomMakeObserver" : "roomMakeAgent"),
+        });
+        if (yes === null) return;
+        await rpc(store, "roomchat_set_role",
+          { ...auth(entry), p_member_name: name, p_role: target });
+        members = members.map((m) =>
+          m.name === name ? { ...m, role: target } : m);
+        membersSig = "";
+        renderAll();
+        announce(t("roomRoleChanged",
+          { name, role: roleLabel(target) }));
+        void poll(true);
+      } else if (action === "copy") {
         const link = entry.links[name];
         if (!link) { status(t("roomNoLinkStored")); return; }
         showInvite(name, link);
@@ -1452,7 +1706,13 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   // URL. URLs are cached per media id for this room view and all
   // revoked when the room changes, so a long session cannot leak
   // blob memory room after room.
-  interface CachedMedia { url: string; name: string }
+  interface CachedMedia {
+    url: string; name: string;
+    /** data: preview for images (CSP img-src allows data:, not
+     *  blob:); decoded text for text files (fetch(blob:) is not
+     *  in connect-src either, so never fetch our own blob). */
+    dataUrl: string; text: string;
+  }
   const mediaCache = new Map<string, CachedMedia>();
   const mediaInflight = new Map<string, Promise<CachedMedia>>();
   let mediaGen = 0;
@@ -1494,7 +1754,17 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         URL.revokeObjectURL(url);
         throw new Error(t("roomMediaLoading"));
       }
-      const cached = { url, name: media.name };
+      const all = new Uint8Array(total);
+      let off = 0;
+      for (const part of parts) { all.set(part, off); off += part.length; }
+      const plan = mediaRenderPlan(media.kind, media.mime, media.name);
+      const cached: CachedMedia = {
+        url, name: media.name,
+        dataUrl: plan === "image"
+          ? bytesToDataUrl(all, media.mime, media.name) : "",
+        text: plan === "text"
+          ? new TextDecoder().decode(all.subarray(0, 8192)) : "",
+      };
       mediaCache.set(media.id, cached);
       return cached;
     })();
@@ -1546,35 +1816,38 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       }).finally(() => { download.disabled = false; });
     });
 
-    if (plan === "file") {
+    if (plan === "file" || plan === "video") {
+      // Video inline playback is impossible under the shell CSP
+      // (no media-src, so default-src 'self' blocks blob:/data:)
+      // — a <video> here is a dead black box. Honest icon +
+      // working Download instead; images preview via data:.
       const icon = document.createElement("span");
       icon.className = "room-media-file-icon";
-      icon.textContent = /\.pdf$/i.test(media.name) ? "📕" : "📎";
+      icon.textContent = plan === "video" ? "🎬"
+        : /\.pdf$/i.test(media.name) ? "📕" : "📎";
       preview.appendChild(icon);
+      if (plan === "video") status.textContent = t("roomMediaPreviewFail");
       return;
     }
     status.textContent = t("roomMediaLoading");
-    void fetchMedia(entry, media).then(async (cached) => {
+    void fetchMedia(entry, media).then((cached) => {
       if (!box.isConnected) return;
       status.textContent = "";
-      if (plan === "video") {
-        const video = document.createElement("video");
-        video.controls = true;
-        video.preload = "metadata";
-        video.playsInline = true;
-        video.src = cached.url;
-        preview.appendChild(video);
-      } else if (plan === "image") {
+      if (plan === "image") {
         const img = document.createElement("img");
         img.alt = media.name;
         img.loading = "lazy";
-        img.src = cached.url;
+        img.addEventListener("error", () => {
+          img.remove();
+          status.textContent = t("roomMediaPreviewFail");
+        });
+        // data:, never the blob: URL — CSP img-src blocks blob:.
+        img.src = cached.dataUrl;
         preview.appendChild(img);
       } else {
         const pre = document.createElement("pre");
         pre.className = "room-media-text";
-        const text = await (await fetch(cached.url)).text();
-        pre.textContent = text.slice(0, 2000);
+        pre.textContent = cached.text.slice(0, 2000);
         preview.appendChild(pre);
       }
     }).catch((e: unknown) => {
@@ -1755,27 +2028,27 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   }
 
   function showAttachment(file: File, kind: string, mime: string) {
-    if (attached) URL.revokeObjectURL(attached.previewUrl);
-    const previewUrl = URL.createObjectURL(file);
-    attached = { file, kind, mime, previewUrl, clientId: rand(12) };
+    // Same CSP trap as stream previews: blob: <img>/<video> is
+    // blocked, so the own-attach thumbnail was broken too.
+    // Images preview via data: (FileReader); video gets an icon.
+    attached = { file, kind, mime, previewUrl: "", clientId: rand(12) };
     const thumb = $("room-attach-thumb");
     thumb.innerHTML = "";
-    if (kind === "video") {
-      const video = document.createElement("video");
-      video.controls = true;
-      video.preload = "metadata";
-      video.playsInline = true;
-      video.src = previewUrl;
-      thumb.appendChild(video);
-    } else if (kind === "file") {
+    if (kind === "video" || kind === "file") {
       const span = document.createElement("span");
-      span.textContent = "📄";
+      span.textContent = kind === "video" ? "🎬" : "📄";
       thumb.appendChild(span);
     } else {
       const img = document.createElement("img");
       img.alt = file.name;
-      img.src = previewUrl;
       thumb.appendChild(img);
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (attached?.file === file && typeof reader.result === "string") {
+          img.src = reader.result;
+        }
+      };
+      reader.readAsDataURL(file);
     }
     $("room-attach-name").textContent = file.name;
     $("room-attach-size").textContent = formatBytes(file.size);
@@ -1879,6 +2152,137 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     } catch (e) { announce(friendly(e)); }
     finally { busy("room-send", false, t("roomSend")); renderComposer(); }
   }
+  // ---- chat export / import ---------------------------------------
+  // Toolbar injected into the chat card (index.html untouched):
+  // export downloads the whole room history as .json/.md;
+  // import validates a previous export and previews it in place
+  // (view-only — nothing is re-posted into the live room).
+  const chatCard = typeof document.querySelector === "function"
+    ? document.querySelector(".room-chat-card") : null;
+  const exportBar = document.createElement("div");
+  exportBar.className = "room-member-actions room-export-bar";
+  const importPreview = document.createElement("div");
+  importPreview.className = "room-import-preview hidden";
+  const importInput = document.createElement("input");
+  importInput.type = "file";
+  importInput.accept = ".json,.md,application/json,text/markdown,text/plain";
+  importInput.className = "hidden";
+  let exportBusy = false;
+  async function exportChat(kind: "json" | "md") {
+    const entry = active();
+    if (!entry) { announce(t("roomNeedRoom")); return; }
+    if (exportBusy) return;
+    exportBusy = true;
+    const buttons = exportBar.querySelectorAll("button");
+    buttons.forEach((b) => { b.disabled = true; });
+    try {
+      const all: RoomMessage[] = [];
+      let after = 0;
+      for (let page = 0; page < 100; page++) {
+        const checked = await rpc(store, "roomchat_check",
+          { ...auth(entry), p_after_id: after, p_limit: 100 }) as
+          { messages: RoomMessage[] };
+        const batch = checked.messages || [];
+        all.push(...batch);
+        status(t("roomExportBusy", { count: all.length }));
+        if (batch.length < 100) break;
+        after = batch[batch.length - 1].id;
+      }
+      const title = displayTitle(entry);
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "").slice(0, 40) || "room";
+      const at = new Date().toISOString();
+      if (kind === "json") {
+        downloadTextFile(`muse-deck-chat-${slug}.json`,
+          JSON.stringify(buildChatExport(title, all, at), null, 2),
+          "application/json;charset=utf-8");
+      } else {
+        downloadTextFile(`muse-deck-chat-${slug}.md`,
+          chatExportMarkdown(title, all, at),
+          "text/markdown;charset=utf-8");
+      }
+      announce(t("roomExportDone", { count: all.length }));
+    } catch (e) {
+      announce(t("roomExportFail", { error: friendly(e) }));
+    } finally {
+      exportBusy = false;
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  }
+  function showImportPreview(parsed: ChatImport) {
+    importPreview.innerHTML = "";
+    const head = document.createElement("p");
+    head.className = "note";
+    head.textContent = t("roomImportOk", {
+      count: parsed.messages.length,
+      room: parsed.room
+        ? t("roomImportRoomSuffix", { room: parsed.room }) : "",
+    });
+    const list = document.createElement("div");
+    list.className = "room-import-list";
+    for (const m of parsed.messages.slice(0, 100)) {
+      const row = document.createElement("div");
+      row.className = "room-msg";
+      const who = document.createElement("strong");
+      who.textContent = m.from;
+      const when = document.createElement("span");
+      when.textContent = m.created_at ? ` · ${m.created_at}` : "";
+      const body = document.createElement("div");
+      body.className = "room-msg-body";
+      body.textContent = m.body ||
+        (m.mediaName ? `📎 ${m.mediaName}` : "");
+      row.append(who, when, body);
+      list.appendChild(row);
+    }
+    const close = document.createElement("button");
+    close.className = "mini-btn";
+    close.type = "button";
+    close.textContent = t("roomImportClose");
+    close.addEventListener("click", () =>
+      importPreview.classList.add("hidden"));
+    importPreview.append(head, list, close);
+    importPreview.classList.remove("hidden");
+  }
+  importInput.addEventListener("change", async () => {
+    const file = importInput.files?.[0];
+    importInput.value = "";
+    if (!file) return;
+    if (file.size > 25 * 1024 * 1024) {
+      announce(t("roomImportTooBig"));
+      return;
+    }
+    const parsed = parseChatImport(await file.text());
+    if (!parsed) { announce(t("roomImportBad")); return; }
+    if (!parsed.messages.length) {
+      announce(t("roomImportEmpty"));
+      return;
+    }
+    showImportPreview(parsed);
+    announce(t("roomImportOk", {
+      count: parsed.messages.length,
+      room: parsed.room
+        ? t("roomImportRoomSuffix", { room: parsed.room }) : "",
+    }));
+  });
+  for (const [label, fn] of [
+    ["roomExportJson", () => void exportChat("json")],
+    ["roomExportMd", () => void exportChat("md")],
+    ["roomImportChat", () => importInput.click()],
+  ] as const) {
+    const btn = document.createElement("button");
+    btn.className = "mini-btn";
+    btn.type = "button";
+    btn.dataset.i18n = label;
+    btn.textContent = t(label);
+    btn.addEventListener("click", fn);
+    exportBar.appendChild(btn);
+  }
+  if (chatCard) {
+    chatCard.insertBefore(exportBar, $("room-messages"));
+    chatCard.insertBefore(importPreview, $("room-messages"));
+    chatCard.appendChild(importInput);
+  }
+
   $("room-send").addEventListener("click", () => { void sendRoom(); });
   ($("room-input") as HTMLTextAreaElement).addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void sendRoom(); }

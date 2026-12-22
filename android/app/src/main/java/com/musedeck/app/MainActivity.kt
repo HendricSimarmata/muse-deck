@@ -577,6 +577,37 @@ class MainActivity : AppCompatActivity() {
             if (uri != null) activeRoomPage?.onMediaPicked(uri)
         }
 
+    // Room invite .txt/.env save (SAF): the token lives only in
+    // the chosen file, never in a visible field.
+    private val roomInviteSaveLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("text/plain")
+        ) { uri ->
+            if (uri != null) {
+                activeRoomPage?.onRoomFileSaveChosen(uri)
+            } else {
+                activeRoomPage?.clearPendingFileSave()
+            }
+        }
+
+    // Room chat export .json save (SAF).
+    private val roomExportSaveLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("application/json")
+        ) { uri ->
+            if (uri != null) {
+                activeRoomPage?.onRoomFileSaveChosen(uri)
+            } else {
+                activeRoomPage?.clearPendingFileSave()
+            }
+        }
+
+    // Room chat import picker (SAF): a previous export .json.
+    private val roomImportLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) activeRoomPage?.onChatImportPicked(uri)
+        }
+
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val callback = filePathCallback
@@ -2368,7 +2399,11 @@ class MainActivity : AppCompatActivity() {
         private var setupKeyDraft: String = sharedAnon
         private var myNameDraft: String = ""
         private var lastInviteName: String = ""
+        // Held in memory only; never rendered (token inside).
         private var lastInviteLink: String = ""
+        // File content waiting for the SAF save picker result.
+        private var pendingFileSaveContent: String = ""
+        private var pendingFileSaveName: String = ""
         // Invite-by-link is advanced-only (one main flow first):
         // collapsed until the user opens it or a link is made.
         private var advancedOpen: Boolean = false
@@ -2683,6 +2718,233 @@ class MainActivity : AppCompatActivity() {
             clipboard.setPrimaryClip(ClipData.newPlainText("roomchat", text))
             setStatus(doneMessage)
             toast(doneMessage)
+        }
+
+        // ---------------- invite / export files ----------------
+        // Invite links carry a member token: they are copied,
+        // saved to a .txt/.env file, or shared as a file — never
+        // shown in a visible field (shoulder-surf / screenshot).
+
+        /** Save [content] via the SAF picker as [fileName]. */
+        private fun saveRoomFile(
+            fileName: String,
+            content: String,
+            json: Boolean = false
+        ) {
+            pendingFileSaveName = fileName
+            pendingFileSaveContent = content
+            try {
+                if (json) {
+                    roomExportSaveLauncher.launch(fileName)
+                } else {
+                    roomInviteSaveLauncher.launch(fileName)
+                }
+            } catch (e: Exception) {
+                pendingFileSaveContent = ""
+                setStatus(
+                    s(
+                        "✗ Pemilih file tidak bisa dibuka di HP ini.",
+                        "✗ The file picker cannot be opened on this phone."
+                    ),
+                    error = true
+                )
+            }
+        }
+
+        /** SAF save cancelled: drop the pending content. */
+        fun clearPendingFileSave() {
+            pendingFileSaveContent = ""
+            pendingFileSaveName = ""
+        }
+
+        /** SAF save result: write the pending content. */
+        fun onRoomFileSaveChosen(uri: Uri) {
+            val content = pendingFileSaveContent
+            val name = pendingFileSaveName
+            pendingFileSaveContent = ""
+            pendingFileSaveName = ""
+            if (content.isEmpty()) return
+            Thread {
+                var failure: String? = null
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                    } ?: throw IllegalStateException(
+                        "openOutputStream null"
+                    )
+                } catch (e: Exception) {
+                    failure = e.message
+                }
+                val failText = failure
+                runOnUiThread {
+                    if (failText == null) {
+                        announce(
+                            s(
+                                "✓ File $name tersimpan.",
+                                "✓ File $name saved."
+                            )
+                        )
+                    } else {
+                        announce(
+                            s(
+                                "✗ File $name gagal disimpan ($failText). Coba lagi atau pakai Bagikan file.",
+                                "✗ File $name could not be saved ($failText). Try again or use Share file."
+                            ),
+                            error = true
+                        )
+                    }
+                }
+            }.start()
+        }
+
+        /**
+         * Share [content] as a real file attachment. No
+         * EXTRA_TEXT: the share sheet must not preview the
+         * invite link/token either.
+         */
+        private fun shareRoomFile(
+            fileName: String,
+            content: String,
+            mime: String = "text/plain"
+        ) {
+            try {
+                val dir = File(cacheDir, "roomchat-share")
+                dir.mkdirs()
+                // Only the latest shared file stays in cache:
+                // an invite file carries a token, so older ones
+                // must not pile up at rest.
+                dir.listFiles()?.forEach { it.delete() }
+                val file = File(dir, fileName)
+                file.writeText(content, Charsets.UTF_8)
+                val uri = androidx.core.content.FileProvider
+                    .getUriForFile(
+                        this@MainActivity,
+                        "$packageName.fileprovider", file
+                    )
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_TITLE, fileName)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(
+                    Intent.createChooser(
+                        intent,
+                        s("Bagikan file", "Share file")
+                    )
+                )
+            } catch (e: Exception) {
+                setStatus(
+                    s(
+                        "✗ Tidak ada aplikasi untuk membagikan file ini. Pakai Simpan file saja.",
+                        "✗ No app can share this file. Use Save file instead."
+                    ),
+                    error = true
+                )
+            }
+        }
+
+        /** Invite link for [name] from a stored token, or null. */
+        private fun inviteLinkFor(
+            room: SavedRoom,
+            name: String
+        ): String? {
+            val token = if (name == room.myName) {
+                room.myToken
+            } else {
+                room.memberTokens[name].orEmpty()
+            }
+            if (token.isBlank()) return null
+            return buildInviteLink(
+                room.slug, name, token,
+                effectiveUrl(room), effectiveAnon(room), room.title
+            )
+        }
+
+        private fun noStoredToken(name: String) {
+            setStatus(
+                s(
+                    "✗ Token $name tidak tersimpan di HP ini (server hanya menampilkan token sekali, saat anggota dibuat). Untuk membuat link baru, ketuk \"Ganti token $name\" — link lamanya akan mati.",
+                    "✗ $name's token is not saved on this phone (the server shows a token only once, when the member is created). To make a new link, tap \"Replace $name's token\" — their old link will die."
+                ),
+                error = true
+            )
+        }
+
+        /**
+         * Save/share invite file buttons for [name]. The link is
+         * resolved at tap time; nothing token-bearing is drawn.
+         */
+        private fun addInviteFileButtons(
+            box: LinearLayout,
+            room: SavedRoom,
+            name: String
+        ) {
+            val indonesian = uiLang == UiLanguage.INDONESIAN
+            fun content(ext: String): Pair<String, String>? {
+                val link = inviteLinkFor(room, name)
+                if (link == null) {
+                    noStoredToken(name)
+                    return null
+                }
+                val fileName = inviteFileName(name, ext)
+                val text = if (ext == "env") {
+                    inviteEnvContent(link)
+                } else {
+                    inviteTxtContent(
+                        name, room.displayTitle(), link, indonesian
+                    )
+                }
+                return fileName to text
+            }
+            box.addView(
+                fullButton(
+                    s(
+                        "Simpan undangan $name (.txt)",
+                        "Save $name's invite (.txt)"
+                    )
+                ) {
+                    content("txt")?.let { (fileName, text) ->
+                        saveRoomFile(fileName, text)
+                    }
+                }
+            )
+            box.addView(
+                fullButton(
+                    s(
+                        "Bagikan undangan $name (.txt)",
+                        "Share $name's invite (.txt)"
+                    )
+                ) {
+                    content("txt")?.let { (fileName, text) ->
+                        shareRoomFile(fileName, text)
+                    }
+                }
+            )
+            box.addView(
+                fullButton(
+                    s(
+                        "Simpan undangan $name (.env, untuk bot)",
+                        "Save $name's invite (.env, for bots)"
+                    )
+                ) {
+                    content("env")?.let { (fileName, text) ->
+                        saveRoomFile(fileName, text)
+                    }
+                }
+            )
+            box.addView(
+                fullButton(
+                    s(
+                        "Bagikan undangan $name (.env, untuk bot)",
+                        "Share $name's invite (.env, for bots)"
+                    )
+                ) {
+                    content("env")?.let { (fileName, text) ->
+                        shareRoomFile(fileName, text)
+                    }
+                }
+            )
         }
 
         /** Dialog konfirmasi: teks wrap, tombol >= 52dp, font besar. */
@@ -4117,7 +4379,10 @@ class MainActivity : AppCompatActivity() {
                         bold = true, color = ink
                     )
                 )
-                if (pending.kind == "image") {
+                val pendingPlan = mediaRenderPlan(
+                    pending.kind, pending.mime, pending.name
+                )
+                if (pendingPlan == MediaRenderPlan.IMAGE) {
                     val bounds = BitmapFactory.Options().apply {
                         inJustDecodeBounds = true
                     }
@@ -4150,7 +4415,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         )
                     }
-                } else if (pending.kind == "video") {
+                } else if (pendingPlan == MediaRenderPlan.VIDEO) {
                     val video = VideoView(this@MainActivity).apply {
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(200)
@@ -4263,21 +4528,22 @@ class MainActivity : AppCompatActivity() {
                 box.addView(
                     wrapLabel(
                         s(
-                            "Link undangan untuk $lastInviteName (rahasia, hanya untuk dia):",
-                            "Invite link for $lastInviteName (secret, only for them):"
+                            "Undangan untuk $lastInviteName siap (rahasia, hanya untuk dia).",
+                            "Invite for $lastInviteName is ready (secret, only for them)."
                         ),
                         color = ink, bold = true
                     )
                 )
+                // The link carries the member token, so it is
+                // never drawn on screen: copy it, or save/share
+                // it as a .txt/.env file below.
                 box.addView(
-                    field(
-                        "", lastInviteLink,
-                        android.text.InputType.TYPE_CLASS_TEXT,
-                        minL = 2, maxL = 5
-                    ).apply {
-                        isFocusable = false
-                        setTextIsSelectable(true)
-                    }
+                    wrapLabel(
+                        s(
+                            "Link-nya sengaja tidak ditampilkan (ada token di dalamnya). Salin, atau simpan/bagikan sebagai file.",
+                            "The link itself is not shown (it contains a token). Copy it, or save/share it as a file."
+                        )
+                    )
                 )
                 box.addView(
                     fullButton(
@@ -4293,6 +4559,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 )
+                addInviteFileButtons(box, room, lastInviteName)
                 content.addView(box)
             }
             if (!advancedOpen) {
@@ -4307,8 +4574,8 @@ class MainActivity : AppCompatActivity() {
                 content.addView(
                     wrapLabel(
                         s(
-                            "Nama bebas. Sesudah ditambah, link undangannya muncul dan tersalin — kirim link itu ke orang/bot-nya. Link hanya tampil sekali dari server, tapi tersimpan di HP ini supaya bisa disalin lagi.",
-                            "Any name. After adding, their invite link appears and is copied — send that link to the person/bot. The server shows it once, but it is kept on this phone so you can copy it again."
+                            "Nama bebas. Sesudah ditambah, link undangannya tersalin dan bisa disimpan/dibagikan sebagai file .txt/.env — kirim ke orang/bot-nya. Token tidak ditampilkan di layar; link tersimpan di HP ini supaya bisa disalin lagi.",
+                            "Any name. After adding, their invite link is copied and can be saved/shared as a .txt/.env file — send it to the person/bot. The token is never shown on screen; the link is kept on this phone so you can copy it again."
                         )
                     )
                 )
@@ -4359,6 +4626,79 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
+
+            // --- chat export / import ---
+            content.addView(
+                sectionTitle(
+                    s("Ekspor / impor chat", "Export / import chat")
+                )
+            )
+            content.addView(
+                wrapLabel(
+                    s(
+                        "Ekspor menyimpan semua pesan room ini ke file .json (tanpa token/kunci, aman dibagikan sebagai transkrip). Impor mengirim ulang pesan dari file ekspor ke room ini sebagai kamu.",
+                        "Export saves every message in this room to a .json file (no tokens/keys, safe to share as a transcript). Import re-posts messages from an export file into this room as you."
+                    )
+                )
+            )
+            content.addView(
+                fullButton(
+                    s(
+                        "Ekspor chat (.json) — simpan file",
+                        "Export chat (.json) — save file"
+                    )
+                ) { exportChat(room, share = false) }
+            )
+            content.addView(
+                fullButton(
+                    s(
+                        "Ekspor chat (.json) — bagikan file",
+                        "Export chat (.json) — share file"
+                    )
+                ) { exportChat(room, share = true) }
+            )
+            content.addView(
+                fullButton(
+                    s(
+                        "Impor chat dari file ekspor (.json)",
+                        "Import chat from an export file (.json)"
+                    )
+                ) {
+                    if (room.closed || room.myRole == "observer") {
+                        announce(
+                            if (room.closed) {
+                                s(
+                                    "✗ Room sedang ditutup, jadi impor tidak bisa dikirim. Pemilik room bisa membukanya lagi dulu.",
+                                    "✗ The room is closed, so the import cannot be posted. The owner can reopen it first."
+                                )
+                            } else {
+                                s(
+                                    "✗ Kamu pengamat di room ini (hanya membaca), jadi tidak bisa impor. Minta pemilik mengubah peranmu jadi anggota biasa.",
+                                    "✗ You are an observer in this room (read only), so you cannot import. Ask the owner to make you a regular member."
+                                )
+                            },
+                            error = true
+                        )
+                        return@fullButton
+                    }
+                    try {
+                        roomImportLauncher.launch(
+                            arrayOf(
+                                "application/json", "text/plain",
+                                "*/*"
+                            )
+                        )
+                    } catch (e: Exception) {
+                        setStatus(
+                            s(
+                                "✗ Pemilih file tidak bisa dibuka di HP ini.",
+                                "✗ The file picker cannot be opened on this phone."
+                            ),
+                            error = true
+                        )
+                    }
+                }
+            )
 
             // --- tasks ---
             content.addView(sectionTitle(s("Tugas", "Tasks")))
@@ -4931,20 +5271,10 @@ class MainActivity : AppCompatActivity() {
                     meta.append("\n").append(note)
                 }
                 card.addView(wrapLabel(meta.toString()))
-                if (!advancedOpen) {
-                    membersBox?.addView(card)
-                    continue
-                }
-                card.addView(
-                    fullButton(
-                        s("Salin link undangan $name", "Copy $name's invite link")
-                    ) { copyMemberLink(room, name) }
-                )
-                if (role == "agent") card.addView(
-                    fullButton(
-                        s("Salin teks setup $name", "Copy $name's setup text")
-                    ) { copySetupText(room, name) }
-                )
+                // Rename and the observer toggle stay visible
+                // without opening Advanced: hiding them under a
+                // toggle below the member list read as "feature
+                // does not exist". Link/token tools stay advanced.
                 if (iAmOwner || isMe) {
                     card.addView(
                         fullButton(
@@ -4970,58 +5300,145 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     )
+                }
+                val nextRole = toggledMemberRole(role)
+                if (iAmOwner && !isMe && nextRole != null) {
                     card.addView(
                         fullButton(
-                            s(
-                                "Ganti token $name (link lama mati)",
-                                "Replace $name's token (old link dies)"
-                            )
-                        ) {
-                            if (blockedByOldSchema(
-                                    "rotate_token"
+                            if (nextRole == "observer") {
+                                s(
+                                    "Jadikan $name pengamat (hanya membaca)",
+                                    "Make $name an observer (read only)"
                                 )
-                            ) {
+                            } else {
+                                s(
+                                    "Jadikan $name anggota biasa (bisa kirim)",
+                                    "Make $name a regular member (can send)"
+                                )
+                            }
+                        ) {
+                            if (blockedByOldSchema("set_role")) {
                                 return@fullButton
                             }
                             confirmDialog(
-                                s(
-                                    "Ganti token $name?",
-                                    "Replace $name's token?"
-                                ),
-                                s(
-                                    "Link undangan lama $name langsung berhenti bekerja. Link baru muncul dan tersalin untuk kamu kirim ke dia.",
-                                    "$name's old invite link stops working immediately. A new link appears and is copied for you to send them."
-                                ),
-                                s("Ya, ganti token", "Yes, replace token")
-                            ) { rotateToken(room, name) }
+                                if (nextRole == "observer") {
+                                    s(
+                                        "Jadikan $name pengamat?",
+                                        "Make $name an observer?"
+                                    )
+                                } else {
+                                    s(
+                                        "Jadikan $name anggota biasa?",
+                                        "Make $name a regular member?"
+                                    )
+                                },
+                                if (nextRole == "observer") {
+                                    s(
+                                        "$name tetap bisa membaca semua pesan, tapi tidak bisa kirim pesan/media atau mengubah tugas sampai kamu mengubahnya lagi. Link undangannya tetap sama.",
+                                        "$name can still read everything, but cannot send messages/media or change tasks until you change it back. Their invite link stays the same."
+                                    )
+                                } else {
+                                    s(
+                                        "$name bisa kirim pesan/media dan mengubah tugas lagi. Link undangannya tetap sama.",
+                                        "$name will be able to send messages/media and change tasks again. Their invite link stays the same."
+                                    )
+                                },
+                                if (nextRole == "observer") {
+                                    s(
+                                        "Ya, jadikan pengamat",
+                                        "Yes, make observer"
+                                    )
+                                } else {
+                                    s(
+                                        "Ya, jadikan anggota biasa",
+                                        "Yes, make regular member"
+                                    )
+                                }
+                            ) { setMemberRole(room, name, nextRole) }
                         }
                     )
                 }
-                if (iAmOwner && !isMe && role != "owner") {
+                if (advancedOpen) {
                     card.addView(
                         fullButton(
-                            s("Hapus $name dari room", "Remove $name from room"),
-                            dangerButton = true
-                        ) {
-                            if (blockedByOldSchema(
-                                    "remove_member"
+                            s(
+                                "Salin link undangan $name",
+                                "Copy $name's invite link"
+                            )
+                        ) { copyMemberLink(room, name) }
+                    )
+                    addInviteFileButtons(card, room, name)
+                    if (role == "agent") card.addView(
+                        fullButton(
+                            s(
+                                "Salin teks setup $name",
+                                "Copy $name's setup text"
+                            )
+                        ) { copySetupText(room, name) }
+                    )
+                    if (iAmOwner || isMe) {
+                        card.addView(
+                            fullButton(
+                                s(
+                                    "Ganti token $name (link lama mati)",
+                                    "Replace $name's token (old link dies)"
                                 )
                             ) {
-                                return@fullButton
+                                if (blockedByOldSchema(
+                                        "rotate_token"
+                                    )
+                                ) {
+                                    return@fullButton
+                                }
+                                confirmDialog(
+                                    s(
+                                        "Ganti token $name?",
+                                        "Replace $name's token?"
+                                    ),
+                                    s(
+                                        "Link undangan lama $name langsung berhenti bekerja. Link baru tersalin untuk kamu kirim ke dia (tokennya sendiri tidak ditampilkan).",
+                                        "$name's old invite link stops working immediately. A new link is copied for you to send them (the token itself is not shown)."
+                                    ),
+                                    s(
+                                        "Ya, ganti token",
+                                        "Yes, replace token"
+                                    )
+                                ) { rotateToken(room, name) }
                             }
-                            confirmDialog(
+                        )
+                    }
+                    if (iAmOwner && !isMe && role != "owner") {
+                        card.addView(
+                            fullButton(
                                 s(
-                                    "Hapus $name dari room?",
-                                    "Remove $name from the room?"
+                                    "Hapus $name dari room",
+                                    "Remove $name from room"
                                 ),
-                                s(
-                                    "$name dikeluarkan dari room dan link undangannya berhenti bekerja. Pesan lamanya tetap ada di riwayat. Mengundang nama yang sama lagi akan mengaktifkannya kembali dengan token baru.",
-                                    "$name is removed from the room and their invite link stops working. Their old messages stay in history. Inviting the same name again reactivates them with a fresh token."
-                                ),
-                                s("Ya, hapus anggota", "Yes, remove member")
-                            ) { removeMember(room, name) }
-                        }
-                    )
+                                dangerButton = true
+                            ) {
+                                if (blockedByOldSchema(
+                                        "remove_member"
+                                    )
+                                ) {
+                                    return@fullButton
+                                }
+                                confirmDialog(
+                                    s(
+                                        "Hapus $name dari room?",
+                                        "Remove $name from the room?"
+                                    ),
+                                    s(
+                                        "$name dikeluarkan dari room dan link undangannya berhenti bekerja. Pesan lamanya tetap ada di riwayat. Mengundang nama yang sama lagi akan mengaktifkannya kembali dengan token baru.",
+                                        "$name is removed from the room and their invite link stops working. Their old messages stay in history. Inviting the same name again reactivates them with a fresh token."
+                                    ),
+                                    s(
+                                        "Ya, hapus anggota",
+                                        "Yes, remove member"
+                                    )
+                                ) { removeMember(room, name) }
+                            }
+                        )
+                    }
                 }
                 box.addView(card)
             }
@@ -5562,58 +5979,112 @@ class MainActivity : AppCompatActivity() {
             container: LinearLayout
         ) {
             container.removeAllViews()
-            if (meta.kind == "video") {
-                val video = VideoView(this@MainActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(240)
-                    ).apply { topMargin = dp(6) }
-                    setVideoPath(file.absolutePath)
-                    val controller = MediaController(this@MainActivity)
-                    controller.setAnchorView(this)
-                    setMediaController(controller)
-                    seekTo(1)
+            // Plan by kind/mime/extension: a PNG uploaded as a
+            // generic "file" (octet-stream) previews as an
+            // image here, not a broken/file icon.
+            val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
+            when (plan) {
+                MediaRenderPlan.VIDEO -> {
+                    val video = VideoView(this@MainActivity).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(240)
+                        ).apply { topMargin = dp(6) }
+                        setVideoPath(file.absolutePath)
+                        val controller =
+                            MediaController(this@MainActivity)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        seekTo(1)
+                    }
+                    container.addView(video)
                 }
-                container.addView(video)
-            } else if (meta.kind == "image") {
-                val bounds = BitmapFactory.Options().apply {
-                    inJustDecodeBounds = true
+                MediaRenderPlan.IMAGE -> {
+                    val bounds = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    BitmapFactory.decodeFile(file.absolutePath, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / sample > 1024 ||
+                        bounds.outHeight / sample > 1024
+                    ) {
+                        sample *= 2
+                    }
+                    val bitmap = if (bounds.outWidth > 0 &&
+                        bounds.outHeight > 0
+                    ) {
+                        BitmapFactory.decodeFile(
+                            file.absolutePath,
+                            BitmapFactory.Options().apply {
+                                inSampleSize = sample
+                            }
+                        )
+                    } else {
+                        null
+                    }
+                    if (bitmap != null) {
+                        container.addView(
+                            ImageView(this@MainActivity).apply {
+                                setImageBitmap(bitmap)
+                                adjustViewBounds = true
+                                maxHeight = dp(360)
+                                scaleType =
+                                    ImageView.ScaleType.FIT_CENTER
+                                contentDescription = meta.name
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT
+                                    ).apply { topMargin = dp(6) }
+                            }
+                        )
+                    } else {
+                        // Decode failed: say so and keep the open
+                        // button below — never an empty/broken
+                        // preview with no explanation.
+                        container.addView(
+                            wrapLabel(
+                                s(
+                                    "🖼 ${meta.name} — pratinjau gambar tidak bisa ditampilkan di HP ini. Buka di aplikasi lain di bawah.",
+                                    "🖼 ${meta.name} — the image preview cannot be shown on this phone. Open it in another app below."
+                                ),
+                                color = ink
+                            )
+                        )
+                    }
                 }
-                BitmapFactory.decodeFile(file.absolutePath, bounds)
-                var sample = 1
-                while (bounds.outWidth / sample > 1024 ||
-                    bounds.outHeight / sample > 1024
-                ) {
-                    sample *= 2
-                }
-                val bitmap = BitmapFactory.decodeFile(
-                    file.absolutePath,
-                    BitmapFactory.Options().apply { inSampleSize = sample }
-                )
-                if (bitmap != null) {
+                MediaRenderPlan.TEXT -> {
+                    val preview = try {
+                        file.readText(Charsets.UTF_8).take(2000)
+                    } catch (_: Exception) {
+                        ""
+                    }
                     container.addView(
-                        ImageView(this@MainActivity).apply {
-                            setImageBitmap(bitmap)
-                            adjustViewBounds = true
-                            maxHeight = dp(360)
-                            scaleType = ImageView.ScaleType.FIT_CENTER
-                            contentDescription = meta.name
-                            layoutParams = LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT
-                            ).apply { topMargin = dp(6) }
-                        }
+                        wrapLabel(
+                            if (preview.isBlank()) {
+                                "📄 ${meta.name}"
+                            } else {
+                                preview
+                            },
+                            color = ink
+                        ).apply { setTextIsSelectable(true) }
                     )
                 }
-            }
-            if (meta.kind != "video" && meta.kind != "image") {
-                container.addView(
-                    wrapLabel(
-                        if (meta.name.lowercase(Locale.US)
-                                .endsWith(".pdf")
-                        ) "📕 ${meta.name}" else "📎 ${meta.name}",
-                        color = ink
+                MediaRenderPlan.FILE -> {
+                    container.addView(
+                        wrapLabel(
+                            if (meta.name.lowercase(Locale.US)
+                                    .endsWith(".pdf")
+                            ) {
+                                "📕 ${meta.name}"
+                            } else {
+                                "📎 ${meta.name}"
+                            },
+                            color = ink
+                        )
                     )
-                )
+                }
             }
             container.addView(
                 fullButton(
@@ -5630,7 +6101,12 @@ class MainActivity : AppCompatActivity() {
                             )
                         startActivity(
                             Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, meta.mime)
+                                setDataAndType(
+                                    uri,
+                                    effectiveMediaMime(
+                                        meta.mime, meta.name
+                                    )
+                                )
                                 addFlags(
                                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                                 )
@@ -5756,8 +6232,46 @@ class MainActivity : AppCompatActivity() {
             }
             card.addView(container)
             val file = mediaCacheFile(meta)
+            val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
             if (file.exists() && file.length() == meta.size) {
                 showMediaFile(meta, file, container)
+            } else if (plan == MediaRenderPlan.FILE) {
+                // Generic files (zip, pdf, ...) are not pulled
+                // down just to render the stream; the button
+                // downloads, then offers Open. Images/videos/
+                // text still preview automatically — including
+                // a PNG that arrived as kind "file".
+                container.addView(
+                    wrapLabel(
+                        if (meta.name.lowercase(Locale.US)
+                                .endsWith(".pdf")
+                        ) {
+                            "📕 ${meta.name}"
+                        } else {
+                            "📎 ${meta.name}"
+                        },
+                        color = ink
+                    )
+                )
+                container.addView(
+                    fullButton(
+                        s(
+                            "Unduh ${meta.name}",
+                            "Download ${meta.name}"
+                        )
+                    ) {
+                        container.removeAllViews()
+                        container.addView(
+                            wrapLabel(
+                                s(
+                                    "Memuat media… ${meta.name}",
+                                    "Loading media… ${meta.name}"
+                                )
+                            )
+                        )
+                        downloadAndShowMedia(room, meta, container)
+                    }
+                )
             } else {
                 container.addView(
                     wrapLabel(
@@ -5826,8 +6340,8 @@ class MainActivity : AppCompatActivity() {
                             )
                         } else {
                             s(
-                                "✓ $finalName ditambah sebagai ${roleLabel(role)}. Link undangannya tersalin — kirim ke dia. Link juga tampil di bawah daftar anggota.",
-                                "✓ $finalName added as ${roleLabel(role)}. Their invite link is copied — send it to them. The link also shows below the member list."
+                                "✓ $finalName ditambah sebagai ${roleLabel(role)}. Link undangannya tersalin — kirim ke dia. Di bawah daftar anggota ada tombol simpan/bagikan file undangannya (token tidak ditampilkan).",
+                                "✓ $finalName added as ${roleLabel(role)}. Their invite link is copied — send it to them. Below the member list are buttons to save/share the invite file (the token is not shown)."
                             )
                         }
                     )
@@ -6101,6 +6615,361 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             if (!started) endBusy()
+        }
+
+        /**
+         * Owner-only agent <-> observer switch via the new
+         * roomchat_set_role RPC (p_member_name + p_role; auth
+         * rides in variant()). The member's token/link do not
+         * change, so no fresh invite is needed.
+         */
+        private fun setMemberRole(
+            room: SavedRoom,
+            name: String,
+            nextRole: String
+        ) {
+            if (nextRole != "agent" && nextRole != "observer") return
+            if (blockedByOldSchema("set_role")) return
+            if (!beginBusy()) return
+            setStatus(
+                s(
+                    "Mengubah peran $name…",
+                    "Changing $name's role…"
+                )
+            )
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_set_role",
+                        "p_member_name" to name,
+                        "p_role" to nextRole
+                    )
+                )
+            ) { code, _, raw ->
+                afterRoomAction(
+                    room, code, raw,
+                    if (nextRole == "observer") {
+                        s(
+                            "✓ $name sekarang pengamat (hanya membaca). Link undangannya tetap sama.",
+                            "✓ $name is now an observer (read only). Their invite link stays the same."
+                        )
+                    } else {
+                        s(
+                            "✓ $name sekarang anggota biasa (bisa kirim). Link undangannya tetap sama.",
+                            "✓ $name is now a regular member (can send). Their invite link stays the same."
+                        )
+                    }
+                )
+            }
+            if (!started) endBusy()
+        }
+
+        // ---------------- chat export / import ----------------
+
+        private fun exportFileName(room: SavedRoom): String {
+            val safe = room.slug.replace(
+                Regex("[^A-Za-z0-9_.-]"), "-"
+            ).trim('-', '.').ifEmpty { "room" }
+            return "roomchat-$safe.json"
+        }
+
+        /**
+         * Fetch the whole history (paged roomchat_check from
+         * the start, not just the loaded window), then hand the
+         * whitelist JSON to the SAF save picker or the share
+         * sheet. No tokens/keys are in the file (see
+         * buildRoomExportJson).
+         */
+        private fun exportChat(room: SavedRoom, share: Boolean) {
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            if (base.isEmpty() || anon.isEmpty() ||
+                room.myName.isBlank() || room.myToken.isBlank()
+            ) {
+                setStatus(
+                    s(
+                        "✗ Room ini belum lengkap (Supabase/nama/token). Muat ulang room dulu.",
+                        "✗ This room is not fully set up (Supabase/name/token). Reload the room first."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            setStatus(
+                s(
+                    "Mengambil semua pesan untuk diekspor…",
+                    "Fetching all messages to export…"
+                )
+            )
+            val membersSnapshot = members
+            val tasksSnapshot = tasks
+            Thread {
+                var failure: String? = null
+                val all = mutableListOf<JSONObject>()
+                try {
+                    var cursor = 0L
+                    while (all.size < ROOM_EXPORT_MAX_MESSAGES) {
+                        val body = authBody(room)
+                            .put("p_after_id", cursor)
+                            .put("p_limit", 200)
+                            .toString()
+                        val (code, raw) = postRpcRaw(
+                            base, anon, "roomchat_check", body
+                        )
+                        if (code !in 200..299) {
+                            failure = rpcErrorMessage(code, raw)
+                            break
+                        }
+                        val arr = try {
+                            JSONObject(raw).optJSONArray("messages")
+                        } catch (_: Exception) {
+                            null
+                        } ?: break
+                        if (arr.length() == 0) break
+                        for (i in 0 until arr.length()) {
+                            val msg = arr.optJSONObject(i)
+                                ?: continue
+                            all.add(msg)
+                            val id = msg.optLong("id", 0L)
+                            if (id > cursor) cursor = id
+                        }
+                        if (arr.length() < 200) break
+                    }
+                } catch (e: Exception) {
+                    failure = s(
+                        "✗ Ekspor gagal: tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}).",
+                        "✗ Export failed: could not reach Supabase (${e.message ?: "network failed"})."
+                    )
+                }
+                val failText = failure
+                runOnUiThread {
+                    endBusy()
+                    if (failText != null) {
+                        announce(failText, error = true)
+                        return@runOnUiThread
+                    }
+                    if (all.isEmpty()) {
+                        announce(
+                            s(
+                                "Belum ada pesan di room ini, jadi tidak ada yang diekspor.",
+                                "There are no messages in this room yet, so there is nothing to export."
+                            )
+                        )
+                        return@runOnUiThread
+                    }
+                    val exportedAt = java.time.Instant.now()
+                        .toString()
+                    val json = buildRoomExportJson(
+                        room.slug, room.title, room.mode,
+                        exportedAt, membersSnapshot,
+                        tasksSnapshot, all
+                    )
+                    val fileName = exportFileName(room)
+                    setStatus(
+                        s(
+                            "✓ ${all.size} pesan siap diekspor ke $fileName (tanpa token/kunci).",
+                            "✓ ${all.size} messages ready to export to $fileName (no tokens/keys)."
+                        )
+                    )
+                    if (share) {
+                        shareRoomFile(
+                            fileName, json, "application/json"
+                        )
+                    } else {
+                        saveRoomFile(fileName, json, json = true)
+                    }
+                }
+            }.start()
+        }
+
+        /** SAF import result: read + parse, then confirm. */
+        fun onChatImportPicked(uri: Uri) {
+            val room = currentRoom() ?: return
+            setStatus(
+                s(
+                    "Membaca file impor…",
+                    "Reading the import file…"
+                )
+            )
+            Thread {
+                var failure: String? = null
+                var parsed: RoomExport? = null
+                try {
+                    val text = contentResolver.openInputStream(uri)
+                        ?.bufferedReader(Charsets.UTF_8)
+                        ?.use { reader ->
+                            val sb = StringBuilder()
+                            val buffer = CharArray(64 * 1024)
+                            while (true) {
+                                val read = reader.read(buffer)
+                                if (read < 0) break
+                                sb.append(buffer, 0, read)
+                                if (sb.length > 32 * 1024 * 1024) {
+                                    throw IllegalStateException(
+                                        "file too large"
+                                    )
+                                }
+                            }
+                            sb.toString()
+                        }
+                        ?: throw IllegalStateException(
+                            "openInputStream null"
+                        )
+                    parsed = parseRoomExport(text)
+                    if (parsed == null) {
+                        failure = s(
+                            "✗ File itu bukan ekspor chat room Muse Deck (.json dari tombol Ekspor chat). Tidak ada yang diimpor.",
+                            "✗ That file is not a Muse Deck room chat export (.json from the Export chat button). Nothing was imported."
+                        )
+                    }
+                } catch (e: Exception) {
+                    failure = s(
+                        "✗ File impor tidak bisa dibaca (${e.message ?: "gagal"}).",
+                        "✗ The import file could not be read (${e.message ?: "failed"})."
+                    )
+                }
+                val failText = failure
+                val export = parsed
+                runOnUiThread {
+                    if (openSlug != room.slug || overlay == null) {
+                        return@runOnUiThread
+                    }
+                    if (failText != null || export == null) {
+                        announce(
+                            failText ?: s(
+                                "✗ Impor dibatalkan.",
+                                "✗ Import cancelled."
+                            ),
+                            error = true
+                        )
+                        return@runOnUiThread
+                    }
+                    if (room.closed || room.myRole == "observer") {
+                        announce(
+                            if (room.closed) {
+                                s(
+                                    "✗ Room sedang ditutup, jadi impor tidak bisa dikirim. Pemilik room bisa membukanya lagi dulu.",
+                                    "✗ The room is closed, so the import cannot be posted. The owner can reopen it first."
+                                )
+                            } else {
+                                s(
+                                    "✗ Kamu pengamat di room ini (hanya membaca), jadi tidak bisa impor. Minta pemilik mengubah peranmu jadi anggota biasa.",
+                                    "✗ You are an observer in this room (read only), so you cannot import. Ask the owner to make you a regular member."
+                                )
+                            },
+                            error = true
+                        )
+                        return@runOnUiThread
+                    }
+                    val source = export.title.ifBlank {
+                        export.slug
+                    }
+                    confirmDialog(
+                        s(
+                            "Impor ${export.messages.size} pesan?",
+                            "Import ${export.messages.size} messages?"
+                        ),
+                        s(
+                            "Pesan dari \"$source\" akan dikirim ulang ke room ini sebagai kamu (${room.myName}), dengan nama pengirim asli di teksnya. Lampiran tidak ikut (hanya namanya disebut). Mengimpor file yang sama dua kali tidak menggandakan pesan.",
+                            "Messages from \"$source\" will be re-posted into this room as you (${room.myName}), with the original sender named in the text. Attachments are not included (only named). Importing the same file twice does not duplicate messages."
+                        ),
+                        s("Ya, impor", "Yes, import")
+                    ) { importChat(room, export) }
+                }
+            }.start()
+        }
+
+        /**
+         * Re-post imported messages in order as this member.
+         * Deterministic client_ids make a repeat import a
+         * server-side no-op; relay mode may still reject some
+         * (not your turn) — counted and reported honestly.
+         */
+        private fun importChat(room: SavedRoom, export: RoomExport) {
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            if (base.isEmpty() || anon.isEmpty() ||
+                room.myName.isBlank() || room.myToken.isBlank()
+            ) {
+                setStatus(
+                    s(
+                        "✗ Room ini belum lengkap (Supabase/nama/token). Muat ulang room dulu.",
+                        "✗ This room is not fully set up (Supabase/name/token). Reload the room first."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            val indonesian = uiLang == UiLanguage.INDONESIAN
+            setStatus(
+                s(
+                    "Mengimpor ${export.messages.size} pesan…",
+                    "Importing ${export.messages.size} messages…"
+                )
+            )
+            Thread {
+                var sent = 0
+                var failed = 0
+                var firstError = ""
+                for (message in export.messages) {
+                    try {
+                        val body = authBody(room)
+                            .put(
+                                "p_body",
+                                importMessageBody(message, indonesian)
+                            )
+                            .put("p_reply_to", JSONObject.NULL)
+                            .put(
+                                "p_client_id",
+                                importClientId(room.slug, message)
+                            )
+                            .toString()
+                        val (code, raw) = postRpcRaw(
+                            base, anon, "roomchat_post", body
+                        )
+                        if (code in 200..299) {
+                            sent += 1
+                        } else {
+                            failed += 1
+                            if (firstError.isEmpty()) {
+                                firstError =
+                                    rpcErrorMessage(code, raw)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        failed += 1
+                        if (firstError.isEmpty()) {
+                            firstError = s(
+                                "✗ Tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}).",
+                                "✗ Could not reach Supabase (${e.message ?: "network failed"})."
+                            )
+                        }
+                    }
+                }
+                runOnUiThread {
+                    endBusy()
+                    if (failed == 0) {
+                        announce(
+                            s(
+                                "✓ Impor selesai: $sent pesan masuk ke room.",
+                                "✓ Import done: $sent messages posted to the room."
+                            )
+                        )
+                    } else {
+                        announce(
+                            s(
+                                "Impor selesai sebagian: $sent masuk, $failed gagal. $firstError",
+                                "Import partly done: $sent posted, $failed failed. $firstError"
+                            ),
+                            error = true
+                        )
+                    }
+                    refreshDetail(room, silent = true, initial = false)
+                }
+            }.start()
         }
 
         private fun addTask(room: SavedRoom) {

@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 // Muse Deck Roomchat — agent CLI. Zero dependencies, Node >= 18 (fetch).
 //
-// Config comes from the environment (flags override, except the token
-// which is env-only so it never lands in shell history / process lists):
+// Config comes from the environment, or from an invite file
+// (--invite-file <path> / ROOMCHAT_INVITE_FILE): a .txt holding the
+// setup sentence + musedeck://room?... link, or env-format
+// KEY=value lines. An explicit invite file beats ambient env (stale
+// env from another room must never silently win); flags beat both.
+// The token itself is never a flag, so it stays out of shell
+// history / process lists:
 //   SUPABASE_URL   e.g. https://<project-ref>.supabase.co
 //   ANON_KEY       Supabase anon / publishable key (SUPABASE_ANON_KEY ok)
 //   ROOM           room slug
@@ -13,14 +18,18 @@
 // the whole credential story; the server validates TOKEN on every RPC.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { chmod, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 
 const HELP = `roomchat — Muse Deck roomchat agent CLI (zero-dep, Node >= 18)
 
 Env: SUPABASE_URL, ANON_KEY (or SUPABASE_ANON_KEY), ROOM, NAME, TOKEN
-Flags override env: --url, --anon-key, --room, --name. TOKEN is env-only.
-Add --json to any command for machine-readable output.
+Or --invite-file <path> (env ROOMCHAT_INVITE_FILE): a .txt with the
+musedeck://room?... invite link in it, or env-format KEY=value lines.
+An invite file beats ambient env; flags (--url, --anon-key, --room,
+--name) beat both. TOKEN is never a flag. Keep invite files chmod 600,
+one per room. Add --json to any command for machine-readable output.
 
 Commands:
   create-room <slug> [title...] [--mode parallel|chain|single] [--name owner]
@@ -71,16 +80,27 @@ Commands:
       adds cursor (save it only after handling), has_more, and
       cursor_ahead when --after is past the room's last message.
       Heartbeats note "polling" only after a successful check.
-  wait [--after <message-id>] [--state <cursor-file>] [--interval <seconds>] [--timeout <seconds, 0=forever>]
+  wait [--after <message-id>] [--state <state-file>] [--interval <seconds>] [--timeout <seconds, 0=forever>]
       THE agent protocol. Foreground BLOCKING wait: join, heartbeat
       note "ready", poll until a message from someone else arrives
       (or the chain turn reaches you), print ONE JSON object
-      {"type":"message"|"turn"|"timeout", "messages":[...],
+      {"type":"message"|"turn"|"timeout"|"report", "messages":[...],
       "cursor":..., "can_reply":..., "next":...} and EXIT — the
       result lands back in your turn so you can act, post, then
-      wait again with --after <cursor>. Default timeout 540s prints
-      type "timeout" (exit 0): just wait again. Never background
-      this; a background listener nobody reads never replies.
+      wait again. Default timeout 540s prints type "timeout"
+      (exit 0): just wait again. Never background this; a
+      background listener nobody reads never replies.
+      Standby reporting is mechanical, not a promise: with --state
+      (per-room entries, safe to share one file across rooms) wait
+      counts messages/errors since the last report and exits
+      {"type":"report", ...} every ROOMCHAT_REPORT_EVERY_MESSAGES
+      messages (default 10) or ROOMCHAT_REPORT_EVERY_SECONDS
+      seconds (default 1800), whichever first — the agent MUST
+      then report to its coordinator before waiting again.
+      Watchdog: transient/stall errors retry with backoff and a
+      re-join; heartbeat note drops to "stalled" while checks are
+      failing (never claim "ready" while deaf); a dead room still
+      exits 3 type "dead" and never retries.
   listen [--after <message-id>] [--interval <seconds>]
          [--heartbeat-interval <seconds>]
       LEGACY background watch (agents: use wait instead — a
@@ -160,13 +180,63 @@ function parseArgs(argv) {
 class UsageError extends Error {}
 class RpcError extends Error {}
 
+// Invite file: the owner hands over a .txt (setup sentence + one
+// musedeck://room?... link) or an env-format file instead of five
+// env vars. Parse both; never echo file contents in errors (the
+// token lives in there).
+function parseInviteFile(path) {
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    throw new UsageError(`cannot read invite file: ${path}`);
+  }
+  const link = text.match(/musedeck:\/\/room\?[^\s"'<>)\]]+/);
+  if (link) {
+    let q;
+    try { q = new URL(link[0]).searchParams; } catch {
+      throw new UsageError(`invite file ${path}: malformed musedeck:// link`);
+    }
+    return {
+      url: q.get('url') || '', anonKey: q.get('anon') || '',
+      room: q.get('room') || '', name: q.get('name') || '',
+      token: q.get('token') || '', mode: q.get('mode') || '',
+    };
+  }
+  const env = {};
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    let value = m[2].trim();
+    if (/^(".*"|'.*')$/.test(value)) value = value.slice(1, -1);
+    env[m[1]] = value;
+  }
+  if (Object.keys(env).length === 0) {
+    throw new UsageError(
+      `invite file ${path}: no musedeck://room link and no KEY=value lines`);
+  }
+  return {
+    url: env.SUPABASE_URL || '',
+    anonKey: env.ANON_KEY || env.SUPABASE_ANON_KEY || '',
+    room: env.ROOM || '', name: env.NAME || '',
+    token: env.TOKEN || '', mode: env.MODE || '',
+  };
+}
+
 function config(flags, { needRoom = true, needIdentity = true } = {}) {
-  const url = (flags.url || process.env.SUPABASE_URL || '').replace(/\/+$/, '');
-  const anonKey =
-    flags['anon-key'] || process.env.ANON_KEY || process.env.SUPABASE_ANON_KEY || '';
-  const room = flags.room || process.env.ROOM || '';
-  const name = flags.name || process.env.NAME || '';
-  const token = process.env.TOKEN || '';
+  // An explicitly named invite file is this room's setup; ambient
+  // env may be stale from another room, so the file wins over env.
+  // Explicit flags still win over the file.
+  const invitePath = flags['invite-file'] || process.env.ROOMCHAT_INVITE_FILE;
+  const invite = invitePath && (needRoom || needIdentity)
+    ? parseInviteFile(invitePath) : {};
+  const url = (flags.url || invite.url || process.env.SUPABASE_URL || '')
+    .replace(/\/+$/, '');
+  const anonKey = flags['anon-key'] || invite.anonKey ||
+    process.env.ANON_KEY || process.env.SUPABASE_ANON_KEY || '';
+  const room = flags.room || invite.room || process.env.ROOM || '';
+  const name = flags.name || invite.name || process.env.NAME || '';
+  const token = invite.token || process.env.TOKEN || '';
 
   const missing = [];
   if (!url) missing.push('SUPABASE_URL');
@@ -180,7 +250,7 @@ function config(flags, { needRoom = true, needIdentity = true } = {}) {
   if (!/^https?:\/\//.test(url)) {
     throw new UsageError('SUPABASE_URL must start with http:// or https://');
   }
-  return { url, anonKey, room, name, token };
+  return { url, anonKey, room, name, token, mode: invite.mode || '' };
 }
 
 // Call a PostgREST RPC. New-style publishable keys (sb_publishable_...)
@@ -372,7 +442,15 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // errors, and send heartbeat offline on SIGINT/SIGTERM. poll is the
 // same loop with human-readable output and no initial join.
 
-const WATCH_RPC_TIMEOUT_MS = 15_000;
+// Env-tunable so stall recovery is testable with small values;
+// a hung RPC aborts here and the watchdog retries instead of
+// waiting deaf forever.
+const WATCH_RPC_TIMEOUT_MS = Math.min(60_000, Math.max(200,
+  Number(process.env.ROOMCHAT_RPC_TIMEOUT_MS) || 15_000));
+// No successful check for this long = deaf, whatever the heartbeat
+// says. Presence must then stop claiming ready/listening.
+const STALL_MS = Math.max(100,
+  (Number(process.env.ROOMCHAT_STALL_SECONDS) || 60) * 1000);
 const OFFLINE_RPC_TIMEOUT_MS = 5_000;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_CAP_MS = 30_000;
@@ -508,6 +586,7 @@ async function runWatch(cfg, flags, { listenMode }) {
   let heartbeatTimer = null;
   let heartbeatInFlight = null;
   let heartbeatFailures = 0;
+  let lastCheckOkAt = Date.now();
 
   const emit = (event) => console.log(JSON.stringify(event));
   const emitReady = (reason, extra = {}) => {
@@ -590,7 +669,8 @@ async function runWatch(cfg, flags, { listenMode }) {
     if (stopping) return;
     const startedAt = Date.now();
     try {
-      await sendHeartbeat('online', 'listening');
+      await sendHeartbeat('online',
+        Date.now() - lastCheckOkAt > STALL_MS ? 'stalled' : 'listening');
       heartbeatFailures = 0;
       scheduleHeartbeat(Math.max(0, heartbeatMs - (Date.now() - startedAt)));
     } catch (err) {
@@ -683,6 +763,7 @@ async function runWatch(cfg, flags, { listenMode }) {
         continue;
       }
       checkFailures = 0;
+      lastCheckOkAt = Date.now();
       if (data.closed) { markDead('room is closed'); break; }
       const modeChanged = prev.mode !== null && data.mode !== prev.mode;
       const closedChanged = Boolean(data.closed) !== prev.closed;
@@ -780,26 +861,75 @@ async function runWatch(cfg, flags, { listenMode }) {
 // -> wait --after <cursor>. Presence note "ready" (not "listening")
 // marks exactly this state, so the UI can tell "will reply" apart
 // from a detached background loop.
+// Report/watchdog tuning: flag beats env beats default, so tests
+// (and impatient coordinators) can shrink the periods to seconds.
+function tunedNumber(flags, flag, envName, fallback) {
+  const raw = flags[flag] ?? process.env[envName];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new UsageError(`--${flag} / ${envName} must be a number >= 0`);
+  }
+  return value;
+}
+
 async function runWait(cfg, flags) {
   const intervalMs = secondsFlag(flags, 'interval', 3, { min: 1, max: 30 }) * 1000;
   const timeoutSec = secondsFlag(flags, 'timeout', 540, { min: 0 });
   const timeoutMs = timeoutSec === 0 ? Infinity : timeoutSec * 1000; // 0 = standby forever
   const heartbeatMs =
     secondsFlag(flags, 'heartbeat-interval', 20, { min: 1, max: 30 }) * 1000;
+  // Standby report cadence (0 disables that trigger). Defaults are
+  // the SKILL contract: every 10 messages or 30 minutes.
+  const reportEveryMessages = tunedNumber(flags, 'report-every-messages',
+    'ROOMCHAT_REPORT_EVERY_MESSAGES', 10);
+  const reportEveryMs = tunedNumber(flags, 'report-every-seconds',
+    'ROOMCHAT_REPORT_EVERY_SECONDS', 1800) * 1000;
+  const stallMs = Math.max(100, tunedNumber(flags, 'stall-seconds',
+    'ROOMCHAT_STALL_SECONDS', 60) * 1000);
   const afterOverride = cursorFlag(flags);
   const deadline = Date.now() + timeoutMs;
-  // Cursor state file: a killed/restarted wait resumes exactly
-  // where it left off instead of dying silent (Beta offline bug).
+  // Per-room state: one --state file may serve every room this
+  // agent stands by in; entries are keyed room+name so a new room's
+  // setup can never clobber another room's cursor/report counters.
+  // Top-level `cursor` mirrors the last writer for old readers; a
+  // legacy {cursor} file is adopted once and stamped with its room.
   const statePath = flags.state || null;
-  let stateCursor = null;
-  if (statePath) {
-    try { stateCursor = JSON.parse(await readFile(statePath, 'utf8')).cursor; } catch { /* fresh */ }
-    if (!Number.isInteger(stateCursor) || stateCursor < 0) stateCursor = null;
-  }
-  const saveCursor = async (cursor) => {
-    if (!statePath) return;
-    try { await writeFile(statePath, JSON.stringify({ cursor }) + '\n', { mode: 0o600 }); } catch { /* best effort */ }
+  const stateKey = `${cfg.room}\0${cfg.name}`;
+  let entry = {
+    room: cfg.room, name: cfg.name, cursor: null,
+    messages_since_report: 0, errors_since_report: 0,
+    last_report_at: Date.now(), standby_since: Date.now(),
   };
+  if (statePath) {
+    try {
+      const doc = JSON.parse(await readFile(statePath, 'utf8'));
+      if (doc.rooms?.[stateKey]) entry = { ...entry, ...doc.rooms[stateKey] };
+      else if (!doc.rooms && Number.isInteger(doc.cursor) && doc.cursor >= 0) {
+        // Legacy bare {cursor}: adopt once. With a rooms map the
+        // top-level cursor is only a mirror of the last writer —
+        // adopting it would hand this room another room's cursor.
+        entry.cursor = doc.cursor;
+      }
+    } catch { /* fresh state */ }
+    if (!Number.isInteger(entry.cursor) || entry.cursor < 0) entry.cursor = null;
+    if (!Number.isFinite(entry.last_report_at)) entry.last_report_at = Date.now();
+  }
+  const saveState = async () => {
+    if (!statePath) return;
+    try {
+      // Re-read + merge so two rooms finishing at once keep both
+      // entries instead of last-writer-wins on the whole file.
+      let doc = {};
+      try { doc = JSON.parse(await readFile(statePath, 'utf8')); } catch { /* new */ }
+      const rooms = { ...(doc.rooms || {}), [stateKey]: entry };
+      await writeFile(statePath,
+        JSON.stringify({ cursor: entry.cursor, rooms }, null, 2) + '\n',
+        { mode: 0o600 });
+      await chmod(statePath, 0o600).catch(() => {});
+    } catch { /* best effort: cursor also rides in the event */ }
+  };
+  let cursor = afterOverride ?? entry.cursor;
   let stopping = false;
   const shutdown = new AbortController();
   const onSignal = (signal) => {
@@ -816,6 +946,15 @@ async function runWait(cfg, flags) {
   let joined = null;
   let heartbeatTimer = null;
   let deadReason = null;
+  // Watchdog bookkeeping: last successful check drives the honest
+  // heartbeat note; a stall episode triggers one re-join.
+  let lastCheckOkAt = Date.now();
+  let episodeErrors = 0;
+  let recoveredAfterErrors = 0;
+  let watchdogRecoveries = 0;
+  let watchdogTried = false;
+  const healthNote = () =>
+    Date.now() - lastCheckOkAt > stallMs ? 'stalled' : 'ready';
   const markDead = (reason) => {
     if (deadReason) return;
     deadReason = reason;
@@ -823,9 +962,19 @@ async function runWait(cfg, flags) {
     shutdown.abort(new Error('dead room'));
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
   };
-  const finishDead = async (cursor) => {
-    await saveCursor(cursor);
-    console.log(JSON.stringify(deadEvent(cfg, deadReason, { cursor })));
+  const reportInfo = (reason = null) => ({
+    reason,
+    messages_since_report: entry.messages_since_report,
+    errors_since_report: entry.errors_since_report,
+    seconds_since_report:
+      Math.max(0, Math.round((Date.now() - entry.last_report_at) / 1000)),
+    watchdog_recoveries: watchdogRecoveries,
+  });
+  const finishDead = async () => {
+    entry.cursor = cursor ?? 0;
+    await saveState();
+    console.log(JSON.stringify(deadEvent(cfg, deadReason,
+      { cursor: entry.cursor, report: reportInfo() })));
     process.exitCode = 3;
   };
   // Sleep that wakes on signal/dead instead of sleeping through it.
@@ -838,55 +987,107 @@ async function runWait(cfg, flags) {
   const scheduleHeartbeat = (delay = heartbeatMs) => {
     heartbeatTimer = setTimeout(async () => {
       let next = heartbeatMs;
-      try { await heartbeat('online', 'ready'); }
+      try { await heartbeat('online', healthNote()); }
       catch (err) {
         if (isDeadError(err)) { markDead(err.message); return; }
-        next = 5_000;
+        entry.errors_since_report += 1;
+        next = Math.min(5_000, heartbeatMs);
       }
       if (!stopping) scheduleHeartbeat(next);
     }, delay);
   };
+  const state = {
+    mode: null, turn: null, designated: null, closed: false, roles: {},
+  };
+  const canReply = () =>
+    joined?.role === 'owner' ||
+    (joined?.role !== 'observer' &&
+      (state.mode === 'parallel' ||
+        (state.mode === 'chain' && (state.turn === cfg.name ||
+          state.turn === null || state.roles?.[state.turn] === 'owner')) ||
+        (state.mode === 'single' && state.designated === cfg.name)));
+  const waitAgain = () =>
+    `node roomchat.mjs wait --after ${cursor}` +
+    (statePath ? ` --state ${statePath}` : '');
+  const finish = async (type, messages, reason = null) => {
+    entry.cursor = cursor;
+    // Capture counters, then reset BEFORE printing a report so the
+    // next wait cannot re-fire it (no report spam, even if killed).
+    const report = reportInfo(reason);
+    if (type === 'report') {
+      entry.messages_since_report = 0;
+      entry.errors_since_report = 0;
+      entry.last_report_at = Date.now();
+    }
+    await saveState();
+    console.log(JSON.stringify({
+      type, room: cfg.room, name: cfg.name, mode: state.mode,
+      turn: state.turn, designated: state.designated,
+      closed: state.closed, cursor, can_reply: canReply(),
+      messages, report,
+      ...(recoveredAfterErrors > 0
+        ? { recovered_after_errors: recoveredAfterErrors } : {}),
+      next: type === 'report'
+        ? 'REPORT to your coordinator NOW: short summary of this ' +
+          'room (messages/errors/cursor/presence from the report ' +
+          'fields above), handle any messages above first, then ' +
+          `wait again: ${waitAgain()}`
+        : type === 'timeout'
+          ? `wait again: ${waitAgain()}`
+          : canReply()
+            ? `act now, post your reply, then: ${waitAgain()}`
+            : `not your turn to post; wait again: ${waitAgain()}`,
+    }));
+  };
+  const reportDue = () => {
+    if (reportEveryMessages > 0 &&
+        entry.messages_since_report >= reportEveryMessages) return 'messages';
+    if (reportEveryMs > 0 &&
+        Date.now() - entry.last_report_at >= reportEveryMs) return 'time';
+    return null;
+  };
+  const msUntilReport = () => reportEveryMs > 0
+    ? Math.max(0, entry.last_report_at + reportEveryMs - Date.now())
+    : Infinity;
   try {
     // Join must survive transient failures: retry with backoff
     // until the deadline instead of exiting (agent goes offline).
     for (let attempt = 0; ; attempt += 1) {
       try { joined = await call('roomchat_join', authArgs(cfg)); break; }
       catch (err) {
-        if (isDeadError(err)) { markDead(err.message); await finishDead(stateCursor ?? afterOverride ?? 0); return; }
-        if (stopping || Date.now() >= deadline) throw err;
-        await nap(Math.min(backoffMs(attempt + 1), Math.max(0, deadline - Date.now())));
+        if (isDeadError(err)) { markDead(err.message); await finishDead(); return; }
+        if (stopping) break;
+        entry.errors_since_report += 1;
+        episodeErrors += 1;
+        await saveState();
+        if (Date.now() >= deadline) {
+          cursor ??= 0;
+          const due = reportDue();
+          await finish(due ? 'report' : 'timeout', [], due);
+          return;
+        }
+        await nap(Math.min(backoffMs(attempt + 1),
+          Math.max(0, deadline - Date.now())));
       }
     }
-    let cursor = afterOverride ?? stateCursor ?? joined.last_message_id ?? 0;
-    if (joined.closed) { markDead('room is closed'); await finishDead(cursor); return; }
-    await saveCursor(cursor);
-    const state = {
-      mode: joined.mode, turn: joined.turn ?? null,
-      designated: joined.designated ?? null, closed: Boolean(joined.closed),
-    };
+    if (!joined) { /* signal during join */ process.exitCode = 130; return; }
+    cursor ??= joined.last_message_id ?? 0;
+    entry.cursor = cursor;
+    state.mode = joined.mode; state.turn = joined.turn ?? null;
+    state.designated = joined.designated ?? null;
+    state.closed = Boolean(joined.closed);
+    if (state.closed) { markDead('room is closed'); await finishDead(); return; }
+    await saveState();
     const initialTurn = state.turn;
-    await heartbeat('online', 'ready').catch(() => {});
-    scheduleHeartbeat();
-    const canReply = () =>
-      joined.role === 'owner' ||
-      (joined.role !== 'observer' &&
-        (state.mode === 'parallel' ||
-          (state.mode === 'chain' && (state.turn === cfg.name ||
-            state.turn === null || state.roles?.[state.turn] === 'owner')) ||
-          (state.mode === 'single' && state.designated === cfg.name)));
-    const finish = async (type, messages) => { await saveCursor(cursor);
-      console.log(JSON.stringify({
-        type, room: cfg.room, name: cfg.name, mode: state.mode,
-        turn: state.turn, designated: state.designated,
-        closed: state.closed, cursor, can_reply: canReply(),
-        messages,
-        next: type === 'timeout'
-          ? `wait again: node roomchat.mjs wait --after ${cursor}`
-          : canReply()
-            ? `act now, post your reply, then: node roomchat.mjs wait --after ${cursor}`
-            : `not your turn to post; wait again: node roomchat.mjs wait --after ${cursor}`,
-      }));
-    };
+    lastCheckOkAt = Date.now();
+    let firstHeartbeatDelay = heartbeatMs;
+    try { await heartbeat('online', 'ready'); }
+    catch (err) {
+      if (isDeadError(err)) { markDead(err.message); await finishDead(); return; }
+      entry.errors_since_report += 1;
+      firstHeartbeatDelay = Math.min(1_000, heartbeatMs);
+    }
+    scheduleHeartbeat(firstHeartbeatDelay);
     let failures = 0;
     while (!stopping) {
       let data;
@@ -894,19 +1095,61 @@ async function runWait(cfg, flags) {
         data = await call('roomchat_check', {
           ...authArgs(cfg), p_after_id: cursor, p_limit: 50,
         });
+        if (episodeErrors > 0) {
+          recoveredAfterErrors = episodeErrors;
+          episodeErrors = 0;
+        }
         failures = 0;
+        watchdogTried = false;
+        lastCheckOkAt = Date.now();
       } catch (err) {
         if (isDeadError(err)) { markDead(err.message); break; }
         if (stopping) break;
+        // Transient/stall: count it, back off, keep waiting. The
+        // heartbeat note meanwhile says "stalled", not "ready".
         failures += 1;
-        if (Date.now() >= deadline) { await finish('timeout', []); return; }
-        await nap(Math.min(backoffMs(failures), Math.max(0, deadline - Date.now())));
+        episodeErrors += 1;
+        entry.errors_since_report += 1;
+        await saveState();
+        if (Date.now() >= deadline) {
+          const due = reportDue();
+          await finish(due ? 'report' : 'timeout', [], due);
+          return;
+        }
+        // Watchdog: deaf past the stall threshold -> re-join once
+        // per episode (refreshes mode/turn/role, proves auth) and
+        // reset backoff. Dead on re-join still stops totally.
+        if (Date.now() - lastCheckOkAt > stallMs && !watchdogTried) {
+          watchdogTried = true;
+          try {
+            joined = await call('roomchat_join', authArgs(cfg));
+            state.mode = joined.mode; state.turn = joined.turn ?? null;
+            state.designated = joined.designated ?? null;
+            state.closed = Boolean(joined.closed);
+            if (state.closed) { markDead('room is closed'); break; }
+            watchdogRecoveries += 1;
+            failures = 0;
+          } catch (err2) {
+            if (isDeadError(err2)) { markDead(err2.message); break; }
+            entry.errors_since_report += 1;
+            episodeErrors += 1;
+            await saveState();
+          }
+        }
+        await nap(Math.min(backoffMs(Math.max(1, failures)),
+          Math.max(0, deadline - Date.now()), msUntilReport()));
+        // Report cadence beats a long error backoff: the
+        // coordinator hears about the outage on schedule.
+        const due = reportDue();
+        if (due && !stopping) { await finish('report', [], due); return; }
         continue;
       }
       state.mode = data.mode; state.closed = Boolean(data.closed);
       if (state.closed) { markDead('room is closed'); break; }
       const fresh = data.messages.filter((m) => m.from !== cfg.name);
       for (const m of data.messages) cursor = Math.max(cursor, m.id);
+      entry.cursor = cursor;
+      entry.messages_since_report += fresh.length;
       let roles = {};
       if (fresh.length > 0 || state.mode !== 'parallel') {
         try {
@@ -919,13 +1162,20 @@ async function runWait(cfg, flags) {
           if (state.closed) { markDead('room is closed'); break; }
         } catch (err) {
           if (isDeadError(err)) { markDead(err.message); break; }
+          entry.errors_since_report += 1;
           /* stale turn beats crashing the wait */
         }
       }
       if (fresh.length > 0) {
-        await finish('message', annotateAll(fresh, cfg.name, roles));
+        const due = reportDue();
+        // A due report carries the messages: reporting must never
+        // drop or delay room work.
+        await finish(due ? 'report' : 'message',
+          annotateAll(fresh, cfg.name, roles), due);
         return;
       }
+      const due = reportDue();
+      if (due) { await finish('report', [], due); return; }
       // Chain turn reached me while waiting (not the turn I started
       // with — that one must not cut the wait short before the
       // owner even speaks).
@@ -934,9 +1184,10 @@ async function runWait(cfg, flags) {
         await finish('turn', []); return;
       }
       if (Date.now() >= deadline) { await finish('timeout', []); return; }
-      await nap(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
+      await nap(Math.min(intervalMs,
+        Math.max(0, deadline - Date.now()), msUntilReport()));
     }
-    if (deadReason) { await finishDead(cursor); return; }
+    if (deadReason) { await finishDead(); return; }
     // Signal: mark offline so presence never claims ready falsely.
     try {
       await rpc(cfg, 'roomchat_heartbeat',

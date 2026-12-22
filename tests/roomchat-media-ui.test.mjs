@@ -47,6 +47,6 @@ assert.ok(!/else \{\s*const img/.test(body), "file kind is not rendered as img")
 
 const kt = readFileSync(join(root,
   "android/app/src/main/java/com/musedeck/app/MainActivity.kt"), "utf8");
-assert.ok(kt.includes('meta.kind == "image"'),
-  "Android only bitmap-decodes image kind");
+assert.ok(kt.includes("mediaRenderPlan(meta.kind, meta.mime, meta.name)"),
+  "Android preview plan uses kind+mime+extension, file-kind PNG renders");
 console.log("roomchat-media-ui: PASS");
