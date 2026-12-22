@@ -464,9 +464,17 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       return u.toString();
     } catch { return link; }
   }
-  async function copyText(link: string) {
-    try { await navigator.clipboard.writeText(link); }
-    catch { input("room-invite").select(); document.execCommand("copy"); }
+  async function copyText(text: string): Promise<boolean> {
+    try { await navigator.clipboard.writeText(text); return true; }
+    catch {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+      ta.remove();
+      return ok;
+    }
   }
   function showInvite(name: string, link: string) {
     const adv = document.getElementById("room-advanced") as HTMLDetailsElement | null;
@@ -1920,7 +1928,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const link = entry.links[name] || "";
     if (!link) { announce(t("roomSetupPreparing")); return; }
     void copyText(setupInstruction(name, link, getUiLanguage()))
-      .then(() => announce(t("roomSetupCopied", { name: account.name })));
+      .then((ok) => announce(ok
+        ? t("roomSetupCopied", { name: account.name })
+        : t("roomSetupCopyFailed")));
   });
 
   document.getElementById("room-advanced")?.addEventListener("toggle", () => {

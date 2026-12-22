@@ -100,6 +100,7 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomSetupCopy: { en: "Copy setup text", id: "Salin teks setup" },
   roomSetupCopied: { en: "✓ Setup text copied — paste it into {name} and send.", id: "✓ Teks setup tersalin — tempel ke {name} lalu kirim." },
   roomSetupAdded: { en: "✓ {name} added — copy its setup text below.", id: "✓ {name} ditambah — salin teks setup-nya di bawah." },
+  roomSetupCopyFailed: { en: "✗ Copy failed — try again.", id: "✗ Salin gagal — coba lagi." },
   roomSetupPreparing: { en: "Preparing setup text…", id: "Menyiapkan teks setup…" },
   roomBridgeTitle: { en: "Who joins this room?", id: "Siapa yang ikut room ini?" },
   roomBridgeHint: { en: "Tick an account, copy its setup text, paste it into that account once. It then polls this room and replies by itself. Untick to remove it.", id: "Centang akun, salin teks setup-nya, tempel ke akun itu sekali. Sesudah itu dia cek room dan balas sendiri. Hilangkan centang untuk mengeluarkan." },
