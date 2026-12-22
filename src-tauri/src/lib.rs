@@ -42,6 +42,14 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 
 const HOME_URL: &str = "https://muse.ai/";
+/// The new-side-chat page. Home is NOT this: muse.ai/ redirects
+/// to the account's main chat, so navigating home for "+ New
+/// side chat" landed the user in the main chat (field bug).
+/// /thread/new opens a fresh side-chat composer; once created
+/// (first message) it becomes /thread/<uuid>, which is what
+/// the capture poll files. Android twin: NEW_SIDE_CHAT_URL in
+/// Organize.kt.
+const NEW_SIDE_CHAT_URL: &str = "https://muse.ai/thread/new";
 /// Ultra-compact shell chrome the account webview must never
 /// cover: 44px icon rail + 200px panel column, 36px top bar,
 /// 22px status strip (src/styles.css grid). Keep in sync.
@@ -104,6 +112,34 @@ fn home_url() -> String {
 
 fn test_home_active() -> bool {
     home_url() != HOME_URL
+}
+
+/// New-side-chat URL for a given home: the real
+/// https://muse.ai/thread/new, or — while the loopback smoke
+/// home is active — the same path on that loopback origin, so
+/// smoke tests exercise the identical navigate/capture shape
+/// without touching a real account. Query/fragment of a smoke
+/// home never ride along.
+fn new_side_chat_url_for(home: &str) -> String {
+    if home == HOME_URL {
+        return NEW_SIDE_CHAT_URL.to_string();
+    }
+    match Url::parse(home) {
+        Ok(mut url) => {
+            url.set_path("/thread/new");
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        // home_url() only ever returns HOME_URL or a validated
+        // loopback URL, so this is unreachable in practice;
+        // fall back to the real page, never to home/main chat.
+        Err(_) => NEW_SIDE_CHAT_URL.to_string(),
+    }
+}
+
+fn new_side_chat_url() -> String {
+    new_side_chat_url_for(&home_url())
 }
 
 #[derive(Clone, Copy)]
@@ -3293,8 +3329,12 @@ async fn open_saved_chat(
 const NEW_CHAT_TRACKING_SECS: u64 = 10 * 60;
 /// After opening the new-chat page (and after a sign-in detour),
 /// URLs seen during this settle window join the baseline instead
-/// of capturing: muse.ai may redirect home to the main chat,
-/// and filing that as the new side chat would be a wrong save.
+/// of capturing: /thread/new may redirect to home/the main chat
+/// (signed out, or the route changes), and filing that landing
+/// page as the new side chat would be a wrong save. The created
+/// /thread/<uuid> only appears after the first message, well
+/// past this window; if it never appears the capture times out
+/// honestly with nothing saved.
 const NEW_CHAT_SETTLE: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// End the in-flight capture (only if `id` is still the current
@@ -3391,6 +3431,23 @@ async fn poll_new_side_chat(app: AppHandle, id: String, mut baseline: Vec<String
             candidate = None;
             continue;
         }
+        // Fail-closed route: /thread/new cannot load yet, so
+        // keep pushing the settle window out (Android's
+        // newChatLoadPending does the same). Otherwise the
+        // window expires while blocked and a redirect to the
+        // main chat right after unblocking could capture as
+        // if it were the created chat. Deadline still runs.
+        if !app
+            .state::<AppState>()
+            .machine
+            .lock()
+            .unwrap()
+            .traffic_allowed()
+        {
+            candidate = None;
+            settle_until = std::time::Instant::now() + NEW_CHAT_SETTLE;
+            continue;
+        }
         let Some(webview) = app.get_webview(&account_label(&tracking.account_id)) else {
             continue; // still being created; deadline still applies
         };
@@ -3473,13 +3530,15 @@ async fn poll_new_side_chat(app: AppHandle, id: String, mut baseline: Vec<String
 }
 
 /// Start a new side chat for a project: wake/switch to the chosen
-/// account, open the muse.ai new-chat page (home) in its own
+/// account, open the muse.ai new-side-chat page (/thread/new —
+/// never home, which redirects to the main chat) in its own
 /// webview, and track that webview's URL until the created
-/// chat's URL appears — then file {title, link, account} into
-/// the project with no pasting. One capture at a time; Cancel
-/// and the 10-minute timeout end it honestly. Fail-closed route
-/// rules are untouched: while the route is blocked the page
-/// simply does not load, and tracking waits or times out.
+/// chat's URL (/thread/<uuid>) appears — then file
+/// {title, link, account} into the project with no pasting.
+/// One capture at a time; Cancel and the 10-minute timeout end
+/// it honestly. Fail-closed route rules are untouched: while
+/// the route is blocked the page simply does not load, and
+/// tracking waits or times out.
 #[tauri::command]
 async fn start_new_side_chat(
     app: AppHandle,
@@ -3533,9 +3592,11 @@ async fn start_new_side_chat(
                 .to_string(),
         );
     };
-    // Baseline: where the account was, plus the new-chat home.
+    // Baseline: the new-chat page itself, home, and where the
+    // account was (current webview URL + persisted last_url —
+    // either may be its main chat, which must never capture).
     // The settle window in the poll adds wherever it lands.
-    let mut baseline = vec![home_url(), HOME_URL.to_string()];
+    let mut baseline = vec![new_side_chat_url(), home_url(), HOME_URL.to_string()];
     if let Ok(url) = webview.url() {
         baseline.push(url.to_string());
     }
@@ -3555,8 +3616,8 @@ async fn start_new_side_chat(
             expires_at: now_secs() + NEW_CHAT_TRACKING_SECS,
         });
     }
-    let home = Url::parse(&home_url()).map_err(|e| e.to_string())?;
-    if let Err(error) = webview.navigate(home) {
+    let new_chat_page = Url::parse(&new_side_chat_url()).map_err(|e| e.to_string())?;
+    if let Err(error) = webview.navigate(new_chat_page) {
         // Nothing to track if the page never opens: clear the
         // slot so the banner cannot claim a dead capture.
         let state = app.state::<AppState>();
@@ -6658,6 +6719,27 @@ mod tests {
         assert!(!is_account_page_url(
             &Url::parse("http://127.0.0.1:1234/leak?directIp=1.2.3.4").unwrap()
         ));
+    }
+
+    #[test]
+    fn new_side_chat_url_is_thread_new_never_home() {
+        // Regression: "+ New side chat" navigated home, which
+        // redirects to the main chat.
+        assert_eq!(
+            new_side_chat_url_for(HOME_URL),
+            "https://muse.ai/thread/new"
+        );
+        assert_ne!(new_side_chat_url_for(HOME_URL), HOME_URL);
+        // Smoke home override stays on its loopback origin,
+        // same /thread/new shape, no query/fragment carried.
+        assert_eq!(
+            new_side_chat_url_for("http://127.0.0.1:8765/"),
+            "http://127.0.0.1:8765/thread/new"
+        );
+        assert_eq!(
+            new_side_chat_url_for("http://localhost:9000/?x=1#y"),
+            "http://localhost:9000/thread/new"
+        );
     }
 
     #[test]

@@ -60,9 +60,28 @@ Commands:
       existing file unless --force.
   check [--after <message-id>] [--limit <n>]
       Print messages after the cursor id (default: from the start).
+  listen [--after <message-id>] [--interval <seconds>]
+         [--heartbeat-interval <seconds>]
+      Join, then stay listening for the whole session (run it in the
+      background): heartbeat note "listening" immediately and every
+      <=30s (default 20s), independent of message checks; poll for
+      messages (default every 5s, min 1s); print JSON-lines events
+      {"type":"ready"|"message"|"error", ..., "mode":..., "turn":...}
+      to stdout. "ready" fires once joined+listening, and again if
+      mode/turn/designated/closed changes with no message. Cursor
+      defaults to join's last_message_id (history is not replayed);
+      --after overrides. Transient network/RPC errors print an
+      "error" event and retry with backoff — they never stop the
+      loop or the heartbeat. SIGINT/SIGTERM send heartbeat offline
+      and exit 0. Joining without listen means nobody is listening:
+      presence decays to offline within 90s.
   poll [--after <message-id>] [--interval <seconds>]
-      Keep printing new messages (default every 10s, min 5s) and send a
-      presence heartbeat. Ctrl-C to stop.
+       [--heartbeat-interval <seconds>]
+      Human-readable watch: keep printing new messages (default every
+      10s, min 5s), heartbeat note "listening" immediately and every
+      <=30s independent of checks, retry transient errors with
+      backoff instead of exiting. SIGINT/SIGTERM send heartbeat
+      offline. Agents should use listen (JSON-lines) instead.
   tasks [--status open|doing|blocked|done]
   task-add <title...> [--assignee <member-name>] [--detail <text>]
   task-update <task-id> <open|doing|blocked|done> [--assignee <member-name>]
@@ -145,10 +164,30 @@ function config(flags, { needRoom = true, needIdentity = true } = {}) {
 
 // Call a PostgREST RPC. New-style publishable keys (sb_publishable_...)
 // go in the apikey header only; legacy anon JWTs also ride as Bearer.
-async function rpc(cfg, fn, args) {
+// opts.timeoutMs / opts.signal bound a call (listen/poll use both so a
+// hung request can neither stall the heartbeat nor delay shutdown).
+async function rpc(cfg, fn, args, opts = {}) {
   const headers = { 'Content-Type': 'application/json', apikey: cfg.anonKey };
   if (!cfg.anonKey.startsWith('sb_')) {
     headers.Authorization = `Bearer ${cfg.anonKey}`;
+  }
+  let signal = opts.signal;
+  let timer = null;
+  if (opts.timeoutMs) {
+    const controller = new AbortController();
+    signal = controller.signal;
+    timer = setTimeout(
+      () => controller.abort(new Error(`timed out after ${opts.timeoutMs}ms`)),
+      opts.timeoutMs,
+    );
+    if (opts.signal) {
+      if (opts.signal.aborted) controller.abort(opts.signal.reason);
+      else {
+        opts.signal.addEventListener('abort', () => controller.abort(opts.signal.reason), {
+          once: true,
+        });
+      }
+    }
   }
   let res;
   try {
@@ -156,9 +195,12 @@ async function rpc(cfg, fn, args) {
       method: 'POST',
       headers,
       body: JSON.stringify(args),
+      signal,
     });
   } catch (err) {
     throw new RpcError(`cannot reach ${cfg.url}: ${err.cause?.message || err.message}`);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   const text = await res.text();
   let data = null;
@@ -303,6 +345,328 @@ async function downloadMedia(cfg, flags, mediaId, outPath) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// --- listen / poll ---------------------------------------------------
+// Root cause this fixes: an agent that only `join`s is online for 90s,
+// hears nothing, never replies, then shows offline. listen is the
+// session-long loop: join first, heartbeat note "listening" at once
+// and on its own timer (<=30s, independent of message checks and of
+// check backoff), poll messages, survive transient network/RPC
+// errors, and send heartbeat offline on SIGINT/SIGTERM. poll is the
+// same loop with human-readable output and no initial join.
+
+const WATCH_RPC_TIMEOUT_MS = 15_000;
+const OFFLINE_RPC_TIMEOUT_MS = 5_000;
+const BACKOFF_BASE_MS = 1_000;
+const BACKOFF_CAP_MS = 30_000;
+
+function secondsFlag(flags, name, fallback, { min, max = Infinity } = {}) {
+  if (flags[name] === undefined) return fallback;
+  const value = Number(flags[name]);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new UsageError(`--${name} must be a positive number of seconds`);
+  }
+  return Math.min(max, Math.max(min, value));
+}
+
+function cursorFlag(flags) {
+  if (flags.after === undefined) return null;
+  const value = Number(flags.after);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new UsageError('--after must be a message id (integer >= 0)');
+  }
+  return value;
+}
+
+const backoffMs = (failures) =>
+  Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (failures - 1));
+
+// listenMode: JSON-lines events on stdout. Otherwise (poll) messages
+// keep the legacy human / --json-per-message format and errors go to
+// stderr so stdout stays parseable.
+async function runWatch(cfg, flags, { listenMode }) {
+  const intervalMs =
+    secondsFlag(flags, 'interval', listenMode ? 5 : 10, {
+      min: listenMode ? 1 : 5,
+    }) * 1000;
+  // Presence is "online" for 90s after a heartbeat; cap at 30s so a
+  // listening agent can never decay to offline between heartbeats.
+  const heartbeatMs =
+    secondsFlag(flags, 'heartbeat-interval', 20, { min: 1, max: 30 }) * 1000;
+  const afterOverride = cursorFlag(flags);
+
+  const state = {
+    mode: null,
+    turn: null,
+    designated: null,
+    closed: false,
+    cursor: afterOverride ?? 0,
+  };
+  let stopping = false;
+  let signalReceived = null;
+  let joinAttempted = false;
+  let joinFailed = false;
+  // Aborts every in-flight watch RPC on shutdown, so an "online"
+  // heartbeat can never land after the final "offline" one.
+  const shutdown = new AbortController();
+  const watchRpc = (fn, args) =>
+    rpc(cfg, fn, args, { signal: shutdown.signal, timeoutMs: WATCH_RPC_TIMEOUT_MS });
+
+  const waiters = new Set();
+  const wait = (ms) => {
+    if (stopping) return Promise.resolve();
+    return new Promise((resolve) => {
+      const entry = { resolve, timer: null };
+      entry.timer = setTimeout(() => {
+        waiters.delete(entry);
+        resolve();
+      }, ms);
+      waiters.add(entry);
+    });
+  };
+
+  let heartbeatTimer = null;
+  let heartbeatInFlight = null;
+  let heartbeatFailures = 0;
+
+  const emit = (event) => console.log(JSON.stringify(event));
+  const emitReady = (reason, extra = {}) => {
+    if (!listenMode) return;
+    emit({
+      type: 'ready',
+      reason,
+      room: cfg.room,
+      name: cfg.name,
+      mode: state.mode,
+      turn: state.turn,
+      designated: state.designated,
+      closed: state.closed,
+      cursor: state.cursor,
+      interval_seconds: intervalMs / 1000,
+      heartbeat_seconds: heartbeatMs / 1000,
+      ...extra,
+    });
+  };
+  const emitError = (source, err, retryInMs) => {
+    if (listenMode) {
+      emit({
+        type: 'error',
+        source,
+        room: cfg.room,
+        name: cfg.name,
+        mode: state.mode,
+        turn: state.turn,
+        designated: state.designated,
+        closed: state.closed,
+        cursor: state.cursor,
+        error: err.message,
+        retry_in_ms: retryInMs,
+      });
+    } else {
+      console.error(
+        `error: ${source} failed (${err.message})` +
+          (retryInMs != null
+            ? `; retrying in ${Math.round(retryInMs / 1000)}s, heartbeat continues`
+            : ''),
+      );
+    }
+  };
+
+  const sendHeartbeat = (status, note) =>
+    watchRpc('roomchat_heartbeat', {
+      ...authArgs(cfg),
+      p_status: status,
+      p_note: note,
+    });
+
+  function scheduleHeartbeat(delayMs) {
+    if (stopping) return;
+    heartbeatTimer = setTimeout(() => {
+      heartbeatTimer = null;
+      heartbeatInFlight = heartbeatTick();
+    }, delayMs);
+  }
+
+  // Own timer chain, never awaited by the check loop: check errors
+  // and backoff cannot delay it, and its errors cannot kill checks.
+  async function heartbeatTick() {
+    if (stopping) return;
+    const startedAt = Date.now();
+    try {
+      await sendHeartbeat('online', 'listening');
+      heartbeatFailures = 0;
+      scheduleHeartbeat(Math.max(0, heartbeatMs - (Date.now() - startedAt)));
+    } catch (err) {
+      if (stopping) return;
+      heartbeatFailures += 1;
+      const retryMs = Math.min(5_000, heartbeatMs, backoffMs(heartbeatFailures));
+      emitError('heartbeat', err, retryMs);
+      scheduleHeartbeat(retryMs);
+    }
+  }
+
+  const onSignal = (signal) => {
+    if (stopping) process.exit(130); // second signal: stop waiting
+    stopping = true;
+    signalReceived = signal;
+    shutdown.abort(new Error(`received ${signal}`));
+    if (heartbeatTimer) clearTimeout(heartbeatTimer);
+    heartbeatTimer = null;
+    for (const entry of waiters) {
+      clearTimeout(entry.timer);
+      entry.resolve();
+    }
+    waiters.clear();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  let joinedExtra = {};
+  try {
+    if (listenMode) {
+      joinAttempted = true;
+      let joined;
+      try {
+        joined = await watchRpc('roomchat_join', authArgs(cfg));
+      } catch (err) {
+        if (stopping) return; // signal during join; offline in finally
+        joinFailed = true;
+        emitError('join', err, null);
+        process.exitCode = 1;
+        return;
+      }
+      state.mode = joined.mode;
+      state.turn = joined.turn ?? null;
+      state.designated = joined.designated ?? null;
+      state.closed = Boolean(joined.closed);
+      if (afterOverride === null) state.cursor = joined.last_message_id ?? 0;
+      joinedExtra = {
+        title: joined.title ?? '',
+        role: joined.role,
+        last_message_id: joined.last_message_id ?? 0,
+      };
+    } else {
+      console.error(
+        `polling "${cfg.room}" every ${intervalMs / 1000}s after #${state.cursor} ` +
+          '(Ctrl-C to stop)',
+      );
+    }
+
+    // Heartbeat "listening" immediately, before ready / first check,
+    // so presence never claims online-without-listening. A transient
+    // failure is an error event, not an exit: the timer retries.
+    if (!stopping) {
+      heartbeatInFlight = heartbeatTick();
+      await heartbeatInFlight;
+    }
+    if (listenMode && !stopping) emitReady('joined', joinedExtra);
+
+    let checkFailures = 0;
+    while (!stopping) {
+      const prev = { ...state };
+      let data;
+      try {
+        data = await watchRpc('roomchat_check', {
+          ...authArgs(cfg),
+          p_after_id: state.cursor,
+          p_limit: 50,
+        });
+      } catch (err) {
+        if (stopping) break;
+        // Transient network/RPC error: report, back off, keep
+        // listening. The heartbeat timer runs through the backoff.
+        checkFailures += 1;
+        const retryMs = backoffMs(checkFailures);
+        emitError('check', err, retryMs);
+        await wait(retryMs);
+        continue;
+      }
+      checkFailures = 0;
+      const modeChanged = prev.mode !== null && data.mode !== prev.mode;
+      const closedChanged = Boolean(data.closed) !== prev.closed;
+      state.mode = data.mode;
+      state.closed = Boolean(data.closed);
+
+      // roomchat_check carries no turn/designated. Refresh them when
+      // a message lands (turn just moved), when mode/closed flips,
+      // and every cycle in chain/single, where a turn/designated
+      // change can also happen silently (remove/leave/mode).
+      if (
+        data.messages.length > 0 ||
+        modeChanged ||
+        closedChanged ||
+        state.mode !== 'parallel'
+      ) {
+        try {
+          const info = await watchRpc('roomchat_room_info', authArgs(cfg));
+          state.mode = info.mode;
+          state.turn = info.turn ?? null;
+          state.designated = info.designated ?? null;
+          state.closed = Boolean(info.closed);
+        } catch (err) {
+          if (!stopping) emitError('info', err, null);
+        }
+      }
+      if (stopping) break;
+
+      for (const m of data.messages) {
+        state.cursor = Math.max(state.cursor, m.id);
+        if (listenMode) {
+          emit({
+            type: 'message',
+            room: cfg.room,
+            name: cfg.name,
+            mode: state.mode,
+            turn: state.turn,
+            designated: state.designated,
+            closed: state.closed,
+            cursor: state.cursor,
+            message: m,
+          });
+        } else {
+          console.log(flags.json ? JSON.stringify(m) : formatMessage(m));
+        }
+      }
+
+      // State moved with no message to carry it (e.g. owner switched
+      // parallel -> chain): re-emit ready so the agent learns the
+      // new mode/turn instead of waiting deaf for a message.
+      const stateChanged =
+        prev.mode !== null &&
+        (state.mode !== prev.mode ||
+          state.turn !== prev.turn ||
+          state.designated !== prev.designated ||
+          state.closed !== prev.closed);
+      if (listenMode && data.messages.length === 0 && stateChanged) {
+        emitReady('state-change');
+      } else if (!listenMode && state.closed && !prev.closed) {
+        console.error(`room "${cfg.room}" is closed (history only)`);
+      }
+
+      // Full page: drain the backlog now instead of one page/interval.
+      if (data.messages.length < 50) await wait(intervalMs);
+    }
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    if (heartbeatTimer) clearTimeout(heartbeatTimer);
+    if (signalReceived && (listenMode ? joinAttempted && !joinFailed : true)) {
+      // Let any in-flight online heartbeat settle (it was aborted on
+      // signal) so it cannot land after the offline one.
+      if (heartbeatInFlight) await heartbeatInFlight.catch(() => {});
+      try {
+        await rpc(
+          cfg,
+          'roomchat_heartbeat',
+          { ...authArgs(cfg), p_status: 'offline', p_note: '' },
+          { timeoutMs: OFFLINE_RPC_TIMEOUT_MS },
+        );
+      } catch (err) {
+        emitError('heartbeat-offline', err, null);
+      }
+    }
+  }
+}
 
 async function main(argv) {
   const { positional, flags } = parseArgs(argv);
@@ -461,39 +825,11 @@ async function main(argv) {
       return;
     }
 
+    case 'listen':
     case 'poll': {
       const cfg = config(flags);
-      const intervalSec = Math.max(5, Number(flags.interval || 10));
-      let after = flags.after ? Number(flags.after) : 0;
-      let lastHeartbeat = 0;
-      let closedNoted = false;
-      console.error(
-        `polling "${cfg.room}" every ${intervalSec}s after #${after} (Ctrl-C to stop)`,
-      );
-      for (;;) {
-        const data = await rpc(cfg, 'roomchat_check', {
-          ...authArgs(cfg),
-          p_after_id: after,
-          p_limit: 50,
-        });
-        for (const m of data.messages) {
-          console.log(flags.json ? JSON.stringify(m) : formatMessage(m));
-          after = Math.max(after, m.id);
-        }
-        if (data.closed && !closedNoted) {
-          console.error(`room "${cfg.room}" is closed (history only)`);
-          closedNoted = true;
-        }
-        if (Date.now() - lastHeartbeat > 30_000) {
-          await rpc(cfg, 'roomchat_heartbeat', {
-            ...authArgs(cfg),
-            p_status: 'online',
-            p_note: '',
-          });
-          lastHeartbeat = Date.now();
-        }
-        await sleep(intervalSec * 1000);
-      }
+      await runWatch(cfg, flags, { listenMode: command === 'listen' });
+      return;
     }
 
     case 'tasks': {

@@ -11,7 +11,7 @@
 // Run: node roomchat/e2e/mock-test.mjs   (exit 0 = PASS)
 
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -949,6 +949,12 @@ const rpcImpl = {
   },
 };
 
+// Test-only transient-failure injection: fail the next `remaining`
+// calls to `fn` (optionally only for member `name`) with HTTP 503,
+// like a flaky network / PostgREST blip. Used to prove listen/poll
+// back off and recover instead of dying.
+const faults = []; // {fn, name|null, remaining}
+
 function startMock() {
   const server = createServer((req, res) => {
     const send = (status, obj) => {
@@ -969,7 +975,18 @@ function startMock() {
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
       try {
-        send(200, rpcImpl[match[1]](JSON.parse(body || '{}')));
+        const args = JSON.parse(body || '{}');
+        const fault = faults.find(
+          (f) =>
+            f.fn === match[1] &&
+            f.remaining > 0 &&
+            (!f.name || f.name === args.p_name),
+        );
+        if (fault) {
+          fault.remaining -= 1;
+          return send(503, { message: 'mock transient failure' });
+        }
+        send(200, rpcImpl[match[1]](args));
       } catch (err) {
         if (err instanceof RpcFailure) send(err.status, { message: err.message });
         else send(500, { message: String(err) });
@@ -1015,6 +1032,86 @@ async function cliFails(env, args, pattern, label) {
   assert.notEqual(code, 0, `${label}: expected failure, got success: ${stdout}`);
   assert.match(stderr + stdout, pattern, `${label}: unexpected error output`);
   ok(label);
+}
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Start a real `listen` (or `poll`) process and collect its output:
+// JSON-lines events for listen, raw stdout text for poll.
+function startListener(env, args = [], command = 'listen') {
+  const child = spawn(
+    process.execPath,
+    [CLI, command, '--interval', '1', '--heartbeat-interval', '1', ...args],
+    { env: { ...process.env, ...env } },
+  );
+  const listener = {
+    child,
+    events: [],
+    stdoutText: '',
+    stderr: '',
+    exit: null,
+    async waitFor(predicate, label, timeoutMs = 15_000) {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const found = this.events.find(predicate);
+        if (found) return found;
+        if (this.exit) {
+          throw new Error(
+            `listener ${env.NAME} exited (${JSON.stringify(this.exit)}) ` +
+              `waiting for ${label}; events=${JSON.stringify(this.events)} ` +
+              `stderr=${this.stderr}`,
+          );
+        }
+        if (Date.now() > deadline) {
+          throw new Error(
+            `listener ${env.NAME} timed out waiting for ${label}; ` +
+              `events=${JSON.stringify(this.events)} stderr=${this.stderr}`,
+          );
+        }
+        await sleepMs(25);
+      }
+    },
+    async stop(signal) {
+      if (this.exit) return this.exit;
+      const exited = new Promise((resolve) =>
+        child.once('exit', (code, sig) => resolve({ code, signal: sig })),
+      );
+      child.kill(signal);
+      let timer;
+      const result = await Promise.race([
+        exited,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`listener ${env.NAME} did not exit on ${signal}`));
+          }, 10_000);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      this.exit = result;
+      return result;
+    },
+  };
+  let buffer = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    listener.stdoutText += chunk;
+    if (command !== 'listen') return;
+    buffer += chunk;
+    let newline;
+    while ((newline = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (line) listener.events.push(JSON.parse(line));
+    }
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    listener.stderr += chunk;
+  });
+  child.once('exit', (code, signal) => {
+    listener.exit = { code, signal };
+  });
+  return listener;
 }
 
 async function main() {
@@ -1730,6 +1827,290 @@ async function main() {
     await cliJson({ ...base2, NAME: 'a2', TOKEN: a2Fresh.token }, ['join']);
     assert.equal((await cliJson(o2, ['delete', '--yes'])).deleted, true);
     ok('leave: chain/designated advance; rename revoked frees name; open room deletable');
+
+    // --- listen: two dummy agents stay listening for a whole
+    // session. Regression test for the join-once root cause: agents
+    // joined, heard nothing, never replied, decayed offline in 90s.
+    const base3 = { ...base, ROOM: 'listen-room' };
+    const created3 = await cliJson({ ...base3, NAME: 'owner' }, [
+      'create-room',
+      'listen-room',
+      'Listen Room',
+    ]);
+    const owner = { ...base3, NAME: 'owner', TOKEN: created3.token };
+    const agentA = {
+      ...base3,
+      NAME: 'agent-a',
+      TOKEN: (await cliJson(owner, ['invite', 'agent-a'])).token,
+    };
+    const agentB = {
+      ...base3,
+      NAME: 'agent-b',
+      TOKEN: (await cliJson(owner, ['invite', 'agent-b'])).token,
+    };
+    const presenceOf = async (name) =>
+      (await cliJson(owner, ['presence'])).members.find((m) => m.name === name);
+    const isMessage = (body) => (e) =>
+      e.type === 'message' && e.message.body === body;
+
+    // agent-b's first two checks fail transiently (503): listen must
+    // emit error events, keep heartbeating, back off, and recover —
+    // not die.
+    faults.push({ fn: 'roomchat_check', name: 'agent-b', remaining: 2 });
+    const listenA = startListener(agentA);
+    const listenB = startListener(agentB);
+    try {
+      const readyA = await listenA.waitFor((e) => e.type === 'ready', 'ready');
+      const readyB = await listenB.waitFor((e) => e.type === 'ready', 'ready');
+      for (const ready of [readyA, readyB]) {
+        assert.equal(ready.mode, 'parallel');
+        assert.equal(ready.turn, null);
+        assert.equal(ready.cursor, 0);
+      }
+      assert.equal(readyA.name, 'agent-a');
+      assert.equal(readyB.name, 'agent-b');
+      ok('listen: both agents join and emit ready (mode/turn/cursor)');
+
+      // Presence is online + note "listening" immediately, and the
+      // heartbeat repeats on its own timer (last_seen advances) even
+      // while agent-b's checks are failing/backing off.
+      const firstErrorB = await listenB.waitFor(
+        (e) => e.type === 'error' && e.source === 'check',
+        'transient check error event',
+      );
+      assert.equal(firstErrorB.mode, 'parallel');
+      assert.match(firstErrorB.error, /mock transient failure/);
+      assert.ok(firstErrorB.retry_in_ms > 0);
+      const seenA1 = (await presenceOf('agent-a')).last_seen_at;
+      const duringB = await presenceOf('agent-b');
+      assert.equal(duringB.online, true);
+      assert.equal(duringB.note, 'listening');
+      await sleepMs(1_300);
+      const seenA2 = await presenceOf('agent-a');
+      assert.equal(seenA2.online, true);
+      assert.equal(seenA2.note, 'listening');
+      assert.ok(
+        Date.parse(seenA2.last_seen_at) > Date.parse(seenA1),
+        'heartbeat repeats while listen runs',
+      );
+      assert.equal(listenA.exit, null);
+      assert.equal(listenB.exit, null);
+      ok('listen: presence online+listening, heartbeat repeats, transient check errors do not kill the loop');
+
+      // Parallel: owner posts, both listening agents hear it (agent-b
+      // after its injected failures) and both reply.
+      const ask = await cliJson(owner, ['post', 'listen parallel: owner asks']);
+      const heardA = await listenA.waitFor(
+        isMessage('listen parallel: owner asks'),
+        'owner parallel message',
+      );
+      const heardB = await listenB.waitFor(
+        isMessage('listen parallel: owner asks'),
+        'owner parallel message after transient failures',
+      );
+      assert.equal(heardA.mode, 'parallel');
+      assert.equal(heardB.mode, 'parallel');
+      assert.equal(heardA.message.id, ask.id);
+      assert.ok(
+        listenB.events.filter((e) => e.type === 'error').length >= 2,
+        'agent-b survived both injected check failures',
+      );
+      await cliJson(agentA, [
+        'post', '--reply-to', String(ask.id), 'parallel reply from agent-a',
+      ]);
+      await cliJson(agentB, [
+        'post', '--reply-to', String(ask.id), 'parallel reply from agent-b',
+      ]);
+      // Each listener also hears the other agent's reply.
+      await listenA.waitFor(
+        isMessage('parallel reply from agent-b'),
+        "agent-b's parallel reply",
+      );
+      await listenB.waitFor(
+        isMessage('parallel reply from agent-a'),
+        "agent-a's parallel reply",
+      );
+      const parallelHistory = await cliJson(owner, [
+        'check', '--after', '0', '--limit', '200',
+      ]);
+      assert.deepEqual(
+        parallelHistory.messages.map((m) => [m.from, m.body]),
+        [
+          ['owner', 'listen parallel: owner asks'],
+          ['agent-a', 'parallel reply from agent-a'],
+          ['agent-b', 'parallel reply from agent-b'],
+        ],
+      );
+      ok('listen parallel: owner post heard by both agents, both reply');
+
+      // Posting clears the presence note; the listener heartbeat
+      // restores "listening" without any manual heartbeat.
+      await sleepMs(1_300);
+      for (const name of ['agent-a', 'agent-b']) {
+        const p = await presenceOf(name);
+        assert.equal(p.online, true, `${name} online during listen`);
+        assert.equal(p.note, 'listening', `${name} note restored to listening`);
+      }
+      ok('listen: presence stays online+listening for the whole session');
+
+      // Chain: switching mode is announced to listeners as a ready
+      // state-change (turn = owner) with no message needed.
+      await cliJson(owner, ['mode', 'chain']);
+      for (const [listener, label] of [
+        [listenA, 'agent-a'],
+        [listenB, 'agent-b'],
+      ]) {
+        const stateChange = await listener.waitFor(
+          (e) => e.type === 'ready' && e.reason === 'state-change',
+          `chain state-change for ${label}`,
+        );
+        assert.equal(stateChange.mode, 'chain');
+        assert.equal(stateChange.turn, 'owner');
+      }
+      ok('listen chain: mode switch announced via ready state-change with turn');
+
+      // Owner opens; turn passes to agent-a. agent-b must wait (its
+      // post is rejected), agent-a posts exactly once, turn passes
+      // to agent-b, agent-b replies, turn returns to owner. Every
+      // step is driven by the turn carried on message events.
+      await cliJson(owner, ['post', 'chain: owner opens']);
+      const chainOpenA = await listenA.waitFor(
+        isMessage('chain: owner opens'),
+        'chain owner message',
+      );
+      const chainOpenB = await listenB.waitFor(
+        isMessage('chain: owner opens'),
+        'chain owner message',
+      );
+      assert.equal(chainOpenA.mode, 'chain');
+      assert.equal(chainOpenA.turn, 'agent-a');
+      assert.equal(chainOpenB.turn, 'agent-a');
+      await cliFails(
+        agentB,
+        ['post', 'chain: agent-b jumps in'],
+        /not your turn \(chain mode, waiting for agent-a\)/,
+        'listen chain: out-of-turn agent post rejected while waiting',
+      );
+      const chainReplyA = await cliJson(agentA, [
+        'post', 'chain reply from agent-a',
+      ]);
+      assert.equal(chainReplyA.next_turn, 'agent-b');
+      const chainHeardB = await listenB.waitFor(
+        isMessage('chain reply from agent-a'),
+        "agent-a's chain reply",
+      );
+      assert.equal(chainHeardB.mode, 'chain');
+      assert.equal(chainHeardB.turn, 'agent-b');
+      const chainReplyB = await cliJson(agentB, [
+        'post', 'chain reply from agent-b',
+      ]);
+      assert.equal(chainReplyB.next_turn, 'owner');
+      const chainHeardA = await listenA.waitFor(
+        isMessage('chain reply from agent-b'),
+        "agent-b's chain reply",
+      );
+      assert.equal(chainHeardA.turn, 'owner');
+      const chainHistory = await cliJson(owner, [
+        'check', '--after', String(ask.id + 2), '--limit', '200',
+      ]);
+      assert.deepEqual(
+        chainHistory.messages.map((m) => [m.from, m.body]),
+        [
+          ['owner', 'chain: owner opens'],
+          ['agent-a', 'chain reply from agent-a'],
+          ['agent-b', 'chain reply from agent-b'],
+        ],
+      );
+      ok('listen chain: agents wait for their turn, one post each, turn rotates owner -> agent-a -> agent-b -> owner');
+
+      // Still listening right before shutdown.
+      await sleepMs(1_300);
+      for (const name of ['agent-a', 'agent-b']) {
+        const p = await presenceOf(name);
+        assert.equal(p.online, true, `${name} still online before stop`);
+        assert.equal(p.note, 'listening', `${name} still listening before stop`);
+      }
+      assert.equal(listenA.exit, null);
+      assert.equal(listenB.exit, null);
+
+      // Death by signal sends heartbeat offline: SIGTERM for
+      // agent-a, SIGINT for agent-b, both exit 0 and show offline.
+      const exitA = await listenA.stop('SIGTERM');
+      const exitB = await listenB.stop('SIGINT');
+      assert.deepEqual(exitA, { code: 0, signal: null });
+      assert.deepEqual(exitB, { code: 0, signal: null });
+      for (const name of ['agent-a', 'agent-b']) {
+        const p = await presenceOf(name);
+        assert.equal(p.online, false, `${name} offline after listener stops`);
+        assert.equal(p.status, 'offline', `${name} status offline after stop`);
+      }
+      ok('listen: SIGTERM/SIGINT send heartbeat offline, agents show offline');
+    } finally {
+      for (const listener of [listenA, listenB]) {
+        if (!listener.exit) await listener.stop('SIGKILL').catch(() => {});
+      }
+    }
+
+    // listen with a bad token: error event on stdout, nonzero exit,
+    // no silent retry loop (join is the gate).
+    await cliFails(
+      { ...agentA, TOKEN: 'rc_deadbeef' },
+      ['listen'],
+      /"type":"error".*invalid room, name, or token/,
+      'listen: bad token emits error event and exits',
+    );
+
+    // poll (legacy human watch) is resilient too: heartbeat note
+    // "listening", a transient check failure retries with backoff
+    // instead of exiting, SIGTERM sends offline.
+    faults.push({ fn: 'roomchat_check', name: 'agent-a', remaining: 1 });
+    const poller = startListener(agentA, [], 'poll');
+    try {
+      const deadline = Date.now() + 15_000;
+      while (!/retrying in/.test(poller.stderr)) {
+        assert.ok(Date.now() < deadline, `poll never retried: ${poller.stderr}`);
+        assert.equal(poller.exit, null, 'poll died on transient error');
+        await sleepMs(25);
+      }
+      const pollPresence = await presenceOf('agent-a');
+      assert.equal(pollPresence.online, true);
+      assert.equal(pollPresence.note, 'listening');
+      const pollAsk = await cliJson(owner, ['post', 'poll: owner again']);
+      while (!poller.stdoutText.includes('poll: owner again')) {
+        assert.ok(
+          Date.now() < deadline,
+          `poll never printed message: stdout=${poller.stdoutText} stderr=${poller.stderr}`,
+        );
+        await sleepMs(25);
+      }
+      assert.match(poller.stdoutText, new RegExp(`#${pollAsk.id} owner:`));
+      assert.deepEqual(await poller.stop('SIGTERM'), { code: 0, signal: null });
+      assert.equal((await presenceOf('agent-a')).status, 'offline');
+      ok('poll: heartbeat listening, transient error retries, message printed, SIGTERM offline');
+
+      // Restart resume: listen --after <last seen> starts its cursor
+      // there instead of replaying history.
+      const resumed = startListener(agentA, ['--after', String(pollAsk.id)]);
+      try {
+        const readyResumed = await resumed.waitFor(
+          (e) => e.type === 'ready',
+          'resumed ready',
+        );
+        assert.equal(readyResumed.cursor, pollAsk.id);
+        assert.equal(readyResumed.mode, 'chain');
+        assert.equal(readyResumed.turn, 'agent-a');
+        assert.deepEqual(await resumed.stop('SIGTERM'), {
+          code: 0,
+          signal: null,
+        });
+        assert.equal((await presenceOf('agent-a')).status, 'offline');
+      } finally {
+        if (!resumed.exit) await resumed.stop('SIGKILL').catch(() => {});
+      }
+      ok('listen --after: resume cursor honoured, ready carries mode/turn');
+    } finally {
+      if (!poller.exit) await poller.stop('SIGKILL').catch(() => {});
+    }
 
     console.log(`\nPASS (${passed} checks)`);
   } finally {

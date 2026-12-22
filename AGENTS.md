@@ -87,13 +87,16 @@ updating must never be forced through onboarding.
   fix/delete. Keep the Rust/Kotlin rules in sync
   (tests/organize.test.mjs).
 - New side chat auto-track: "+ New side chat" in a project
-  opens the chosen account's new-chat page and polls that
-  account's own webview URL until a chat-shaped URL appears
-  that is not in the baseline (where the account was, the
-  new-chat home, where it settled after opening); then the
-  chat is filed into the project by itself — no link copying.
-  Capture rules are shape-based, never guessy
-  (`capture_candidate` in organize.rs + Kotlin twin): section,
+  opens https://muse.ai/thread/new in the chosen account
+  (never home — muse.ai/ redirects to the main chat; the
+  loopback smoke home gets the same /thread/new path) and
+  polls that account's own webview URL until the created
+  /thread/<id> appears outside the baseline (thread/new,
+  home, where the account was incl. its main chat, where it
+  settled after opening); then the chat is filed into the
+  project by itself — no link copying. Capture rules are
+  shape-based, never guessy (`capture_candidate` in
+  organize.rs + Kotlin twin): /thread/new itself, section,
   sign-in, settings, share, and app-signal pages never count,
   foreign/look-alike hosts never capture, fragments are
   stripped, an already-saved chat adds no duplicate, and

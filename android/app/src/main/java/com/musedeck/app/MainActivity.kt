@@ -286,7 +286,7 @@ class MainActivity : AppCompatActivity() {
         val expiresAtMs: Long,
         val baseline: MutableList<String>,
         var settleUntilMs: Long,
-        var homeLoadPending: Boolean
+        var newChatLoadPending: Boolean
     ) {
         var candidateUrl: String? = null
         var candidateCount: Int = 0
@@ -1509,7 +1509,7 @@ class MainActivity : AppCompatActivity() {
             Locale.US, "%d:%02d",
             leftMs / 60_000, (leftMs % 60_000) / 1000
         )
-        val text = if (tracking.homeLoadPending) {
+        val text = if (tracking.newChatLoadPending) {
             s(
                 "Rute sedang terblokir (fail-closed), halaman " +
                     "chat baru ${tracking.accountName} belum " +
@@ -4115,6 +4115,21 @@ class MainActivity : AppCompatActivity() {
 
             // --- members ---
             content.addView(sectionTitle(s("Anggota", "Members")))
+            content.addView(
+                wrapLabel(
+                    s(
+                        "● mendengarkan (bisa balas) · ◐ online, belum " +
+                            "mendengarkan · ○ offline. Agen harus " +
+                            "menjalankan perintah listen-nya agar bisa " +
+                            "mendengar dan membalas — gabung saja " +
+                            "tidak cukup.",
+                        "● listening (can reply) · ◐ online, not " +
+                            "listening yet · ○ offline. An agent must " +
+                            "run its listen command to hear and " +
+                            "reply — just joining is not enough."
+                    )
+                )
+            )
             membersBox = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
             }
@@ -4523,6 +4538,27 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             lines.append("\n").append(room.slug)
+            // Member strip with the same honest marks as the
+            // member cards: ● listening, ◐ online only, ○ offline.
+            val strip = StringBuilder()
+            for (i in 0 until members.length()) {
+                val member = members.optJSONObject(i) ?: continue
+                if (member.optBoolean("revoked", false)) continue
+                val name = member.optString("name")
+                if (name.isEmpty()) continue
+                if (strip.isNotEmpty()) strip.append("   ")
+                strip.append(
+                    memberPresenceMark(
+                        memberPresence(
+                            member.optBoolean("online", false),
+                            member.optString("note")
+                        )
+                    )
+                ).append(" ").append(name)
+            }
+            if (strip.isNotEmpty()) {
+                lines.append("\n").append(strip)
+            }
             box.addView(wrapLabel(lines.toString(), color = ink))
         }
 
@@ -4633,10 +4669,15 @@ class MainActivity : AppCompatActivity() {
                 val online = member.optBoolean("online", false)
                 val presence = member.optString("status")
                 val note = member.optString("note")
+                // note/last_seen_at ride on presence (primary
+                // source here) and on room_info members (fallback
+                // when presence fails) alike.
+                val kind = memberPresence(online, note)
                 val isMe = name == room.myName
                 val card = cardBox()
                 val head = StringBuilder()
-                head.append(if (online) "🟢 " else "⚪ ").append(name)
+                head.append(memberPresenceMark(kind)).append(" ")
+                    .append(name)
                 if (isMe) head.append(s(" (kamu)", " (you)"))
                 card.addView(
                     wrapLabel(
@@ -4646,10 +4687,44 @@ class MainActivity : AppCompatActivity() {
                 )
                 val meta = StringBuilder(roleLabel(role))
                 meta.append(" · ").append(
-                    if (online) {
-                        s("online", "online")
-                    } else {
-                        s("offline", "offline")
+                    when (kind) {
+                        MemberPresence.LISTENING ->
+                            s("mendengarkan", "listening")
+                        MemberPresence.ONLINE -> s(
+                            "online — belum mendengarkan",
+                            "online — not listening yet"
+                        )
+                        MemberPresence.OFFLINE -> {
+                            val ago = lastSeenAgo(
+                                member.optString("last_seen_at"),
+                                System.currentTimeMillis()
+                            )
+                            val seen = if (ago == null) "" else
+                                when (ago.unit) {
+                                    "justNow" -> s(
+                                        "terakhir terlihat baru saja",
+                                        "last seen just now"
+                                    )
+                                    "minutes" -> s(
+                                        "terakhir terlihat ${ago.n} mnt lalu",
+                                        "last seen ${ago.n} min ago"
+                                    )
+                                    "hours" -> s(
+                                        "terakhir terlihat ${ago.n} jam lalu",
+                                        "last seen ${ago.n} h ago"
+                                    )
+                                    "days" -> s(
+                                        "terakhir terlihat ${ago.n} hari lalu",
+                                        "last seen ${ago.n} d ago"
+                                    )
+                                    else -> ""
+                                }
+                            if (seen.isEmpty()) {
+                                s("offline", "offline")
+                            } else {
+                                s("offline", "offline") + " · " + seen
+                            }
+                        }
                     }
                 )
                 if (presence.isNotEmpty() && presence != "online" &&
@@ -4657,7 +4732,11 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     meta.append(" (").append(presence).append(")")
                 }
-                if (note.isNotBlank()) meta.append("\n").append(note)
+                // "listening" is already the label above; any other
+                // note is the member's own words, keep showing it.
+                if (note.isNotBlank() && note.trim() != "listening") {
+                    meta.append("\n").append(note)
+                }
                 card.addView(wrapLabel(meta.toString()))
                 card.addView(
                     fullButton(
@@ -8336,10 +8415,12 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
-    /** Mulai pelacakan: bangunkan/pindah akun, buka beranda
-     *  chat baru di WebView-nya, poll URL sampai chat tercipta,
-     *  timeout, atau dibatalkan. Rute terblokir = fail-closed,
-     *  halaman tidak dimuat sampai rute aman. */
+    /** Mulai pelacakan: bangunkan/pindah akun, buka halaman
+     *  side chat baru (/thread/new — bukan beranda, yang
+     *  redirect ke main chat) di WebView akun terpilih, poll
+     *  URL sampai chat tercipta (/thread/<uuid>), timeout,
+     *  atau dibatalkan. Rute terblokir = fail-closed, halaman
+     *  tidak dimuat sampai rute aman. */
     private fun startNewSideChatTracking(
         project: Project,
         account: Account,
@@ -8376,11 +8457,17 @@ class MainActivity : AppCompatActivity() {
             toast(s("Project ini penuh.", "That project is full."))
             return
         }
-        // Baseline sebelum pindah: tempat akun berada sekarang
-        // + beranda chat baru. Jendela tenang di poll menambah
-        // tempat mendaratnya.
-        val baseline = mutableListOf(HOME_URL, "$HOME_URL/")
-        webViews[account.id]?.url?.let { baseline.add(it) }
+        // Baseline sebelum pindah: halaman chat baru itu
+        // sendiri, beranda, dan tempat akun berada sekarang
+        // (lastUrl — Android tidak menyimpan last_url persisten
+        // seperti desktop; URL WebView saat ini padanannya, dan
+        // bisa jadi main chat-nya, yang tidak boleh tertangkap).
+        // Jendela tenang di poll menambah tempat mendaratnya.
+        val lastUrl = webViews[account.id]?.url
+        val baseline = mutableListOf(
+            NEW_SIDE_CHAT_URL, HOME_URL, "$HOME_URL/"
+        )
+        lastUrl?.let { baseline.add(it) }
         // switchAccount membangunkan akun tidur + ke tab Chat.
         switchAccount(account.id)
         if (activeAccountId != account.id ||
@@ -8410,11 +8497,11 @@ class MainActivity : AppCompatActivity() {
             baseline = baseline,
             settleUntilMs = System.currentTimeMillis() +
                 NEW_CHAT_SETTLE_MS,
-            homeLoadPending = blocked
+            newChatLoadPending = blocked
         )
         newChatTracking = tracking
         if (!blocked) {
-            webViews[account.id]?.loadUrl(HOME_URL)
+            webViews[account.id]?.loadUrl(NEW_SIDE_CHAT_URL)
         }
         refreshTrackingBanner()
         toast(
@@ -8576,15 +8663,16 @@ class MainActivity : AppCompatActivity() {
         }
         val liveProject = project ?: return
         refreshTrackingBanner()
-        if (tracking.homeLoadPending) {
+        if (tracking.newChatLoadPending) {
             // Fail-closed: halaman chat baru baru dimuat begitu
             // rute terbukti aman; batas waktu tetap jalan.
             if (!vpnState.blocked) {
-                tracking.homeLoadPending = false
+                tracking.newChatLoadPending = false
                 tracking.settleUntilMs =
                     System.currentTimeMillis() +
                         NEW_CHAT_SETTLE_MS
-                webViews[tracking.accountId]?.loadUrl(HOME_URL)
+                webViews[tracking.accountId]
+                    ?.loadUrl(NEW_SIDE_CHAT_URL)
             }
             again()
             return

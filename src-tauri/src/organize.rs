@@ -280,19 +280,23 @@ const NON_CHAT_FIRST_SEGMENTS: &[&str] = &[
 ];
 
 /// Decide whether the account page's current URL is the newly
-/// created side chat the user asked us to track. The exact
-/// muse.ai chat URL shape is not a documented contract, so the
-/// rule is deliberately shape-based, not pattern-based:
+/// created side chat the user asked us to track. The new-chat
+/// page itself is /thread/new and a created side chat lands on
+/// /thread/<id>; the rest of the rule stays shape-based so an
+/// older/other chat spelling still captures:
 ///
 /// - https on muse.ai itself (the same rule as a pasted link),
 ///   or — only while the loopback smoke home is active — http on
 ///   127.0.0.1/localhost, so the flow can be smoke-tested locally;
-/// - not one of the baseline URLs (the page the account was on,
-///   the new-chat home, and whatever it settled on after opening);
-/// - a path that looks like a specific chat: at least two
-///   segments (e.g. /chat/<id>), or one long id-like segment.
-///   Bare section pages (/chat, /chat/new, /settings, …) and
-///   sign-in pages never count.
+/// - not one of the baseline URLs (where the account was —
+///   including its main chat if that was the last page — home,
+///   /thread/new, and whatever it settled on after opening, so
+///   a redirect back to the main chat is never filed);
+/// - a path that looks like a specific chat: /thread/<id> (or
+///   another at-least-two-segments spelling), or one long
+///   id-like segment. The new-chat page itself (/thread/new,
+///   /chat/new, …), bare section pages, and sign-in pages
+///   never count, baseline or not.
 ///
 /// Returns the URL to save (fragment stripped), or None to keep
 /// waiting. A wrong guess here would file the wrong chat, so
@@ -324,13 +328,18 @@ pub fn capture_candidate(raw: &str, baseline: &[String], allow_loopback: bool) -
     if NON_CHAT_FIRST_SEGMENTS.contains(&first.as_str()) || first.starts_with("__muse-deck") {
         return None;
     }
-    // The new-chat page itself, however it is spelled.
-    if segments.len() == 1 && matches!(first.as_str(), "chat" | "new" | "new-chat" | "c") {
+    // The new-chat page itself, however it is spelled. This
+    // must reject /thread/new by shape, not only via baseline:
+    // it has two segments, so the generic chat-shaped rule
+    // below would otherwise file the empty composer page.
+    // "main" is the main chat's name in the same position.
+    if segments.len() == 1 && matches!(first.as_str(), "chat" | "new" | "new-chat" | "c" | "thread")
+    {
         return None;
     }
     if segments.len() == 2
-        && matches!(segments[1].as_str(), "new" | "new-chat")
-        && matches!(first.as_str(), "chat" | "c")
+        && matches!(segments[1].as_str(), "new" | "new-chat" | "main")
+        && matches!(first.as_str(), "chat" | "c" | "thread")
     {
         return None;
     }
@@ -468,10 +477,24 @@ mod tests {
 
     #[test]
     fn capture_candidate_accepts_chat_shaped_new_urls() {
+        // Baseline as start_new_side_chat builds it: the
+        // new-chat page, home, and where the account was
+        // (here its main chat).
         let baseline = vec![
+            "https://muse.ai/thread/new".to_string(),
             "https://muse.ai/".to_string(),
-            "https://muse.ai/chat/old-main".to_string(),
+            "https://muse.ai/thread/11111111-2222-3333-4444-555555555555".to_string(),
         ];
+        // A created side chat: /thread/<uuid>.
+        assert_eq!(
+            capture_candidate(
+                "https://muse.ai/thread/550e8400-e29b-41d4-a716-446655440000",
+                &baseline,
+                false
+            )
+            .as_deref(),
+            Some("https://muse.ai/thread/550e8400-e29b-41d4-a716-446655440000")
+        );
         assert_eq!(
             capture_candidate("https://muse.ai/chat/abc-123", &baseline, false).as_deref(),
             Some("https://muse.ai/chat/abc-123")
@@ -490,15 +513,25 @@ mod tests {
     #[test]
     fn capture_candidate_rejects_baseline_and_non_chat_pages() {
         let baseline = vec![
+            "https://muse.ai/thread/new".to_string(),
             "https://muse.ai/".to_string(),
+            // The account's main chat (its last_url).
+            "https://muse.ai/thread/11111111-2222-3333-4444-555555555555/".to_string(),
             "https://muse.ai/chat/old-main/".to_string(),
         ];
         for seen in [
             "https://muse.ai/",
             "https://muse.ai",
-            // Baseline, modulo trailing slash/fragment.
+            // Baseline, modulo trailing slash/fragment: a
+            // redirect back to the main chat never captures.
+            "https://muse.ai/thread/11111111-2222-3333-4444-555555555555#top",
             "https://muse.ai/chat/old-main#top",
             // New-chat page spellings and section pages.
+            "https://muse.ai/thread/new",
+            "https://muse.ai/thread/new/",
+            "https://muse.ai/thread/new#composer",
+            "https://muse.ai/thread",
+            "https://muse.ai/thread/main",
             "https://muse.ai/chat",
             "https://muse.ai/chat/new",
             "https://muse.ai/new",
@@ -520,8 +553,26 @@ mod tests {
     }
 
     #[test]
+    fn capture_candidate_rejects_new_page_even_without_baseline() {
+        // Shape rule, not baseline luck: if the baseline ever
+        // lost /thread/new, the empty composer must still not
+        // be filed as a created chat.
+        assert!(capture_candidate("https://muse.ai/thread/new", &[], false).is_none());
+        assert!(capture_candidate("https://muse.ai/thread/NEW", &[], false).is_none());
+    }
+
+    #[test]
     fn capture_candidate_loopback_only_for_smoke_home() {
-        let baseline = vec!["http://127.0.0.1:8765/".to_string()];
+        let baseline = vec![
+            "http://127.0.0.1:8765/thread/new".to_string(),
+            "http://127.0.0.1:8765/".to_string(),
+        ];
+        // Smoke equivalent of the real flow: /thread/new is
+        // the composer, /thread/<id> is the created chat.
+        assert!(capture_candidate("http://127.0.0.1:8765/thread/new", &baseline, true).is_none());
+        assert!(
+            capture_candidate("http://127.0.0.1:8765/thread/smoke-1", &baseline, true).is_some()
+        );
         assert!(capture_candidate("http://127.0.0.1:8765/chat/smoke-1", &baseline, true).is_some());
         assert!(
             capture_candidate("http://127.0.0.1:8765/chat/smoke-1", &baseline, false).is_none()

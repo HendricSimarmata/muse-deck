@@ -1588,6 +1588,14 @@ begin
               and p.status <> 'offline') as online,
              case when m.revoked_at is not null then 'offline'
                   else coalesce(p.status, 'offline') end as status,
+             -- note='listening' is how a running agent listen loop
+             -- proves it can hear/reply; online without it only
+             -- joined once. Clients must not call that "online"
+             -- and imply the agent is listening.
+             case when m.revoked_at is not null then ''
+                  else coalesce(p.note, '') end as note,
+             case when m.revoked_at is not null then null
+                  else p.last_seen_at end as last_seen_at,
              (m.revoked_at is not null) as revoked
         from public.members m
         left join public.presence p on p.member_id = m.id

@@ -227,10 +227,30 @@ class OrganizeTest {
 
     @Test
     fun captureCandidateAcceptsChatShapedNewUrls() {
+        // The new-chat page is /thread/new, never home (home
+        // redirects to the main chat).
+        assertEquals(
+            "https://muse.ai/thread/new", NEW_SIDE_CHAT_URL
+        )
+        // Baseline as startNewSideChatTracking builds it: the
+        // new-chat page, home, and where the account was
+        // (here its main chat).
         val baseline = listOf(
+            NEW_SIDE_CHAT_URL,
             "https://muse.ai",
             "https://muse.ai/",
-            "https://muse.ai/chat/old-main"
+            "https://muse.ai/thread/" +
+                "11111111-2222-3333-4444-555555555555"
+        )
+        // A created side chat: /thread/<uuid>.
+        assertEquals(
+            "https://muse.ai/thread/" +
+                "550e8400-e29b-41d4-a716-446655440000",
+            captureCandidate(
+                "https://muse.ai/thread/" +
+                    "550e8400-e29b-41d4-a716-446655440000",
+                baseline
+            )
         )
         assertEquals(
             "https://muse.ai/chat/abc-123",
@@ -257,16 +277,28 @@ class OrganizeTest {
     @Test
     fun captureCandidateRejectsBaselineAndNonChatPages() {
         val baseline = listOf(
+            NEW_SIDE_CHAT_URL,
             "https://muse.ai/",
+            // The account's main chat (its last URL).
+            "https://muse.ai/thread/" +
+                "11111111-2222-3333-4444-555555555555/",
             "https://muse.ai/chat/old-main/"
         )
         for (seen in listOf(
             "https://muse.ai/",
             "https://muse.ai",
-            // Baseline, modulo trailing slash/fragment.
+            // Baseline, modulo trailing slash/fragment: a
+            // redirect back to the main chat never captures.
+            "https://muse.ai/thread/" +
+                "11111111-2222-3333-4444-555555555555#top",
             "https://muse.ai/chat/old-main#top",
             "https://muse.ai/chat/old-main",
             // New-chat page spellings and section pages.
+            "https://muse.ai/thread/new",
+            "https://muse.ai/thread/new/",
+            "https://muse.ai/thread/new#composer",
+            "https://muse.ai/thread",
+            "https://muse.ai/thread/main",
             "https://muse.ai/chat",
             "https://muse.ai/chat/new",
             "https://muse.ai/new",
@@ -283,6 +315,23 @@ class OrganizeTest {
         )) {
             assertNull("captured $seen", captureCandidate(seen, baseline))
         }
+    }
+
+    @Test
+    fun captureCandidateRejectsNewPageWithoutBaseline() {
+        // Shape rule, not baseline luck: if the baseline ever
+        // lost /thread/new, the empty composer must still not
+        // be filed as a created chat.
+        assertNull(
+            captureCandidate(
+                "https://muse.ai/thread/new", emptyList()
+            )
+        )
+        assertNull(
+            captureCandidate(
+                "https://muse.ai/thread/NEW", emptyList()
+            )
+        )
     }
 
     @Test

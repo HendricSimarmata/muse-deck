@@ -318,13 +318,27 @@ fun buildProjectRows(
 
 // ---------------- Side chat baru: pelacakan URL ----------------
 
+/** Halaman side chat baru. Beranda BUKAN ini: muse.ai/
+ *  redirect ke main chat akun, jadi membuka beranda untuk
+ *  "+ Side chat baru" mendaratkan pengguna di main chat
+ *  (bug lapangan). /thread/new membuka composer side chat
+ *  kosong; sesudah tercipta (pesan pertama) ia jadi
+ *  /thread/<uuid>, itulah yang didaftarkan poll capture.
+ *  Kembaran desktop: NEW_SIDE_CHAT_URL di lib.rs. */
+const val NEW_SIDE_CHAT_URL = "https://muse.ai/thread/new"
+
 /** Berapa lama pelacakan side chat baru menunggu (10 menit,
  *  sama dengan desktop NEW_CHAT_TRACKING_SECS). */
 const val NEW_CHAT_TRACKING_MS = 10L * 60L * 1000L
 
 /** Jendela tenang sesudah halaman chat baru dibuka: URL yang
  *  mendarat di jendela ini masuk baseline, bukan tertangkap
- *  (desktop NEW_CHAT_SETTLE). */
+ *  (desktop NEW_CHAT_SETTLE) — /thread/new bisa redirect ke
+ *  beranda/main chat (belum login, atau rute berubah), dan
+ *  mendaftarkan pendaratan itu salah simpan. /thread/<uuid>
+ *  yang tercipta baru muncul sesudah pesan pertama, jauh
+ *  sesudah jendela ini; kalau tidak pernah muncul, capture
+ *  timeout dengan jujur tanpa menyimpan apa pun. */
 const val NEW_CHAT_SETTLE_MS = 4_000L
 
 /** Jeda poll URL WebView akun yang dilacak. */
@@ -391,17 +405,22 @@ fun looksLikeSignInUrl(raw: String): Boolean {
 
 /**
  * Putuskan apakah URL akun saat ini adalah side chat baru yang
- * diminta dilacak. Bentuk URL chat muse.ai bukan kontrak
- * terdokumentasi, jadi aturannya berbasis bentuk, bukan pola
- * persis (sama dengan desktop capture_candidate):
+ * diminta dilacak. Halaman chat barunya sendiri /thread/new
+ * dan side chat yang tercipta mendarat di /thread/<id>; sisa
+ * aturannya tetap berbasis bentuk agar ejaan chat lain/lama
+ * tetap tertangkap (sama dengan desktop capture_candidate):
  *
  * - https di muse.ai persis (aturan link tempel yang sama);
- * - bukan salah satu URL baseline (halaman asal akun, beranda
- *   chat baru, dan tempat mendarat sesudah dibuka);
- * - path yang tampak seperti chat tertentu: minimal dua
- *   segmen (mis. /chat/<id>), atau satu segmen panjang mirip
- *   id. Halaman seksi polos (/chat, /chat/new, /settings, …)
- *   dan halaman login tidak pernah dihitung.
+ * - bukan salah satu URL baseline (tempat akun berada —
+ *   termasuk main chat-nya kalau itu halaman terakhirnya —
+ *   beranda, /thread/new, dan tempat mendarat sesudah dibuka,
+ *   jadi redirect balik ke main chat tidak pernah terdaftar);
+ * - path yang tampak seperti chat tertentu: /thread/<id>
+ *   (atau ejaan minimal dua segmen lain), atau satu segmen
+ *   panjang mirip id. Halaman chat baru itu sendiri
+ *   (/thread/new, /chat/new, …), halaman seksi polos, dan
+ *   halaman login tidak pernah dihitung, ada baseline atau
+ *   tidak.
  *
  * Mengembalikan URL yang disimpan (fragment dibuang), atau
  * null untuk terus menunggu. Tebakan salah akan mengarsipkan
@@ -422,14 +441,18 @@ fun captureCandidate(
         return null
     }
     // Halaman chat baru itu sendiri, bagaimanapun ejaannya.
+    // /thread/new wajib ditolak dari bentuknya, bukan cuma
+    // lewat baseline: ia dua segmen, jadi aturan bentuk-chat
+    // generik di bawah akan mendaftarkan composer kosong.
+    // "main" adalah nama main chat di posisi yang sama.
     if (segments.size == 1 &&
-        first in setOf("chat", "new", "new-chat", "c")
+        first in setOf("chat", "new", "new-chat", "c", "thread")
     ) {
         return null
     }
     if (segments.size == 2 &&
-        segments[1] in setOf("new", "new-chat") &&
-        first in setOf("chat", "c")
+        segments[1] in setOf("new", "new-chat", "main") &&
+        first in setOf("chat", "c", "thread")
     ) {
         return null
     }

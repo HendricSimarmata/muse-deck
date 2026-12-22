@@ -291,4 +291,60 @@ class RoomchatTest {
         assertNull(roleFromPresence(members, ""))
         assertNull(roleFromPresence(emptyList(), "Dre"))
     }
+
+    @Test
+    fun `presence is honest about listening`() {
+        // Joined once, then silent: online with an empty note is
+        // NOT listening; a stale listening note offline is offline.
+        assertEquals(
+            MemberPresence.LISTENING,
+            memberPresence(online = true, note = "listening")
+        )
+        assertEquals(
+            MemberPresence.ONLINE,
+            memberPresence(online = true, note = "")
+        )
+        assertEquals(
+            MemberPresence.ONLINE,
+            memberPresence(online = true, note = null)
+        )
+        assertEquals(
+            MemberPresence.OFFLINE,
+            memberPresence(online = false, note = "listening")
+        )
+        assertEquals(
+            MemberPresence.OFFLINE,
+            memberPresence(
+                online = true, note = "listening", revoked = true
+            )
+        )
+        assertEquals("●", memberPresenceMark(MemberPresence.LISTENING))
+        assertEquals("◐", memberPresenceMark(MemberPresence.ONLINE))
+        assertEquals("○", memberPresenceMark(MemberPresence.OFFLINE))
+    }
+
+    @Test
+    fun `last seen buckets relative time`() {
+        val now = java.time.Instant.parse("2026-12-22T12:00:00Z")
+            .toEpochMilli()
+        assertEquals(
+            LastSeenAgo("justNow", 0),
+            lastSeenAgo("2026-12-22T11:59:30+00:00", now)
+        )
+        assertEquals(
+            LastSeenAgo("minutes", 15),
+            lastSeenAgo("2026-12-22T11:45:00+00:00", now)
+        )
+        assertEquals(
+            LastSeenAgo("hours", 3),
+            lastSeenAgo("2026-12-22T09:00:00Z", now)
+        )
+        assertEquals(
+            LastSeenAgo("days", 2),
+            lastSeenAgo("2026-12-20T12:00:00+00:00", now)
+        )
+        assertNull(lastSeenAgo(null, now))
+        assertNull(lastSeenAgo("", now))
+        assertNull(lastSeenAgo("bukan tanggal", now))
+    }
 }

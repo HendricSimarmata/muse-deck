@@ -403,6 +403,60 @@ fun roleFromPresence(
         ?.second?.takeIf { it.isNotBlank() }
 }
 
+/**
+ * Honest member presence, mirroring desktop memberPresence:
+ * LISTENING only while online AND the presence note says so
+ * (an agent's running listen loop). Joining once heartbeats
+ * online with an empty note, so online alone must never read
+ * as "can reply"; a stale "listening" note offline is offline.
+ */
+enum class MemberPresence { LISTENING, ONLINE, OFFLINE }
+
+fun memberPresence(
+    online: Boolean,
+    note: String?,
+    revoked: Boolean = false
+): MemberPresence = when {
+    !online || revoked -> MemberPresence.OFFLINE
+    note?.trim() == "listening" -> MemberPresence.LISTENING
+    else -> MemberPresence.ONLINE
+}
+
+fun memberPresenceMark(presence: MemberPresence): String =
+    when (presence) {
+        MemberPresence.LISTENING -> "●"
+        MemberPresence.ONLINE -> "◐"
+        MemberPresence.OFFLINE -> "○"
+    }
+
+/** Relative "last seen" bucket; unit is justNow/minutes/hours/days. */
+data class LastSeenAgo(val unit: String, val n: Long)
+
+/**
+ * Bucket an ISO-8601 last_seen_at (room_info / presence) against
+ * [nowMs], or null when missing/unparseable. Mirrors desktop
+ * lastSeenAgo.
+ */
+fun lastSeenAgo(lastSeenAt: String?, nowMs: Long): LastSeenAgo? {
+    val raw = lastSeenAt?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    val thenMs = try {
+        java.time.OffsetDateTime.parse(raw).toInstant().toEpochMilli()
+    } catch (_: Exception) {
+        try {
+            java.time.Instant.parse(raw).toEpochMilli()
+        } catch (_: Exception) {
+            return null
+        }
+    }
+    val mins = (nowMs - thenMs) / 60000L
+    if (mins < 1) return LastSeenAgo("justNow", 0)
+    if (mins < 60) return LastSeenAgo("minutes", mins)
+    val hours = mins / 60
+    if (hours < 24) return LastSeenAgo("hours", hours)
+    return LastSeenAgo("days", hours / 24)
+}
+
 /** Relay modes the server enforces in roomchat_post. */
 val ROOM_MODES = listOf("parallel", "chain", "single")
 

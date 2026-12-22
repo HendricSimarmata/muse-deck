@@ -136,6 +136,67 @@ assert.match(androidMain, /cancelNewSideChatTracking/);
 assert.match(androidMain, /buildTrackingBanner/);
 assert.match(androidMain, /sideChatDialog\(project, null\)/);
 ok("android projects tab + new-side-chat tracking wiring");
+
+// Regression (field bug): "+ New side chat" navigated home
+// (https://muse.ai/), which redirects to the main chat. Both
+// platforms must open /thread/new in the chosen account —
+// desktop keeping the loopback smoke equivalent — with a
+// baseline of thread/new + home + last_url, and the capture
+// rule must accept /thread/<id> while rejecting /thread/new
+// and the baselined main chat by shape/baseline.
+assert.match(lib, /const NEW_SIDE_CHAT_URL: &str = "https:\/\/muse\.ai\/thread\/new"/);
+assert.match(lib, /fn new_side_chat_url_for/);
+assert.match(lib, /url\.set_path\("\/thread\/new"\)/);
+const startDesktop = lib.slice(
+  lib.indexOf("async fn start_new_side_chat"),
+  lib.indexOf("async fn cancel_new_side_chat"),
+);
+assert.match(startDesktop, /new_side_chat_url\(\),\s*\n?\s*home_url\(\),\s*\n?\s*HOME_URL\.to_string\(\)/);
+assert.match(startDesktop, /baseline\.push\(last_url\)/);
+assert.match(startDesktop, /webview\.navigate\(new_chat_page\)/);
+assert.ok(
+  !startDesktop.includes("navigate(home"),
+  "desktop new side chat navigates home/main chat again",
+);
+assert.match(kotlin, /const val NEW_SIDE_CHAT_URL = "https:\/\/muse\.ai\/thread\/new"/);
+const startAndroid = androidMain.slice(
+  androidMain.indexOf("private fun startNewSideChatTracking"),
+  androidMain.indexOf("private fun saveCurrentChatDialog"),
+);
+assert.match(startAndroid, /NEW_SIDE_CHAT_URL, HOME_URL/);
+assert.match(startAndroid, /val lastUrl = webViews\[account\.id\]\?\.url/);
+assert.match(startAndroid, /lastUrl\?\.let \{ baseline\.add\(it\) \}/);
+assert.ok(
+  (startAndroid.match(/loadUrl\(NEW_SIDE_CHAT_URL\)/g) || []).length >= 2,
+  "android must load thread/new at start and after a blocked route",
+);
+assert.ok(
+  !startAndroid.includes("loadUrl(HOME_URL)"),
+  "android new side chat loads home/main chat again",
+);
+// Capture shape twins: thread/new (+main) rejected even
+// though it has two segments; thread/<id> accepted (unit
+// tests in organize.rs + OrganizeTest.kt prove the values).
+for (const src of [organize, kotlin]) {
+  assert.match(src, /"new" \| "new-chat" \| "main"|"new", "new-chat", "main"/);
+  assert.match(src, /"chat" \| "c" \| "thread"|"chat", "c", "thread"/);
+}
+// Settle/sign-in stay, and desktop settle also waits out a
+// fail-closed route (like Android's pending load), so a
+// main-chat redirect right after unblocking joins the
+// baseline instead of capturing; the deadline still runs.
+assert.match(lib, /looks_like_sign_in_url\(&url\)/);
+assert.ok(
+  (lib.match(/settle_until = std::time::Instant::now\(\) \+ NEW_CHAT_SETTLE/g) || []).length >= 2,
+  "desktop settle must re-arm after sign-in and while route-blocked",
+);
+assert.match(startAndroid, /newChatLoadPending/);
+// Auto-track files the typed title, or the dated default.
+assert.match(main, /typed \|\| t\("newSideChatDefaultTitle"/);
+assert.match(lib, /title: tracking\.title\.clone\(\)/);
+assert.match(androidMain, /val title = typed \?: s\(/);
+assert.match(startAndroid, /tracking\.title, found/);
+ok("new side chat opens thread/new, never home/main chat");
 for (const key of [
   "addFolder", "addProject", "deleteFolderBody",
   "deleteProjectBody", "moveToFolder", "saveCurrentChat",

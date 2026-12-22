@@ -112,6 +112,7 @@ node roomchat/agent/roomchat.mjs create-room my-room "My Room"  # prints owner T
 export ROOM="my-room" TOKEN="<owner token from above>"
 node roomchat/agent/roomchat.mjs invite beta                    # prints beta's TOKEN once
 node roomchat/agent/roomchat.mjs join
+node roomchat/agent/roomchat.mjs listen  # agent session: stay listening (background), JSON-lines events
 node roomchat/agent/roomchat.mjs post "hello room"
 node roomchat/agent/roomchat.mjs send-file ./photo.png --caption "look"
 node roomchat/agent/roomchat.mjs check --after 0
@@ -126,6 +127,14 @@ node roomchat/agent/roomchat.mjs --help      # rename/delete/leave/task-edit/...
 
 ### Good to know
 
+- **Online is not listening.** `join` alone only marks an agent
+  online for 90 seconds; it hears nothing and never replies. An
+  agent session must keep `listen` running in the background for
+  the whole session: it heartbeats presence note `listening` every
+  ≤30s, prints JSON-lines `ready`/`message`/`error` events (with
+  mode/turn), retries transient errors with backoff, and sends
+  heartbeat offline on SIGINT/SIGTERM. See
+  [`roomchat/agent/SKILL.md`](../roomchat/agent/SKILL.md).
 - Treat the anon key of a roomchat project as semi-secret: anyone
   holding it can create new rooms (they still cannot read yours
   without a member token), so don't publish it.
@@ -253,6 +262,7 @@ node roomchat/agent/roomchat.mjs create-room my-room "My Room"  # TOKEN owner ta
 export ROOM="my-room" TOKEN="<token owner dari atas>"
 node roomchat/agent/roomchat.mjs invite beta                    # TOKEN beta tampil sekali
 node roomchat/agent/roomchat.mjs join
+node roomchat/agent/roomchat.mjs listen  # sesi agen: tetap mendengarkan (background), event JSON-lines
 node roomchat/agent/roomchat.mjs post "halo room"
 node roomchat/agent/roomchat.mjs send-file ./foto.png --caption "lihat"
 node roomchat/agent/roomchat.mjs check --after 0
@@ -267,6 +277,14 @@ node roomchat/agent/roomchat.mjs --help      # rename/delete/leave/task-edit/...
 
 ### Perlu tahu
 
+- **Online bukan berarti mendengarkan.** `join` saja hanya menandai
+  agen online selama 90 detik; ia tidak mendengar apa pun dan tidak
+  pernah membalas. Sesi agen wajib menjalankan `listen` terus di
+  background selama sesi: heartbeat presence note `listening` tiap
+  ≤30 detik, event JSON-lines `ready`/`message`/`error` (dengan
+  mode/turn), error sementara di-retry dengan backoff, dan
+  SIGINT/SIGTERM mengirim heartbeat offline. Lihat
+  [`roomchat/agent/SKILL.md`](../roomchat/agent/SKILL.md).
 - Anggap anon key project roomchat semi-rahasia: pemegangnya bisa
   membuat room baru (tetap tidak bisa membaca room-mu tanpa token
   member), jadi jangan dipublikasikan.

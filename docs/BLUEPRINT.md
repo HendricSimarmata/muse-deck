@@ -279,14 +279,19 @@ the provider config are always forwarded to wireproxy.
   its own bottom tab). Folders stay with the account list; the
   account search no longer covers projects/chats — the Projects
   page carries its own search, create button, and Undo bar.
-- New-side-chat tracking is a bounded poll of the chosen
-  account's own webview URL (desktop: backend task in
-  `src-tauri/src/lib.rs`; Android: `NewChatTracking` in
-  MainActivity). The capture decision is pure and shared by
-  shape (`capture_candidate` in `organize.rs`, Kotlin twin in
-  `Organize.kt`): baseline URLs, section/sign-in/settings/
-  share/app-signal pages, and non-muse.ai hosts never capture;
-  only a new chat-shaped URL files the chat (fragment
+- New-side-chat tracking opens https://muse.ai/thread/new
+  in the chosen account (never home, which redirects to the
+  main chat; the loopback smoke home gets the same path) and
+  is a bounded poll of that account's own webview URL
+  (desktop: backend task in `src-tauri/src/lib.rs`; Android:
+  `NewChatTracking` in MainActivity). The capture decision is
+  pure and shared by shape (`capture_candidate` in
+  `organize.rs`, Kotlin twin in `Organize.kt`): baseline URLs
+  (thread/new, home, the account's last page incl. its main
+  chat, the settle landing), /thread/new itself, section/
+  sign-in/settings/share/app-signal pages, and non-muse.ai
+  hosts never capture; only the created /thread/<id> (or
+  another new chat-shaped URL) files the chat (fragment
   stripped, duplicates suppressed). Timeout, cancel, deleted
   account/project, slept account, or a full project all end
   tracking with nothing saved and a plain-language reason.

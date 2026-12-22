@@ -22,10 +22,93 @@ export interface RoomStore {
   url: string; anon: string; rooms: RoomEntry[];
   active: string; lastName: string;
 }
-interface MemberInfo { name: string; role: string; online: boolean; revoked: boolean }
+export interface MemberInfo {
+  name: string; role: string; online: boolean; revoked: boolean;
+  // Presence note: "listening" only while an agent's listen loop
+  // is actually running. Joining once heartbeats online with an
+  // empty note, so online alone must never read as "can reply".
+  note: string; lastSeenAt: string | null;
+}
+interface RawMember {
+  name: string; role?: string; online?: boolean; revoked?: boolean;
+  note?: string | null; last_seen_at?: string | null;
+}
 interface RoomInfo {
   title?: string; mode?: string; closed?: boolean; role?: string;
-  turn?: string | null; designated?: string | null; members?: MemberInfo[];
+  turn?: string | null; designated?: string | null; members?: RawMember[];
+}
+
+/** Normalize one member row from room_info or presence (both
+ *  carry note/last_seen_at; older room_info rows may omit them). */
+export function parseMember(m: RawMember): MemberInfo {
+  return {
+    name: m.name, role: m.role || "", online: !!m.online,
+    revoked: !!m.revoked,
+    note: typeof m.note === "string" ? m.note : "",
+    lastSeenAt: typeof m.last_seen_at === "string" && m.last_seen_at
+      ? m.last_seen_at : null,
+  };
+}
+
+/** Fill note/lastSeenAt from presence rows when room_info came
+ *  from a schema older than those fields (absent, not empty):
+ *  presence has carried them all along, so the label stays
+ *  honest before the owner re-Runs schema.sql. */
+export function mergePresenceNotes(
+  members: MemberInfo[], presence: RawMember[],
+): MemberInfo[] {
+  const byName = new Map(presence.map((p) => [p.name, parseMember(p)]));
+  return members.map((m) => {
+    const p = byName.get(m.name);
+    return p ? { ...m, note: p.note, lastSeenAt: p.lastSeenAt } : m;
+  });
+}
+
+export type MemberPresence = "listening" | "online" | "offline";
+
+/** The honest three states: listening only when online AND the
+ *  presence note says so; a stale "listening" note on an offline
+ *  member is just offline. */
+export function memberPresence(
+  m: Pick<MemberInfo, "online" | "note" | "revoked">,
+): MemberPresence {
+  if (!m.online || m.revoked) return "offline";
+  return m.note.trim() === "listening" ? "listening" : "online";
+}
+
+export function memberPresenceMark(p: MemberPresence): string {
+  return p === "listening" ? "●" : p === "online" ? "◐" : "○";
+}
+
+/** Relative "last seen" bucket for an offline member, or null
+ *  when there is no usable timestamp. */
+export function lastSeenAgo(
+  lastSeenAt: string | null, nowMs: number = Date.now(),
+): { unit: "justNow" | "minutes" | "hours" | "days"; n: number } | null {
+  if (!lastSeenAt) return null;
+  const then = Date.parse(lastSeenAt);
+  if (!Number.isFinite(then)) return null;
+  const mins = Math.floor((nowMs - then) / 60000);
+  if (mins < 1) return { unit: "justNow", n: 0 };
+  if (mins < 60) return { unit: "minutes", n: mins };
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return { unit: "hours", n: hours };
+  return { unit: "days", n: Math.floor(hours / 24) };
+}
+
+/** Localized honest label: "listening", "online — not listening
+ *  yet", or "offline · last seen …" when a timestamp exists. */
+export function memberPresenceLabel(m: MemberInfo): string {
+  const p = memberPresence(m);
+  if (p === "listening") return t("roomListening");
+  if (p === "online") return t("roomOnlineNotListening");
+  const ago = lastSeenAgo(m.lastSeenAt);
+  if (!ago) return t("roomOffline");
+  const seen = ago.unit === "justNow" ? t("roomLastSeenJustNow")
+    : ago.unit === "minutes" ? t("roomLastSeenMinutes", { n: ago.n })
+    : ago.unit === "hours" ? t("roomLastSeenHours", { n: ago.n })
+    : t("roomLastSeenDays", { n: ago.n });
+  return `${t("roomOffline")} · ${seen}`;
 }
 interface RoomMedia {
   id: string; kind: string; mime: string; name: string;
@@ -510,13 +593,17 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
 
   function renderMembers() {
     const entry = active();
+    // Minute bucket in the sig so an offline member's relative
+    // "last seen" keeps ticking while the room is polled.
     const sig = JSON.stringify([members, entry ? entry.name : "", role(),
-      entry ? Object.keys(entry.links).sort() : []]);
+      entry ? Object.keys(entry.links).sort() : [],
+      Math.floor(Date.now() / 60000)]);
     if (sig === membersSig) return;
     membersSig = sig;
     const box = $("room-member-list");
     $("room-members").textContent = members.filter((m) => !m.revoked)
-      .map((m) => `${m.online ? "●" : "○"} ${m.name}`).join("   ");
+      .map((m) => `${memberPresenceMark(memberPresence(m))} ${m.name}`)
+      .join("   ");
     fillMemberSelect("room-task-assignee", t("roomTaskAssigneeNone"), false);
     fillMemberSelect("room-designated", t("roomDesignatedNone"), true);
     if (!entry || !members.length) {
@@ -538,9 +625,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         }
       }
       return `<div class="room-member-row${m.revoked ? " revoked" : ""}">` +
-        `<span class="room-member-main"><span aria-hidden="true">${m.online && !m.revoked ? "●" : "○"}</span> ` +
+        `<span class="room-member-main"><span aria-hidden="true">${memberPresenceMark(memberPresence(m))}</span> ` +
         `<strong>${esc(m.name)}</strong>${m.name === entry.name ? ` <span class="room-badge">${esc(t("roomYouBadge"))}</span>` : ""}` +
-        `<span class="room-member-meta">${esc(m.revoked ? t("roomRevoked") : `${roleLabel(m.role)} · ${t(m.online ? "roomOnline" : "roomOffline")}`)}` +
+        `<span class="room-member-meta">${esc(m.revoked ? t("roomRevoked") : `${roleLabel(m.role)} · ${memberPresenceLabel(m)}`)}` +
         `${!hasLink && !m.revoked ? ` · ${esc(t("roomNoLinkStored"))}` : ""}</span></span>` +
         (actions.length ? `<span class="room-member-actions">${actions.join("")}</span>` : "") +
         `</div>`;
@@ -1304,9 +1391,20 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
           if (data.role) entry.role = data.role;
           if (data.closed !== undefined) entry.closed = data.closed;
           if (Array.isArray(data.members)) {
-            members = data.members.map((m) => ({
-              name: m.name, role: m.role || "", online: !!m.online, revoked: !!m.revoked,
-            }));
+            members = data.members.map(parseMember);
+            // room_info from a schema older than note/last_seen_at
+            // omits the fields entirely: without them every online
+            // agent would read "not listening yet", even one whose
+            // listen loop is running. Presence has the fields, so
+            // merge them in until the owner re-Runs schema.sql.
+            if (data.members.some((m) => m.note === undefined)) {
+              try {
+                const pres = await rpc(store, "roomchat_presence",
+                  auth(entry)) as { members: RawMember[] };
+                if (!stillActive()) return;
+                members = mergePresenceNotes(members, pres.members || []);
+              } catch { /* keep room_info labels; next poll retries */ }
+            }
           }
           persist();
           roomListSig = "";
@@ -1315,11 +1413,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
           if (isSchemaOutdated(e)) {
             schemaOutdated = true;
             const pres = await rpc(store, "roomchat_presence", auth(entry)) as
-              { members: Array<{ name: string; role?: string; online: boolean }> };
+              { members: RawMember[] };
             if (!stillActive()) return;
-            members = (pres.members || []).map((m) => ({
-              name: m.name, role: m.role || "", online: !!m.online, revoked: false,
-            }));
+            members = (pres.members || []).map(parseMember);
             // Presence knows our own role even on the old schema.
             // Without this, a stale stored role (e.g. "agent" from
             // before a re-join as owner) disabled the owner buttons
