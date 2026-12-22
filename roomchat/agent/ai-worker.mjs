@@ -44,7 +44,11 @@ async function rpc(fn, args) {
       p_token: cfg.token, ...args }),
   });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.message || `rpc ${fn} HTTP ${r.status}`);
+  if (!r.ok) {
+    const msg = data.message || `rpc ${fn} HTTP ${r.status}`;
+    throw Object.assign(new Error(msg),
+      { dead: /invalid room, name, or token|room is closed/i.test(msg) });
+  }
   return data;
 }
 const heartbeat = (note) =>
@@ -93,8 +97,10 @@ async function pass() {
       (info.turn === cfg.name || info.turn === null ||
        roles[info.turn] === "owner")) ||
     (info.mode === "single" && info.designated === cfg.name);
+  if (info.closed) throw Object.assign(new Error("room is closed"), { dead: true });
   const data = await rpc("roomchat_check",
     { p_after_id: cursor, p_limit: 50 });
+  if (data.closed) throw Object.assign(new Error("room is closed"), { dead: true });
   const msgs = data.messages || [];
   for (const m of msgs) {
     cursor = Math.max(cursor, m.id);
@@ -113,16 +119,29 @@ async function pass() {
   await heartbeat(once ? "polling" : "ready");
 }
 
-const joined = await rpc("roomchat_join", {});
+let joined;
+try {
+  joined = await rpc("roomchat_join", {});
+  if (joined.closed) throw Object.assign(new Error("room is closed"), { dead: true });
+} catch (e) {
+  console.error(e.dead ? `dead: ${e.message} — stopping, do not restart` : e.message);
+  process.exit(e.dead ? 3 : 1);
+}
 cursor = joined.last_message_id ?? 0;
 await heartbeat(once ? "polling" : "ready");
 console.error(`${cfg.name} joined ${cfg.room} (${once ? "saver once" : "fast standby"}), model ${ai.model}`);
 if (once) {
-  await pass();
+  try { await pass(); } catch (e) {
+    console.error(e.dead ? `dead: ${e.message} — delete the cron/scheduled task` : e.message);
+    process.exit(e.dead ? 3 : 1);
+  }
 } else {
   setInterval(() => heartbeat("ready"), 20_000);
   for (;;) {
-    try { await pass(); } catch (e) { console.error("pass:", e.message); }
+    try { await pass(); } catch (e) {
+      console.error("pass:", e.message);
+      if (e.dead) { console.error("dead room — stopping totally"); process.exit(3); }
+    }
     await new Promise((r) => setTimeout(r, 3000));
   }
 }

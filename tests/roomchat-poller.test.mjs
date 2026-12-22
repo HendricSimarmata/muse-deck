@@ -58,36 +58,29 @@ assert.match(room.memberPresenceLabel(
   /^cek berkala · cek terakhir 5 mnt lalu$/);
 ok("polling label shows last-check age EN+ID");
 
-// Setup instruction: cursor starts at join, single-flight, dedupe.
+// Short invite: one sentence + link (mode in link); all detail
+// lives in SKILL.md, which the agent fetches itself.
 for (const lang of ["en", "id"]) {
-  const text = room.setupInstruction("Alpha", "musedeck://room?token=x", lang);
-  assert.match(text, /last_message_id/);
-  assert.match(text, /--client-id reply-/);
-  assert.match(text, /--note polling/);
-  assert.match(text, /--reply-to/);
+  for (const mode of ["fast", "saver"]) {
+    const text = room.setupInstruction("Alpha",
+      "musedeck://room?token=x", lang, mode);
+    assert.ok(text.length < 320, `invite too long: ${text.length}`);
+    assert.equal(text.split("\n").length, 1);
+    assert.match(text, /SKILL\.md/);
+    assert.match(text, new RegExp(`mode=${mode}`));
+    assert.doesNotMatch(text, /last_message_id|--client-id|scheduled task tiap|every 15 minutes, one run/);
+  }
 }
-assert.match(room.setupInstruction("Alpha", "l", "en"), /one run at a time|single-flight/i);
-assert.match(room.setupInstruction("Alpha", "l", "id"), /satu jalan|satu per satu/i);
-ok("setup text: cursor origin, dedupe client-id, note restore, single-flight");
-
-// Fast mode: resident foreground wait (seconds) + scheduled
-// fallback; saver mode stays the 15-minute poll. Owner picks.
-for (const lang of ["en", "id"]) {
-  const fast = room.setupInstruction("Alpha", "musedeck://room?token=x", lang, "fast");
-  assert.match(fast, /wait --timeout 0 --state/); assert.match(fast, /subagent/);
-  assert.match(fast, /last_message_id/);
-  assert.match(fast, /--client-id reply-/);
-  assert.match(fast, /check --after/); // scheduled fallback kept
+const skill = read("roomchat/agent/SKILL.md");
+for (const needle of ["Install from an invite link", "last_message_id",
+  "--client-id reply-", "single-flight", "wait --timeout 0",
+  "Replace old setup", 'type: "dead"', "greet-v1"]) {
+  assert.ok(skill.includes(needle), `SKILL missing ${needle}`);
 }
-assert.match(room.setupInstruction("Alpha", "l", "en", "fast"),
-  /foreground|standby/i);
-assert.match(room.setupInstruction("Alpha", "l", "id", "fast"),
-  /foreground|standby|siaga/i);
-assert.match(room.setupInstruction("Alpha", "l", "en", "saver"),
-  /every 15 minutes/);
-assert.doesNotMatch(room.setupInstruction("Alpha", "l", "en", "saver"),
-  /wait --timeout/);
-ok("setup choice: fast resident wait + fallback vs saver 15-min poll");
+const mainKt = read("android/app/src/main/java/com/musedeck/app/MainActivity.kt");
+assert.match(mainKt, /Ikut roomchat sebagai/);
+assert.doesNotMatch(mainKt, /MODE CEPAT: spawn|FAST MODE: spawn/);
+ok("short invite desktop+Android, detail in SKILL");
 
 // Scenario templates + quote excerpt (desktop/Android twins).
 assert.deepEqual(room.ROOM_SCENARIOS.map((s) => s.id),

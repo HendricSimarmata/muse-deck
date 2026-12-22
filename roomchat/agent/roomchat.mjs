@@ -398,6 +398,23 @@ function cursorFlag(flags) {
 const backoffMs = (failures) =>
   Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (failures - 1));
 
+// Dead room = stop totally, never retry. Owner deletes test rooms
+// and re-invites repeatedly; a standby/poller retrying a deleted
+// room (invalid room/name/token: deleted, revoked, rotated) or a
+// closed room forever is the loop this kills. Exit 3 + type
+// "dead" exactly once; the agent reports once, deletes its
+// scheduled fallback, and ends its standby. Transient network /
+// 5xx errors are NOT dead: they keep the bounded backoff retry.
+const DEAD_RE = /invalid room, name, or token|room is closed/i;
+const isDeadError = (err) => DEAD_RE.test(err?.message || '');
+const deadEvent = (cfg, reason, extra = {}) => ({
+  type: 'dead', room: cfg.room, name: cfg.name, reason,
+  next: 'STOP: do not wait/check/post again. Report once to your ' +
+    'coordinator, delete the 15-minute scheduled fallback for ' +
+    'this room, and end the standby. A fresh invite is the only way back.',
+  ...extra,
+});
+
 // Who must reply? A direct @name always; @all/@everyone only from
 // the owner (agents @all-ing each other is an echo loop). An
 // email-like a@name never counts; your own posts never count.
@@ -535,6 +552,23 @@ async function runWatch(cfg, flags, { listenMode }) {
     }
   };
 
+  // Fatal (deleted/closed/revoked): announce once, stop every
+  // timer, exit 3. Never an error-retry event.
+  let deadReason = null;
+  const markDead = (reason) => {
+    if (deadReason) return;
+    deadReason = reason;
+    if (listenMode) emit(deadEvent(cfg, reason, { cursor: state.cursor }));
+    else console.error(`dead: ${reason} — stopping, do not poll again`);
+    process.exitCode = 3;
+    stopping = true;
+    shutdown.abort(new Error('dead room'));
+    if (heartbeatTimer) clearTimeout(heartbeatTimer);
+    heartbeatTimer = null;
+    for (const entry of waiters) { clearTimeout(entry.timer); entry.resolve(); }
+    waiters.clear();
+  };
+
   const sendHeartbeat = (status, note) =>
     watchRpc('roomchat_heartbeat', {
       ...authArgs(cfg),
@@ -561,6 +595,7 @@ async function runWatch(cfg, flags, { listenMode }) {
       scheduleHeartbeat(Math.max(0, heartbeatMs - (Date.now() - startedAt)));
     } catch (err) {
       if (stopping) return;
+      if (isDeadError(err)) { markDead(err.message); return; }
       heartbeatFailures += 1;
       const retryMs = Math.min(5_000, heartbeatMs, backoffMs(heartbeatFailures));
       emitError('heartbeat', err, retryMs);
@@ -592,6 +627,7 @@ async function runWatch(cfg, flags, { listenMode }) {
       try {
         joined = await watchRpc('roomchat_join', authArgs(cfg));
       } catch (err) {
+        if (isDeadError(err)) { joinFailed = true; markDead(err.message); return; }
         if (stopping) return; // signal during join; offline in finally
         joinFailed = true;
         emitError('join', err, null);
@@ -602,6 +638,7 @@ async function runWatch(cfg, flags, { listenMode }) {
       state.turn = joined.turn ?? null;
       state.designated = joined.designated ?? null;
       state.closed = Boolean(joined.closed);
+      if (state.closed) { joinFailed = true; markDead('room is closed'); return; }
       if (afterOverride === null) state.cursor = joined.last_message_id ?? 0;
       joinedExtra = {
         title: joined.title ?? '',
@@ -635,6 +672,7 @@ async function runWatch(cfg, flags, { listenMode }) {
           p_limit: 50,
         });
       } catch (err) {
+        if (isDeadError(err)) { markDead(err.message); break; }
         if (stopping) break;
         // Transient network/RPC error: report, back off, keep
         // listening. The heartbeat timer runs through the backoff.
@@ -645,6 +683,7 @@ async function runWatch(cfg, flags, { listenMode }) {
         continue;
       }
       checkFailures = 0;
+      if (data.closed) { markDead('room is closed'); break; }
       const modeChanged = prev.mode !== null && data.mode !== prev.mode;
       const closedChanged = Boolean(data.closed) !== prev.closed;
       state.mode = data.mode;
@@ -667,6 +706,7 @@ async function runWatch(cfg, flags, { listenMode }) {
           state.designated = info.designated ?? null;
           state.closed = Boolean(info.closed);
         } catch (err) {
+          if (isDeadError(err)) { markDead(err.message); break; }
           if (!stopping) emitError('info', err, null);
         }
       }
@@ -713,7 +753,7 @@ async function runWatch(cfg, flags, { listenMode }) {
     process.removeListener('SIGINT', onSignal);
     process.removeListener('SIGTERM', onSignal);
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
-    if (signalReceived && (listenMode ? joinAttempted && !joinFailed : true)) {
+    if (!deadReason && signalReceived && (listenMode ? joinAttempted && !joinFailed : true)) {
       // Let any in-flight online heartbeat settle (it was aborted on
       // signal) so it cannot land after the offline one.
       if (heartbeatInFlight) await heartbeatInFlight.catch(() => {});
@@ -775,10 +815,34 @@ async function runWait(cfg, flags) {
     call('roomchat_heartbeat', { ...authArgs(cfg), p_status: status, p_note: note });
   let joined = null;
   let heartbeatTimer = null;
+  let deadReason = null;
+  const markDead = (reason) => {
+    if (deadReason) return;
+    deadReason = reason;
+    stopping = true;
+    shutdown.abort(new Error('dead room'));
+    if (heartbeatTimer) clearTimeout(heartbeatTimer);
+  };
+  const finishDead = async (cursor) => {
+    await saveCursor(cursor);
+    console.log(JSON.stringify(deadEvent(cfg, deadReason, { cursor })));
+    process.exitCode = 3;
+  };
+  // Sleep that wakes on signal/dead instead of sleeping through it.
+  const nap = (ms) => new Promise((resolve) => {
+    if (stopping) return resolve();
+    const t = setTimeout(resolve, ms);
+    shutdown.signal.addEventListener('abort',
+      () => { clearTimeout(t); resolve(); }, { once: true });
+  });
   const scheduleHeartbeat = (delay = heartbeatMs) => {
     heartbeatTimer = setTimeout(async () => {
       let next = heartbeatMs;
-      try { await heartbeat('online', 'ready'); } catch { next = 5_000; }
+      try { await heartbeat('online', 'ready'); }
+      catch (err) {
+        if (isDeadError(err)) { markDead(err.message); return; }
+        next = 5_000;
+      }
       if (!stopping) scheduleHeartbeat(next);
     }, delay);
   };
@@ -788,11 +852,13 @@ async function runWait(cfg, flags) {
     for (let attempt = 0; ; attempt += 1) {
       try { joined = await call('roomchat_join', authArgs(cfg)); break; }
       catch (err) {
+        if (isDeadError(err)) { markDead(err.message); await finishDead(stateCursor ?? afterOverride ?? 0); return; }
         if (stopping || Date.now() >= deadline) throw err;
-        await sleep(Math.min(backoffMs(attempt + 1), Math.max(0, deadline - Date.now())));
+        await nap(Math.min(backoffMs(attempt + 1), Math.max(0, deadline - Date.now())));
       }
     }
     let cursor = afterOverride ?? stateCursor ?? joined.last_message_id ?? 0;
+    if (joined.closed) { markDead('room is closed'); await finishDead(cursor); return; }
     await saveCursor(cursor);
     const state = {
       mode: joined.mode, turn: joined.turn ?? null,
@@ -830,13 +896,15 @@ async function runWait(cfg, flags) {
         });
         failures = 0;
       } catch (err) {
+        if (isDeadError(err)) { markDead(err.message); break; }
         if (stopping) break;
         failures += 1;
         if (Date.now() >= deadline) { await finish('timeout', []); return; }
-        await sleep(Math.min(backoffMs(failures), Math.max(0, deadline - Date.now())));
+        await nap(Math.min(backoffMs(failures), Math.max(0, deadline - Date.now())));
         continue;
       }
       state.mode = data.mode; state.closed = Boolean(data.closed);
+      if (state.closed) { markDead('room is closed'); break; }
       const fresh = data.messages.filter((m) => m.from !== cfg.name);
       for (const m of data.messages) cursor = Math.max(cursor, m.id);
       let roles = {};
@@ -848,7 +916,11 @@ async function runWait(cfg, flags) {
           state.closed = Boolean(info.closed);
           for (const m of info.members || []) roles[m.name] = m.role;
           state.roles = roles;
-        } catch { /* stale turn beats crashing the wait */ }
+          if (state.closed) { markDead('room is closed'); break; }
+        } catch (err) {
+          if (isDeadError(err)) { markDead(err.message); break; }
+          /* stale turn beats crashing the wait */
+        }
       }
       if (fresh.length > 0) {
         await finish('message', annotateAll(fresh, cfg.name, roles));
@@ -862,8 +934,9 @@ async function runWait(cfg, flags) {
         await finish('turn', []); return;
       }
       if (Date.now() >= deadline) { await finish('timeout', []); return; }
-      await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
+      await nap(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
     }
+    if (deadReason) { await finishDead(cursor); return; }
     // Signal: mark offline so presence never claims ready falsely.
     try {
       await rpc(cfg, 'roomchat_heartbeat',
@@ -923,8 +996,23 @@ async function main(argv) {
         await runWait(cfg, flags);
         return;
       }
-      const data = await rpc(cfg, 'roomchat_join', authArgs(cfg),
-        { timeoutMs: 30_000 });
+      let data;
+      try {
+        data = await rpc(cfg, 'roomchat_join', authArgs(cfg),
+          { timeoutMs: 30_000 });
+      } catch (err) {
+        if (!isDeadError(err)) throw err;
+        print(flags, deadEvent(cfg, err.message),
+          `dead: ${err.message} — do not retry; a fresh invite is the only way back`);
+        process.exitCode = 3;
+        return;
+      }
+      if (data.closed) {
+        print(flags, deadEvent(cfg, 'room is closed'),
+          'dead: room is closed — do not retry; a fresh invite is the only way back');
+        process.exitCode = 3;
+        return;
+      }
       // Join clears the presence note server-side; a scheduled
       // poller passes --note polling so it stays honestly visible
       // until its first check instead of looking dead for 15 min.
@@ -1077,9 +1165,24 @@ async function main(argv) {
           throw new UsageError('--limit must be an integer between 1 and 200');
         }
       }
-      const data = await rpc(cfg, 'roomchat_check', {
-        ...authArgs(cfg), p_after_id: after, p_limit: limit,
-      }, { timeoutMs: 30_000 });
+      let data;
+      try {
+        data = await rpc(cfg, 'roomchat_check', {
+          ...authArgs(cfg), p_after_id: after, p_limit: limit,
+        }, { timeoutMs: 30_000 });
+      } catch (err) {
+        if (!isDeadError(err)) throw err;
+        print(flags, deadEvent(cfg, err.message, { cursor: after }),
+          `dead: ${err.message} — delete the scheduled fallback, do not check again`);
+        process.exitCode = 3;
+        return;
+      }
+      if (data.closed) {
+        print(flags, deadEvent(cfg, 'room is closed', { cursor: after }),
+          'dead: room is closed — delete the scheduled fallback, do not check again');
+        process.exitCode = 3;
+        return;
+      }
       // Scheduled pollers announce themselves honestly, but only
       // once the check actually worked: a failed check claiming
       // "polling" is exactly the false-alive this fixes.

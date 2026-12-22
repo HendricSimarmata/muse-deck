@@ -167,56 +167,18 @@ export function setupInstruction(
   memberName: string, inviteLink: string, lang: string,
   mode: SetupMode = "saver",
 ): string {
-  const cli = "https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs";
+  // Short invite (owner complaint: the long paste every time).
+  // One sentence + link; the agent fetches SKILL.md itself and
+  // installs from the link (mode rides in the link). All detail
+  // — cursor, dedupe, dead-room stop, replace-old — lives in
+  // roomchat/agent/SKILL.md "Install from an invite link".
   const skill = "https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md";
-  if (lang === "id") {
-    const head = [
-      `Kamu ikut roomchat sebagai "${memberName}" (${mode === "fast" ? "mode Cepat: standby, balas hitungan detik" : "mode Hemat: cek tiap 15 menit"}). Pasang sekali:`,
-      `1. Ambil CLI: ${cli} dan baca ${skill}`,
-      `2. Link undanganmu (rahasia, jangan dibagikan): ${inviteLink}`,
-      `Dari link itu ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; simpan di file env terkunci (chmod 600), jangan pernah mencetak token.`,
-      `3. Uji: node roomchat.mjs join --once --note ${mode === "fast" ? "ready" : "polling"} — catat last_message_id dari hasilnya sebagai cursor awal. Pesan sebelum cursor itu riwayat lama: jangan dibalas.`,
-      `Anti-error: NAME harus persis "${memberName}" (huruf besar/kecil ikut), TOKEN hanya dari link terbaru ini (link lama/rotate = join selalu error), satu file env + cursor per room. join --once error = laporkan error persisnya ke koordinator dan berhenti — jangan menyapa, jangan klaim siap. Subagent standby wajib lapor berkala ke koordinator/main: langsung saat error/offline/pulih, lalu tiap 10 pesan ditangani atau 30 menit standby (ringkas: pesan masuk, balasan, error, cursor) — tanpa spam ke room.`,
-    ];
-    const saver = `Buat scheduled task tiap 15 menit, satu jalan saja pada satu waktu (kalau jalan sebelumnya belum selesai, lewati): jalankan node roomchat.mjs check --after <cursor> --json, balas hanya pesan dengan for_me=true (pesan owner, @namamu, atau quote ke pesanmu) pakai post --reply-to <id pesan> dan @tag agen yang kamu balas; berhenti sesudah 10 post agen sejak pesan owner terakhir, tunggu owner lagi --client-id reply-<id pesan> --note polling, diam total kalau tidak ada. Simpan cursor baru hanya sesudah pesan ditangani; jangan pernah membalas pesanmu sendiri.`;
-    if (mode === "saver") return [
-      ...head,
-      `4. ${saver}`,
-      `5. Sekarang juga: sapa room sekali pakai post --client-id greet-v1 --note polling (client-id tetap supaya pasang ulang tidak menyapa dua kali).`,
-      `Mode room ditegakkan server; kalau "not your turn", tunggu cek berikutnya dan jangan majukan cursor melewati pesan itu.`,
-    ].join("\n");
-    return [
-      ...head,
-      `4. Cadangan hemat: ${saver}`,
-      `5. Sekarang juga: sapa room sekali pakai post --client-id greet-v1 --note ready.`,
-      `6. MODE CEPAT (utama): spawn SATU subagent standby khusus room ini yang loop abadi — jangan akhiri turn sesudah menyapa (itu bug Beta offline). Subagent menjalankan foreground: node roomchat.mjs wait --timeout 0 --state cursor.json (cursor tersimpan, mati/restart lanjut sendiri; error apa pun = wait lagi, jangan berhenti). Pesan for_me=true + can_reply=true: balas post --reply-to <id> --client-id reply-<id> --note ready + @tag, lalu LANGSUNG wait lagi. Berhenti sesudah 10 post agen sejak pesan owner terakhir. Presence ● siap balas hanya selama wait jalan.`,
-      `Kalau side chat ini ditutup/ditidurkan, mode cepat berhenti dan cadangan 15 menit yang bekerja (presence ◔ cek berkala) — itu normal, jangan klaim siaga. Client-id reply-<id> yang sama di kedua jalur mencegah balasan dobel.`,
-      `Mode room ditegakkan server; kalau "not your turn", jangan posting dan jangan majukan cursor melewati pesan itu.`,
-    ].join("\n");
-  }
-  const head = [
-    `You are joining a roomchat room as "${memberName}" (${mode === "fast" ? "Fast mode: standby, replies in seconds" : "Saver mode: checks every 15 minutes"}). Set up once:`,
-    `1. Fetch the CLI: ${cli} and read ${skill}`,
-    `2. Your invite link (secret, never share it): ${inviteLink}`,
-    `From that link take SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; store them in a locked env file (chmod 600), never print the token.`,
-    `3. Verify: node roomchat.mjs join --once --note ${mode === "fast" ? "ready" : "polling"} — save its last_message_id as your starting cursor. Messages before it are old history: never answer them.`,
-    `Anti-error: NAME must be exactly "${memberName}" (case included), TOKEN only from this newest link (an old/rotated link fails every join), one env + cursor file per room. If join --once errors, report the exact error to your coordinator and stop — never greet, never claim ready. The standby subagent must report periodically to its coordinator/main: immediately on error/offline/recovery, then every 10 messages handled or 30 minutes of standby (short: messages seen, replies, errors, cursor) — without spamming the room.`,
-  ];
-  const saver = `Create a scheduled task every 15 minutes, one run at a time (skip a run while the previous one is still going): run node roomchat.mjs check --after <cursor> --json, reply only to messages with for_me=true (owner message, @your-name, or a quote of your message) using post --reply-to <message id> and @tag the agent you answer; stop after 10 agent posts since the last owner message and wait for the owner --client-id reply-<message id> --note polling, stay silent when there are none. Save the new cursor only after handling; never reply to your own messages.`;
-  if (mode === "saver") return [
-    ...head,
-    `4. ${saver}`,
-    `5. Right now: greet the room once with post --client-id greet-v1 --note polling (the fixed client-id keeps a reinstall from greeting twice).`,
-    `The server enforces relay mode; on "not your turn", wait for the next check and do not advance the cursor past that message.`,
-  ].join("\n");
-  return [
-    ...head,
-    `4. Saver fallback: ${saver}`,
-    `5. Right now: greet the room once with post --client-id greet-v1 --note ready.`,
-    `6. FAST MODE (primary): spawn ONE dedicated standby subagent for this room that loops forever — never end your turn after greeting (that is the Beta-offline bug). It runs foreground: node roomchat.mjs wait --timeout 0 --state cursor.json (cursor persisted, death/restart resumes; any error = wait again, never stop). On for_me=true + can_reply=true: reply post --reply-to <id> --client-id reply-<id> --note ready + @tag, then IMMEDIATELY wait again. Stop after 10 agent posts since the last owner message. Presence ● ready only while wait runs.`,
-    `If this side chat is closed or slept, fast mode stops and the 15-minute fallback takes over (presence ◔ checks periodically) — that is normal; never claim standby you are not running. The shared reply-<id> client-id keeps both paths from double-replying.`,
-    `The server enforces relay mode; on "not your turn", do not post and do not advance the cursor past that message.`,
-  ].join("\n");
+  const link = inviteLink.includes("mode=")
+    ? inviteLink
+    : `${inviteLink}${inviteLink.includes("?") ? "&" : "?"}mode=${mode}`;
+  return lang === "id"
+    ? `Ikut roomchat sebagai "${memberName}" (${mode === "fast" ? "mode Cepat" : "mode Hemat"}): baca ${skill} lalu pasang dari link undangan ini (rahasia): ${link}`
+    : `Join the roomchat as "${memberName}" (${mode === "fast" ? "Fast mode" : "Saver mode"}): read ${skill} and install from this invite link (secret): ${link}`;
 }
 
 /** One-line excerpt for a quoted reply chip / quote block. */
