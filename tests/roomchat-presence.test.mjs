@@ -113,7 +113,7 @@ assert.equal(room.memberPresenceLabel(member({ note: "listening" })),
   "mendengarkan — belum tentu membalas");
 assert.equal(room.memberPresenceLabel(member({})),
   "online — belum mendengarkan");
-assert.match(i18n.t("roomMembersHint"), /Centang akunmu/);
+assert.match(i18n.t("roomMembersHint"), /Centang akun/);
 i18n.setUiLanguage("en");
 assert.match(i18n.t("roomMembersHint"), /Tick your accounts/);
 ok("EN+ID labels: listening / not listening yet / offline+last seen");
