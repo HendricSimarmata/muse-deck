@@ -71,6 +71,27 @@ class AutoApproveTest {
     }
 
     @Test
+    @Test
+    fun smartAutoApprovesLowRiskOnly() {
+        val smart = AutoApproveConfig(enabled = true, smart = true, warned = true)
+        assertEquals(
+            AutoApproveDecision.Click(AutoApproveMatchedBy.SMART),
+            autoApproveDecide(smart, true,
+                card("Allow Muse to open example.org? Allow Deny"), "/chat/x")
+        )
+        assertEquals(
+            AutoApproveDecision.Pending(checkout = false),
+            autoApproveDecide(smart, true,
+                card("Allow Muse to post this update? Allow Deny"), "/chat/x")
+        )
+        assertEquals(
+            AutoApproveDecision.Pending(checkout = false),
+            autoApproveDecide(smart, true,
+                card("Allow Muse to delete all files? Allow Deny"), "/chat/x")
+        )
+    }
+
+    @Test
     fun unknownCardIsPendingAndTrustIsPerAccount() {
         assertEquals(
             AutoApproveDecision.Pending(checkout = false),

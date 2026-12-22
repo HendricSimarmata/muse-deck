@@ -208,10 +208,9 @@ class RoomchatTest {
         // Extension missing: SAF mime is the fallback.
         val byMime = validateMediaSelection("IMG_0001", "image/jpeg", 1000)
         assertEquals(MediaVerdict.OK, byMime.verdict)
-        assertEquals(
-            MediaVerdict.BAD_TYPE,
-            validateMediaSelection("catatan.txt", "text/plain", 1000).verdict
-        )
+        val txt = validateMediaSelection("catatan.txt", "text/plain", 1000)
+        assertEquals(MediaVerdict.OK, txt.verdict)
+        assertEquals("file", txt.kind)
         assertEquals(
             MediaVerdict.TOO_BIG_IMAGE,
             validateMediaSelection("besar.png", "image/png", 9L * 1024 * 1024)

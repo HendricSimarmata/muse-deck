@@ -573,9 +573,7 @@ pub fn decide(
     }
     // Smart tier: only plainly low-risk categories auto-approve.
     // External/destructive/money already gated above or by trust.
-    if config.smart
-        && matches!(card.category(), Some("open-site") | Some("download"))
-    {
+    if config.smart && matches!(card.category(), Some("open-site") | Some("download")) {
         return Decision::Click(MatchedBy::Smart);
     }
     Decision::Pending { checkout: false }
@@ -1122,7 +1120,12 @@ mod tests {
         config.trusted_chats.clear();
         // Low risk: open site / download click without trust.
         assert_eq!(
-            decide(&config, true, &card("Allow Muse to open example.org? Allow Deny"), "/chat/x"),
+            decide(
+                &config,
+                true,
+                &card("Allow Muse to open example.org? Allow Deny"),
+                "/chat/x"
+            ),
             Decision::Click(MatchedBy::Smart)
         );
         // External send/post/upload still gate without trust.
@@ -1144,10 +1147,13 @@ mod tests {
             "Allow Muse to open example.com checkout, price Rp150.000? Allow Deny",
             "Izinkan Muse menghapus semua data? Allow Deny",
         ] {
-            assert!(matches!(
-                decide(&config, true, &card(text), "/chat/x"),
-                Decision::Pending { .. }
-            ), "{text}");
+            assert!(
+                matches!(
+                    decide(&config, true, &card(text), "/chat/x"),
+                    Decision::Pending { .. }
+                ),
+                "{text}"
+            );
         }
         // Smart off by default.
         assert!(!AutoApproveConfig::default().smart);
