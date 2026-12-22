@@ -495,11 +495,27 @@ fn contains_word(lower: &str, needle: &str) -> bool {
 /// or smart. EN + ID, word-boundary matched like checkout.
 pub fn is_destructive_text(text: &str) -> bool {
     const WORDS: &[&str] = &[
-        "delete", "erase", "remove permanently", "destroy", "format",
-        "uninstall", "revoke", "wipe", "drop table", "terminate",
-        "password", "credential", "secret key", "api key",
-        "hapus permanen", "menghapus", "hapus semua", "cabut akses",
-        "kata sandi", "kredensial", "kunci rahasia",
+        "delete",
+        "erase",
+        "remove permanently",
+        "destroy",
+        "format",
+        "uninstall",
+        "revoke",
+        "wipe",
+        "drop table",
+        "terminate",
+        "password",
+        "credential",
+        "secret key",
+        "api key",
+        "hapus permanen",
+        "menghapus",
+        "hapus semua",
+        "cabut akses",
+        "kata sandi",
+        "kredensial",
+        "kunci rahasia",
     ];
     let lower = text.to_lowercase();
     WORDS.iter().any(|w| contains_word(&lower, w))
@@ -549,7 +565,9 @@ pub fn decide(
         return Decision::Ignore;
     }
     if card.is_checkout() || is_destructive_text(&card.summary) {
-        return Decision::Pending { checkout: card.is_checkout() };
+        return Decision::Pending {
+            checkout: card.is_checkout(),
+        };
     }
     if !card.site.is_empty() && config.trusted_sites.contains(&card.site) {
         return Decision::Click(MatchedBy::Site);
