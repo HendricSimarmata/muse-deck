@@ -142,7 +142,12 @@ export function validateMediaFile(
   const byExt = MEDIA_TYPES[ext];
   const byMime = Object.values(MEDIA_TYPES).find((v) => v.mime === type);
   const found = byExt ?? byMime;
-  if (!found || size <= 0) return { error: "roomMediaBadType" };
+  if (size <= 0) return { error: "roomMediaBadType" };
+  if (!found) {
+    // Any other file is allowed as a generic attachment (25 MB).
+    if (size > 25 * 1024 * 1024) return { error: "roomMediaTooBigVideo" };
+    return { kind: "file", mime: type || "application/octet-stream" };
+  }
   if (size > found.maxMb * 1024 * 1024) {
     return { error: found.kind === "image" ? "roomMediaTooBigImage" : "roomMediaTooBigVideo" };
   }
@@ -1496,6 +1501,10 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       video.playsInline = true;
       video.src = previewUrl;
       thumb.appendChild(video);
+    } else if (kind === "file") {
+      const span = document.createElement("span");
+      span.textContent = "📄";
+      thumb.appendChild(span);
     } else {
       const img = document.createElement("img");
       img.alt = file.name;
@@ -1598,7 +1607,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       status("");
       await poll(true);
       const box = $("room-messages"); box.scrollTop = box.scrollHeight;
-    } catch (e) { status(friendly(e)); }
+    } catch (e) { announce(friendly(e)); }
     finally { busy("room-send", false, t("roomSend")); renderComposer(); }
   }
   $("room-send").addEventListener("click", () => { void sendRoom(); });

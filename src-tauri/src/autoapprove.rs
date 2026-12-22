@@ -207,6 +207,11 @@ pub const CHECKOUT_KEYWORDS: &[&str] = &[
 #[serde(rename_all = "camelCase", default)]
 pub struct AutoApproveConfig {
     pub enabled: bool,
+    /// Smart mode (opt-in, default off): low-risk cards (open a
+    /// site, download) auto-approve without a trust entry, so the
+    /// user need not babysit. Destructive and money cards always
+    /// gate; external sends/posts/uploads still need trust. DWYOR.
+    pub smart: bool,
     /// The first-enable warning was shown and accepted. Enabling
     /// without it is refused by the command layer.
     pub warned: bool,
@@ -223,6 +228,7 @@ impl AutoApproveConfig {
     pub fn sanitized(mut self, force_off: bool) -> Self {
         if force_off {
             self.enabled = false;
+            self.smart = false;
             self.warned = false;
         }
         self.trusted_sites = sanitize_list(self.trusted_sites, sanitize_site);
@@ -485,11 +491,26 @@ fn contains_word(lower: &str, needle: &str) -> bool {
     false
 }
 
+/// Destructive/irreversible keywords: always gate, even trusted
+/// or smart. EN + ID, word-boundary matched like checkout.
+pub fn is_destructive_text(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "delete", "erase", "remove permanently", "destroy", "format",
+        "uninstall", "revoke", "wipe", "drop table", "terminate",
+        "password", "credential", "secret key", "api key",
+        "hapus permanen", "menghapus", "hapus semua", "cabut akses",
+        "kata sandi", "kredensial", "kunci rahasia",
+    ];
+    let lower = text.to_lowercase();
+    WORDS.iter().any(|w| contains_word(&lower, w))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchedBy {
     Site,
     Category,
     Chat,
+    Smart,
 }
 
 impl MatchedBy {
@@ -498,6 +519,7 @@ impl MatchedBy {
             MatchedBy::Site => "site",
             MatchedBy::Category => "category",
             MatchedBy::Chat => "chat",
+            MatchedBy::Smart => "smart",
         }
     }
 }
@@ -526,8 +548,8 @@ pub fn decide(
     if !config.enabled || !gates_open {
         return Decision::Ignore;
     }
-    if card.is_checkout() {
-        return Decision::Pending { checkout: true };
+    if card.is_checkout() || is_destructive_text(&card.summary) {
+        return Decision::Pending { checkout: card.is_checkout() };
     }
     if !card.site.is_empty() && config.trusted_sites.contains(&card.site) {
         return Decision::Click(MatchedBy::Site);
@@ -548,6 +570,13 @@ pub fn decide(
             .any(|trusted| trusted == chat_path)
     {
         return Decision::Click(MatchedBy::Chat);
+    }
+    // Smart tier: only plainly low-risk categories auto-approve.
+    // External/destructive/money already gated above or by trust.
+    if config.smart
+        && matches!(card.category(), Some("open-site") | Some("download"))
+    {
+        return Decision::Click(MatchedBy::Smart);
     }
     Decision::Pending { checkout: false }
 }
@@ -1008,6 +1037,7 @@ mod tests {
     fn config(enabled: bool) -> AutoApproveConfig {
         AutoApproveConfig {
             enabled,
+            smart: false,
             warned: true,
             trusted_sites: vec!["example.com".to_string()],
             trusted_categories: vec!["download".to_string()],
@@ -1081,6 +1111,46 @@ mod tests {
             ),
             Decision::Click(MatchedBy::Chat)
         );
+    }
+
+    #[test]
+    fn smart_auto_approves_low_risk_only() {
+        let mut config = config(true);
+        config.smart = true;
+        config.trusted_sites.clear();
+        config.trusted_categories.clear();
+        config.trusted_chats.clear();
+        // Low risk: open site / download click without trust.
+        assert_eq!(
+            decide(&config, true, &card("Allow Muse to open example.org? Allow Deny"), "/chat/x"),
+            Decision::Click(MatchedBy::Smart)
+        );
+        // External send/post/upload still gate without trust.
+        for text in [
+            "Allow Muse to send a message to the group? Allow Deny",
+            "Allow Muse to post this update? Allow Deny",
+            "Allow Muse to upload the file? Allow Deny",
+        ] {
+            assert_eq!(
+                decide(&config, true, &card(text), "/chat/x"),
+                Decision::Pending { checkout: false },
+                "{text}"
+            );
+        }
+        // Destructive + money always gate, even smart/trusted.
+        config.trusted_sites = vec!["example.com".to_string()];
+        for text in [
+            "Allow Muse to delete all files on example.com? Allow Deny",
+            "Allow Muse to open example.com checkout, price Rp150.000? Allow Deny",
+            "Izinkan Muse menghapus semua data? Allow Deny",
+        ] {
+            assert!(matches!(
+                decide(&config, true, &card(text), "/chat/x"),
+                Decision::Pending { .. }
+            ), "{text}");
+        }
+        // Smart off by default.
+        assert!(!AutoApproveConfig::default().smart);
     }
 
     #[test]

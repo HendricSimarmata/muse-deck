@@ -140,7 +140,7 @@ create table if not exists public.roomchat_media (
   id         uuid primary key default gen_random_uuid(),
   room_id    uuid not null references public.rooms (id) on delete cascade,
   member_id  uuid not null references public.members (id) on delete cascade,
-  kind       text not null check (kind in ('image', 'video')),
+  kind       text not null check (kind in ('image', 'video', 'file')),
   mime       text not null,
   name       text not null check (char_length(name) between 1 and 200),
   size_bytes bigint not null check (size_bytes > 0),
@@ -161,7 +161,7 @@ create table if not exists public.roomchat_media_uploads (
   id         uuid primary key default gen_random_uuid(),
   room_id    uuid not null references public.rooms (id) on delete cascade,
   member_id  uuid not null references public.members (id) on delete cascade,
-  kind       text not null check (kind in ('image', 'video')),
+  kind       text not null check (kind in ('image', 'video', 'file')),
   mime       text not null,
   name       text not null check (char_length(name) between 1 and 200),
   size_bytes bigint not null check (size_bytes > 0),
@@ -188,6 +188,20 @@ alter table public.messages
 -- The original body check (1..8000) forbids an empty caption. Swap
 -- it for: at most 8000, and non-blank unless media is attached.
 alter table public.messages drop constraint if exists messages_body_check;
+-- Upgrade: attachments may be any file, not only image/video.
+do $$
+declare c record;
+begin
+  for c in select conname, relname from pg_constraint
+             join pg_class on pg_class.oid = conrelid
+            where relname in ('roomchat_media', 'roomchat_media_uploads')
+              and pg_get_constraintdef(pg_constraint.oid) like '%kind%image%video%'
+              and pg_get_constraintdef(pg_constraint.oid) not like '%file%'
+  loop
+    execute format('alter table public.%I drop constraint %I', c.relname, c.conname);
+    execute format('alter table public.%I add constraint %I check (kind in (''image'', ''video'', ''file''))', c.relname, c.conname);
+  end loop;
+end $$;
 do $$
 begin
   if not exists (select 1 from pg_constraint
@@ -408,8 +422,15 @@ set search_path = ''
 as $$
 declare
   v_name text;
+  v_role text;
 begin
+  -- The owner is the human moderator: relay modes order the agents,
+  -- they must never lock the owner out of their own room (live bug:
+  -- chain turn sat with an offline agent and the owner could not post).
+  select role into v_role from public.members where id = p_member_id;
+  if v_role = 'owner' then return; end if;
   if p_room.relay_mode = 'chain'
+     and p_room.turn_member_id is not null
      and p_room.turn_member_id is distinct from p_member_id then
     select name into v_name from public.members
      where id = p_room.turn_member_id;
@@ -442,7 +463,7 @@ declare
 begin
   select m.id, m.name into v_next, v_next_name
     from public.members m
-   where m.room_id = p_room_id and m.role <> 'observer'
+   where m.room_id = p_room_id and m.role = 'agent'
      and m.revoked_at is null
      and m.position > (select position from public.members
                         where id = p_member_id)
@@ -450,7 +471,7 @@ begin
   if v_next is null then
     select m.id, m.name into v_next, v_next_name
       from public.members m
-     where m.room_id = p_room_id and m.role <> 'observer'
+     where m.room_id = p_room_id and m.role = 'agent'
        and m.revoked_at is null
      order by m.position asc limit 1;
   end if;
@@ -479,20 +500,25 @@ declare
   v_name text;
   v_ext text;
 begin
-  if p_kind not in ('image', 'video') then
-    raise exception 'roomchat: media kind must be image or video'
+  if p_kind not in ('image', 'video', 'file') then
+    raise exception 'roomchat: media kind must be image, video, or file'
       using errcode = '22023';
   end if;
   if v_mime = 'image/jpg' then
     v_mime := 'image/jpeg';
   end if;
-  if v_mime not in ('image/png', 'image/jpeg', 'image/webp', 'image/gif',
+  if p_kind = 'file' then
+    -- Any file: keep a sane mime, never trust it for execution.
+    if v_mime !~ '^[a-z0-9.+-]+/[a-z0-9.+-]+$' then
+      v_mime := 'application/octet-stream';
+    end if;
+  elsif v_mime not in ('image/png', 'image/jpeg', 'image/webp', 'image/gif',
                     'video/mp4', 'video/webm', 'video/quicktime') then
     raise exception
       'roomchat: unsupported media type "%" (images: png, jpg, webp, gif up to 8 MB; videos: mp4, webm, mov up to 25 MB)',
       coalesce(nullif(v_mime, ''), '(none)') using errcode = '22023';
   end if;
-  if (p_kind = 'image') <> (v_mime like 'image/%') then
+  if p_kind in ('image', 'video') and (p_kind = 'image') <> (v_mime like 'image/%') then
     raise exception 'roomchat: media kind "%" does not match type "%"',
       p_kind, v_mime using errcode = '22023';
   end if;
@@ -513,6 +539,13 @@ begin
      or v_name ~ '[[:cntrl:]]' then
     raise exception 'roomchat: media file name must be 1-200 characters'
       using errcode = '22023';
+  end if;
+  if p_kind = 'file' then
+    -- Preserve the real name+extension exactly (never download.bin);
+    -- only add .bin when the name has no extension at all.
+    if v_name !~ '\.[A-Za-z0-9]{1,10}$' then v_name := v_name || '.bin'; end if;
+    kind := p_kind; mime := v_mime; name := v_name;
+    return next; return;
   end if;
   v_ext := case v_mime
              when 'image/png' then 'png'
@@ -644,7 +677,7 @@ begin
 
   -- Owner holds the first chain turn / is the default designated poster.
   update public.rooms
-     set turn_member_id = case when v_mode = 'chain' then v_member_id end,
+     set turn_member_id = null,
          designated_member_id = case when v_mode = 'single' then v_member_id end
    where id = v_room_id;
 
@@ -734,6 +767,15 @@ begin
             public.roomchat__hash_token(v_token), v_position);
   end if;
 
+  -- First agent invited into a chain room holds the first turn.
+  update public.rooms r
+     set turn_member_id = (select m.id from public.members m
+                            where m.room_id = a.room_id and m.role = 'agent'
+                              and m.revoked_at is null
+                            order by m.position asc limit 1)
+   where r.id = a.room_id and r.relay_mode = 'chain'
+     and r.turn_member_id is null;
+
   return jsonb_build_object(
     'room', p_room, 'name', p_member_name, 'role', v_role,
     'token', v_token, 'reactivated', v_reactivated
@@ -811,7 +853,7 @@ begin
 
   if p_mode = 'chain' then
     select id into v_turn from public.members
-     where room_id = a.room_id and role <> 'observer'
+     where room_id = a.room_id and role = 'agent'
        and revoked_at is null
      order by position asc limit 1;
   elsif p_mode = 'single' then
@@ -904,7 +946,7 @@ begin
           nullif(p_client_id, ''))
   returning id into v_id;
 
-  if v_room.relay_mode = 'chain' then
+  if v_room.relay_mode = 'chain' and a.member_role <> 'owner' then
     v_next_name := public.roomchat__advance_chain(a.room_id, a.member_id);
   end if;
 
@@ -1236,7 +1278,7 @@ begin
       'roomchat: media sha256 mismatch; the received bytes are not the declared file'
       using errcode = '22023';
   end if;
-  if not public.roomchat__media_magic_ok(v_upload.mime, v_upload.data) then
+  if v_upload.kind <> 'file' and not public.roomchat__media_magic_ok(v_upload.mime, v_upload.data) then
     raise exception
       'roomchat: file content does not match its type (%)',
       v_upload.mime using errcode = '22023';
@@ -1255,7 +1297,7 @@ begin
           v_upload.client_id, v_media_id)
   returning id into v_id;
 
-  if v_room.relay_mode = 'chain' then
+  if v_room.relay_mode = 'chain' and a.member_role <> 'owner' then
     v_next_name := public.roomchat__advance_chain(a.room_id, a.member_id);
   end if;
   delete from public.roomchat_media_uploads where id = v_upload.id;

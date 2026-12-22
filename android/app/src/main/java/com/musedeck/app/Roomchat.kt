@@ -528,10 +528,14 @@ fun validateMediaSelection(
 ): MediaSelection {
     val ext = fileName.substringAfterLast('.', "")
         .lowercase(Locale.US)
+    if (sizeBytes <= 0) return MediaSelection(MediaVerdict.BAD_TYPE)
     val type = MEDIA_TYPES[ext]
         ?: MEDIA_TYPES.values.firstOrNull { it.mime == mimeType }
-        ?: return MediaSelection(MediaVerdict.BAD_TYPE)
-    if (sizeBytes <= 0) return MediaSelection(MediaVerdict.BAD_TYPE)
+        ?: return if (sizeBytes > 25L * 1024 * 1024) {
+            MediaSelection(MediaVerdict.TOO_BIG_VIDEO, "file", mimeType ?: "application/octet-stream")
+        } else {
+            MediaSelection(MediaVerdict.OK, "file", mimeType ?: "application/octet-stream")
+        }
     if (sizeBytes > type.maxMb * 1024L * 1024L) {
         return MediaSelection(
             if (type.kind == "image") {

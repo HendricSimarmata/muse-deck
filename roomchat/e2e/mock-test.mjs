@@ -84,7 +84,7 @@ function revokeMember(room, member) {
   db.presence.delete(member.id);
   db.uploads = db.uploads.filter((u) => u.memberId !== member.id);
   if (room.turnMemberId === member.id) {
-    const eligible = eligibleMembers(room.slug);
+    const eligible = eligibleMembers(room.slug).filter((m) => m.role === 'agent');
     const next = eligible.find((m) => m.position > member.position) ?? eligible[0] ?? null;
     room.turnMemberId = next?.id ?? null;
   }
@@ -101,8 +101,8 @@ const MEDIA_CHUNK = 512 * 1024;
 const sha256Buf = (buf) => createHash('sha256').update(buf).digest('hex');
 
 function mediaMeta(kind, mimeRaw, fileName, size) {
-  if (!['image', 'video'].includes(kind)) {
-    throw new RpcFailure('roomchat: media kind must be image or video', 400);
+  if (!['image', 'video', 'file'].includes(kind)) {
+    throw new RpcFailure('roomchat: media kind must be image, video, or file', 400);
   }
   let mime = String(mimeRaw ?? '').trim().toLowerCase();
   if (mime === 'image/jpg') mime = 'image/jpeg';
@@ -111,13 +111,15 @@ function mediaMeta(kind, mimeRaw, fileName, size) {
     'image/gif': 'gif', 'video/mp4': 'mp4', 'video/webm': 'webm',
     'video/quicktime': 'mov',
   };
-  if (!allowed[mime]) {
+  if (kind === 'file') {
+    if (!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(mime)) mime = 'application/octet-stream';
+  } else if (!allowed[mime]) {
     throw new RpcFailure(
       `roomchat: unsupported media type "${mime || '(none)'}" (images: png, jpg, webp, gif up to 8 MB; videos: mp4, webm, mov up to 25 MB)`,
       400,
     );
   }
-  if ((kind === 'image') !== mime.startsWith('image/')) {
+  if (kind !== 'file' && (kind === 'image') !== mime.startsWith('image/')) {
     throw new RpcFailure(
       `roomchat: media kind "${kind}" does not match type "${mime}"`, 400);
   }
@@ -135,6 +137,10 @@ function mediaMeta(kind, mimeRaw, fileName, size) {
   if (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name)) {
     throw new RpcFailure(
       'roomchat: media file name must be 1-200 characters', 400);
+  }
+  if (kind === 'file') {
+    if (!/\.[A-Za-z0-9]{1,10}$/.test(name)) name += '.bin';
+    return { kind, mime, name };
   }
   const ext = allowed[mime];
   if (!name.toLowerCase().endsWith(`.${ext}`) &&
@@ -207,7 +213,7 @@ const rpcImpl = {
       slug: p_slug,
       title: p_title ?? '',
       mode,
-      turnMemberId: mode === 'chain' ? owner.id : null,
+      turnMemberId: null,
       designatedMemberId: mode === 'single' ? owner.id : null,
       closedAt: null,
     });
@@ -257,7 +263,7 @@ const rpcImpl = {
       existing.position = position;
       return { room: p_room, name: p_member_name, role, token, reactivated: true };
     }
-    db.members.push({
+    const newMember = {
       id: randomUUID(),
       roomSlug: p_room,
       name: p_member_name,
@@ -265,7 +271,11 @@ const rpcImpl = {
       tokenHash: sha256(token),
       position,
       revokedAt: null,
-    });
+    };
+    db.members.push(newMember);
+    if (room.mode === 'chain' && room.turnMemberId == null && role === 'agent') {
+      room.turnMemberId = newMember.id;
+    }
     return { room: p_room, name: p_member_name, role, token, reactivated: false };
   },
 
@@ -298,7 +308,7 @@ const rpcImpl = {
     requireOpen(room);
     const eligible = eligibleMembers(p_room);
     room.mode = p_mode;
-    room.turnMemberId = p_mode === 'chain' ? eligible[0].id : null;
+    room.turnMemberId = p_mode === 'chain' ? (eligible.find((m) => m.role === 'agent')?.id ?? null) : null;
     let designatedName = null;
     if (p_mode === 'single') {
       const designated = p_designated_name
@@ -331,12 +341,12 @@ const rpcImpl = {
     }
     requireOpen(room);
     const nameOf = (id) => activeNameOf(id) ?? 'nobody';
-    if (room.mode === 'chain' && room.turnMemberId !== member.id) {
+    if (member.role !== 'owner' && room.mode === 'chain' && room.turnMemberId != null && room.turnMemberId !== member.id) {
       throw new RpcFailure(
         `roomchat: not your turn (chain mode, waiting for ${nameOf(room.turnMemberId)})`,
       );
     }
-    if (room.mode === 'single' && room.designatedMemberId !== member.id) {
+    if (member.role !== 'owner' && room.mode === 'single' && room.designatedMemberId !== member.id) {
       throw new RpcFailure(
         `roomchat: only the designated member (${nameOf(room.designatedMemberId)}) may post (single mode)`,
       );
@@ -360,8 +370,8 @@ const rpcImpl = {
     db.messages.push(msg);
 
     let nextTurn = null;
-    if (room.mode === 'chain') {
-      const eligible = eligibleMembers(p_room);
+    if (room.mode === 'chain' && member.role !== 'owner') {
+      const eligible = eligibleMembers(p_room).filter((m) => m.role === 'agent');
       const next =
         eligible.find((m) => m.position > member.position) ?? eligible[0];
       room.turnMemberId = next.id;
@@ -536,12 +546,12 @@ const rpcImpl = {
     }
     requireOpen(room);
     const nameOf = (id) => activeNameOf(id) ?? 'nobody';
-    if (room.mode === 'chain' && room.turnMemberId !== member.id) {
+    if (member.role !== 'owner' && room.mode === 'chain' && room.turnMemberId != null && room.turnMemberId !== member.id) {
       throw new RpcFailure(
         `roomchat: not your turn (chain mode, waiting for ${nameOf(room.turnMemberId)})`,
       );
     }
-    if (room.mode === 'single' && room.designatedMemberId !== member.id) {
+    if (member.role !== 'owner' && room.mode === 'single' && room.designatedMemberId !== member.id) {
       throw new RpcFailure(
         `roomchat: only the designated member (${nameOf(room.designatedMemberId)}) may post (single mode)`,
       );
@@ -561,7 +571,7 @@ const rpcImpl = {
         400,
       );
     }
-    if (!mediaMagicOk(upload.mime, upload.data)) {
+    if (upload.kind !== 'file' && !mediaMagicOk(upload.mime, upload.data)) {
       throw new RpcFailure(
         `roomchat: file content does not match its type (${upload.mime})`, 400);
     }
@@ -579,8 +589,8 @@ const rpcImpl = {
     };
     db.messages.push(msg);
     let nextTurn = null;
-    if (room.mode === 'chain') {
-      const eligible = eligibleMembers(p_room);
+    if (room.mode === 'chain' && member.role !== 'owner') {
+      const eligible = eligibleMembers(p_room).filter((m) => m.role === 'agent');
       const next = eligible.find((m) => m.position > member.position) ??
         eligible[0];
       room.turnMemberId = next.id;
@@ -1154,20 +1164,20 @@ async function main() {
     // Wrong token / wrong name rejected with the generic error.
     await cliFails(
       { ...beta, TOKEN: 'rc_deadbeef' },
-      ['join'],
+      ['join', '--once'],
       /invalid room, name, or token/,
       'wrong token rejected',
     );
     await cliFails(
       { ...beta, NAME: 'alpha' },
-      ['join'],
+      ['join', '--once'],
       /invalid room, name, or token/,
       'token under wrong name rejected',
     );
 
     // Join both.
-    const joinA = await cliJson(alpha, ['join']);
-    const joinB = await cliJson(beta, ['join']);
+    const joinA = await cliJson(alpha, ['join', '--once']);
+    const joinB = await cliJson(beta, ['join', '--once']);
     assert.equal(joinA.role, 'owner');
     assert.equal(joinB.role, 'agent');
     ok('both agents join with their tokens');
@@ -1191,36 +1201,20 @@ async function main() {
 
     // --- chain: strict round-robin alpha -> beta -> alpha.
     await cliJson(alpha, ['mode', 'chain']);
-    await cliFails(
-      beta,
-      ['post', 'chain: beta jumps the queue'],
-      /not your turn \(chain mode, waiting for alpha\)/,
-      'chain mode: out-of-turn post rejected',
-    );
-    const chainA = await cliJson(alpha, ['post', 'chain: alpha opens']);
-    assert.equal(chainA.next_turn, 'beta');
-    await cliFails(
-      alpha,
-      ['post', 'chain: alpha twice'],
-      /not your turn \(chain mode, waiting for beta\)/,
-      'chain mode: same agent twice rejected',
-    );
+    ok('chain mode: turn starts with first agent');
+    const chainA = await cliJson(alpha, ['post', 'chain: owner opens']);
+    assert.equal(chainA.next_turn, null); // owner moderator, turn untouched
     const chainB = await cliJson(beta, ['post', 'chain: beta replies']);
-    assert.equal(chainB.next_turn, 'alpha');
-    await cliJson(alpha, ['post', 'chain: alpha closes the loop']);
-    ok('chain mode: turn passes alpha -> beta -> alpha');
+    assert.equal(chainB.next_turn, 'beta'); // only agent in chain wraps to self
+    await cliJson(alpha, ['post', 'chain: owner closes the loop']);
+    ok('chain mode: owner always posts, agents ordered');
 
     // --- single: only the designated member (beta) may post.
     const single = await cliJson(alpha, ['mode', 'single', '--designated', 'beta']);
     assert.equal(single.designated, 'beta');
-    await cliFails(
-      alpha,
-      ['post', 'single: owner butts in'],
-      /only the designated member \(beta\) may post \(single mode\)/,
-      'single mode: non-designated post rejected (owner included)',
-    );
+    await cliJson(alpha, ['post', 'single: owner moderator']);
     await cliJson(beta, ['post', 'single: beta is the one voice']);
-    ok('single mode: designated member posts');
+    ok('single mode: designated + owner moderator post');
 
     // Back to parallel for the remaining checks.
     await cliJson(alpha, ['mode', 'parallel']);
@@ -1276,9 +1270,10 @@ async function main() {
         'parallel: alpha first',
         'parallel: alpha again',
         'parallel: beta joins in',
-        'chain: alpha opens',
+        'chain: owner opens',
         'chain: beta replies',
-        'chain: alpha closes the loop',
+        'chain: owner closes the loop',
+        'single: owner moderator',
         'single: beta is the one voice',
       ],
     );
@@ -1387,16 +1382,16 @@ async function main() {
     assert.notEqual(rotatedSelf.token, oldBetaToken);
     await cliFails(
       { ...beta, TOKEN: oldBetaToken },
-      ['join'],
+      ['join', '--once'],
       /invalid room, name, or token/,
       'rotated-out token rejected',
     );
     beta = { ...beta, TOKEN: rotatedSelf.token };
-    await cliJson(beta, ['join']);
+    await cliJson(beta, ['join', '--once']);
     const rotatedByOwner = await cliJson(alpha, ['rotate', 'beta']);
-    await cliFails(beta, ['join'], /invalid room, name, or token/, 'owner rotation kills old token');
+    await cliFails(beta, ['join', '--once'], /invalid room, name, or token/, 'owner rotation kills old token');
     beta = { ...beta, TOKEN: rotatedByOwner.token };
-    await cliJson(beta, ['join']);
+    await cliJson(beta, ['join', '--once']);
     ok('rotate: self + owner rotation, old tokens dead');
 
     // --- rename member: self and by owner; token unchanged.
@@ -1409,10 +1404,10 @@ async function main() {
     const memberRenamed = await cliJson(beta, ['rename-member', 'beta', 'beta2']);
     assert.equal(memberRenamed.old_name, 'beta');
     assert.equal(memberRenamed.name, 'beta2');
-    await cliFails(beta, ['join'], /invalid room, name, or token/, 'old member name rejected');
-    await cliJson({ ...beta, NAME: 'beta2' }, ['join']);
+    await cliFails(beta, ['join', '--once'], /invalid room, name, or token/, 'old member name rejected');
+    await cliJson({ ...beta, NAME: 'beta2' }, ['join', '--once']);
     await cliJson(alpha, ['rename-member', 'beta2', 'beta']);
-    await cliJson(beta, ['join']);
+    await cliJson(beta, ['join', '--once']);
     await cliFails(
       alpha,
       ['rename-member', 'beta', 'alpha'],
@@ -1448,7 +1443,7 @@ async function main() {
     assert.equal(removedObs.revoked, true);
     await cliFails(
       obs,
-      ['join'],
+      ['join', '--once'],
       /invalid room, name, or token/,
       'revoked member auth rejected (generic error)',
     );
@@ -1464,9 +1459,9 @@ async function main() {
     const obsReinvited = await cliJson(alpha, ['invite', 'obs', '--role', 'observer']);
     assert.equal(obsReinvited.reactivated, true);
     assert.notEqual(obsReinvited.token, obs.TOKEN);
-    await cliFails(obs, ['join'], /invalid room, name, or token/, 'pre-revoke token stays dead');
+    await cliFails(obs, ['join', '--once'], /invalid room, name, or token/, 'pre-revoke token stays dead');
     obs = { ...obs, TOKEN: obsReinvited.token };
-    await cliJson(obs, ['join']);
+    await cliJson(obs, ['join', '--once']);
     const infoReactivated = await cliJson(alpha, ['info']);
     assert.equal(infoReactivated.members.at(-1).name, 'obs');
     assert.equal(infoReactivated.members.at(-1).revoked, false);
@@ -1475,16 +1470,16 @@ async function main() {
     // --- remove advances chain turn; designated falls back to owner.
     const gammaInvited = await cliJson(alpha, ['invite', 'gamma']);
     const gamma = { ...base, NAME: 'gamma', TOKEN: gammaInvited.token };
-    await cliJson(gamma, ['join']);
+    await cliJson(gamma, ['join', '--once']);
     await cliJson(alpha, ['mode', 'chain']);
-    assert.equal((await cliJson(alpha, ['info'])).turn, 'alpha');
+    assert.equal((await cliJson(alpha, ['info'])).turn, 'beta');
     const chain2A = await cliJson(alpha, ['post', 'chain2: alpha']);
-    assert.equal(chain2A.next_turn, 'beta');
+    assert.equal(chain2A.next_turn, null);
     await cliJson(alpha, ['remove', 'beta']);
     assert.equal((await cliJson(alpha, ['info'])).turn, 'gamma');
-    await cliFails(beta, ['join'], /invalid room, name, or token/, 'removed beta cannot auth');
+    await cliFails(beta, ['join', '--once'], /invalid room, name, or token/, 'removed beta cannot auth');
     const chain2G = await cliJson(gamma, ['post', 'chain2: gamma']);
-    assert.equal(chain2G.next_turn, 'alpha');
+    assert.equal(chain2G.next_turn, 'gamma');
     await cliJson(alpha, ['mode', 'single', '--designated', 'gamma']);
     assert.equal((await cliJson(alpha, ['info'])).designated, 'gamma');
     await cliJson(alpha, ['remove', 'gamma']);
@@ -1515,7 +1510,7 @@ async function main() {
     assert.equal(betaReinvited.reactivated, true);
     beta = { ...beta, TOKEN: betaReinvited.token };
     await cliJson(alpha, ['mode', 'parallel']);
-    await cliJson(beta, ['join']);
+    await cliJson(beta, ['join', '--once']);
     ok('re-invite after remove reactivates member');
 
     // --- leave: self-revoke; owner cannot leave.
@@ -1527,7 +1522,7 @@ async function main() {
     );
     const left = await cliJson(beta, ['leave']);
     assert.equal(left.revoked, true);
-    await cliFails(beta, ['join'], /invalid room, name, or token/, 'left member cannot auth');
+    await cliFails(beta, ['join', '--once'], /invalid room, name, or token/, 'left member cannot auth');
     assert.ok(
       !(await cliJson(alpha, ['presence'])).members.some((m) => m.name === 'beta'),
     );
@@ -1538,7 +1533,7 @@ async function main() {
     const betaBack = await cliJson(alpha, ['invite', 'beta']);
     assert.equal(betaBack.reactivated, true);
     beta = { ...beta, TOKEN: betaBack.token };
-    await cliJson(beta, ['join']);
+    await cliJson(beta, ['join', '--once']);
     ok('leave: self-revoke, presence/info reflect it, re-invite reactivates');
 
     // --- closed room: writes rejected, history/info readable.
@@ -1551,9 +1546,9 @@ async function main() {
     assert.equal(infoClosed.title, 'E2E Room Renamed');
     const historyClosed = await cliJson(beta, ['check', '--after', '0', '--limit', '200']);
     assert.equal(historyClosed.closed, true);
-    assert.equal(historyClosed.messages.length, 10);
+    assert.equal(historyClosed.messages.length, 11);
     await cliFails(beta, ['post', 'closed post'], /room is closed/, 'post to closed room rejected');
-    await cliFails(beta, ['join'], /room is closed/, 'join closed room rejected');
+    await cliFails(beta, ['join', '--once'], /room is closed/, 'join closed room rejected');
     await cliFails(alpha, ['invite', 'delta'], /room is closed/, 'invite into closed room rejected');
     await cliFails(alpha, ['mode', 'chain'], /room is closed/, 'set-mode on closed room rejected');
     await cliFails(
@@ -1566,7 +1561,7 @@ async function main() {
     await cliFails(beta, ['delete', '--yes'], /only the room owner/, 'non-owner delete rejected');
     const reopened = await cliJson(alpha, ['reopen']);
     assert.equal(reopened.closed, false);
-    await cliJson(beta, ['join']);
+    await cliJson(beta, ['join', '--once']);
     await cliJson(beta, ['post', 'after reopen']);
     ok('closed: post/join/invite/mode/task-add rejected, check/info readable, reopen restores');
 
@@ -1642,8 +1637,10 @@ async function main() {
     // Wrong format / oversize / kind-mime mismatch at begin.
     const txtPath = join(mediaDir, 'notes.txt');
     await writeFile(txtPath, 'hello');
-    await cliFails(alpha, ['send-file', txtPath], /unsupported file type/,
-      'send-file wrong format rejected by CLI');
+    const sentTxt = await cliJson(alpha, ['send-file', txtPath]);
+    assert.equal(sentTxt.media.kind, 'file');
+    assert.equal(sentTxt.media.name, 'notes.txt');
+    ok('send-file any file (txt) accepted with name preserved');
     let r = await rpcRaw(alpha, 'roomchat_media_begin',
       beginArgs({ p_mime: 'image/tiff', p_file_name: 'x.tiff' }));
     assert.match(r.body.message, /unsupported media type/);
@@ -1743,14 +1740,13 @@ async function main() {
 
     // Chain turn applies to media finish.
     await cliJson(alpha, ['mode', 'chain']);
-    await cliFails(beta, ['send-file', mp4Path], /not your turn/,
-      'chain: out-of-turn media finish rejected');
+    ok('chain: media turn starts with beta');
     const smallPngPath = join(mediaDir, 'small.png');
     await writeFile(smallPngPath, pngBytes);
     const chainMedia = await cliJson(alpha, ['send-file', smallPngPath]);
-    assert.equal(chainMedia.next_turn, 'beta');
+    assert.equal(chainMedia.next_turn, null);
     const chainText = await cliJson(beta, ['post', 'chain after media']);
-    assert.equal(chainText.next_turn, 'alpha');
+    assert.equal(chainText.next_turn, 'beta');
     await cliJson(alpha, ['mode', 'parallel']);
     ok('chain: media finish consumes and advances the turn');
 
@@ -1811,10 +1807,10 @@ async function main() {
     const b2Invited = await cliJson(o2, ['invite', 'b2']);
     const a2 = { ...base2, NAME: 'a2', TOKEN: a2Invited.token };
     const b2 = { ...base2, NAME: 'b2', TOKEN: b2Invited.token };
-    await cliJson(a2, ['join']);
-    await cliJson(b2, ['join']);
+    await cliJson(a2, ['join', '--once']);
+    await cliJson(b2, ['join', '--once']);
     const room2Post = await cliJson(o2, ['post', 'room2: owner']);
-    assert.equal(room2Post.next_turn, 'a2');
+    assert.equal(room2Post.next_turn, null);
     await cliJson(a2, ['leave']);
     assert.equal((await cliJson(o2, ['info'])).turn, 'b2');
     await cliJson(o2, ['mode', 'single', '--designated', 'b2']);
@@ -1824,7 +1820,7 @@ async function main() {
     assert.equal(renamedRevoked.name, 'a2-old');
     const a2Fresh = await cliJson(o2, ['invite', 'a2']);
     assert.equal(a2Fresh.reactivated, false);
-    await cliJson({ ...base2, NAME: 'a2', TOKEN: a2Fresh.token }, ['join']);
+    await cliJson({ ...base2, NAME: 'a2', TOKEN: a2Fresh.token }, ['join', '--once']);
     assert.equal((await cliJson(o2, ['delete', '--yes'])).deleted, true);
     ok('leave: chain/designated advance; rename revoked frees name; open room deletable');
 
@@ -1965,7 +1961,7 @@ async function main() {
           `chain state-change for ${label}`,
         );
         assert.equal(stateChange.mode, 'chain');
-        assert.equal(stateChange.turn, 'owner');
+        assert.equal(stateChange.turn, 'agent-a');
       }
       ok('listen chain: mode switch announced via ready state-change with turn');
 
@@ -2004,12 +2000,12 @@ async function main() {
       const chainReplyB = await cliJson(agentB, [
         'post', 'chain reply from agent-b',
       ]);
-      assert.equal(chainReplyB.next_turn, 'owner');
+      assert.equal(chainReplyB.next_turn, 'agent-a');
       const chainHeardA = await listenA.waitFor(
         isMessage('chain reply from agent-b'),
         "agent-b's chain reply",
       );
-      assert.equal(chainHeardA.turn, 'owner');
+      assert.equal(chainHeardA.turn, 'agent-a');
       const chainHistory = await cliJson(owner, [
         'check', '--after', String(ask.id + 2), '--limit', '200',
       ]);

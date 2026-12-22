@@ -33,6 +33,7 @@ interface Account {
 
 interface AutoApproveConfig {
   enabled: boolean;
+  smart?: boolean;
   warned: boolean;
   trustedSites: string[];
   trustedCategories: string[];
@@ -4055,6 +4056,7 @@ function renderAccountSheet() {
       ${detailRow(t("autoApprove"), approve.enabled ? t("autoApproveOn") : t("autoApproveOff"))}
       <p class="note sheet-approve-note">${escapeHtml(t("autoApproveNote"))}</p>
       ${actionRow("auto-approve", approve.enabled ? t("autoApproveTurnOff") : t("autoApproveTurnOn"), approve.enabled ? "" : "sheet-action-primary")}
+      ${approve.enabled ? `<p class="note sheet-approve-note">${escapeHtml(t("autoApproveSmartNote"))}</p>${actionRow("auto-approve-smart", approve.smart ? t("autoApproveSmartOff") : t("autoApproveSmartOn"))}` : ""}
       ${trustGroupHtml("site", t("trustedSites"), approve.trustedSites)}
       ${trustGroupHtml("category", t("trustedCategories"), approve.trustedCategories)}
       ${trustGroupHtml("chat", t("trustedChats"), approve.trustedChats)}
@@ -4093,6 +4095,32 @@ function renderAccountSheet() {
   on("auto-approve", () => {
     const target = fresh();
     void setAutoApprove(target, !autoApproveOf(target).enabled);
+  });
+  on("auto-approve-smart", () => {
+    const target = fresh();
+    const cfg = autoApproveOf(target);
+    if (!cfg.smart) {
+      closeAccountSheet();
+      showModal({
+        title: t("autoApproveSmartTitle", { name: target.name }),
+        bodyHtml: t("autoApproveSmartBody").split("\n\n")
+          .map((para) => `<p>${escapeHtml(para)}</p>`).join(""),
+        okLabel: t("autoApproveSmartConfirm"),
+        cancelLabel: t("cancel"),
+        onOk: async () => {
+          await invoke("set_auto_approve", {
+            accountId: target.id, enabled: true,
+            acknowledgeWarning: false, smart: true,
+          });
+          toast(t("autoApproveSmartEnabled", { name: target.name }));
+        },
+      });
+      return;
+    }
+    void invoke("set_auto_approve", {
+      accountId: target.id, enabled: true,
+      acknowledgeWarning: false, smart: false,
+    }).then(() => toast(t("autoApproveSmartDisabled", { name: target.name })));
   });
   on("auto-approve-log-clear", () => {
     closeAccountSheet();

@@ -79,9 +79,9 @@ try:
     joined = json.loads(rpc("roomchat_join", dict(p_room="room-test1234", p_token=alpha, p_name="Alpha")))
     ok("join returns mode", joined["mode"] == "chain")
 
-    # Chain: owner first, Alpha blocked, owner posts, Alpha posts
-    err = rpc_fail("roomchat_post", dict(p_room="room-test1234", p_name="Alpha", p_token=alpha, p_body="duluan", p_reply_to=None, p_client_id="c0"))
-    ok("chain blocks out-of-turn", "not your turn" in err)
+    # Chain orders agents; owner moderator always posts (live bug fix)
+    m0 = json.loads(rpc("roomchat_post", dict(p_room="room-test1234", p_name="Alpha", p_token=alpha, p_body="duluan", p_reply_to=None, p_client_id="c0")))
+    ok("chain first agent may start", m0["id"] > 0)
     m1 = json.loads(rpc("roomchat_post", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_body="mulai", p_reply_to=None, p_client_id="c1")))
     dup = json.loads(rpc("roomchat_post", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_body="mulai", p_reply_to=None, p_client_id="c1")))
     ok("dedupe retry", dup.get("duplicate") is True and dup["id"] == m1["id"])
@@ -95,8 +95,8 @@ try:
 
     # Mode switch + single designated
     json.loads(rpc("roomchat_set_mode", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_mode="single", p_designated_name="Alpha")))
-    err = rpc_fail("roomchat_post", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_body="x", p_reply_to=None, p_client_id="c3"))
-    ok("single blocks non-designated", "only the designated" in err)
+    mx = json.loads(rpc("roomchat_post", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_body="x", p_reply_to=None, p_client_id="c3")))
+    ok("single owner moderator bypass", mx["id"] > 0)
     json.loads(rpc("roomchat_set_mode", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_mode="parallel", p_designated_name=None)))
 
     # Tasks + presence + heartbeat
@@ -128,7 +128,7 @@ try:
        and info["name"] == "Dre" and info["role"] == "owner"
        and [m["name"] for m in info["members"]] == ["Dre", "Alpha"]
        and all(m["revoked"] is False for m in info["members"])
-       and info["last_message_id"] == m2["id"], str(info))
+       and info["last_message_id"] >= m2["id"], str(info))
     err = rpc_fail("roomchat_rename_room", dict(p_room="room-test1234", p_name="Alpha", p_token=alpha, p_title="Nope"))
     ok("non-owner rename rejected", "only the room owner" in err)
     renamed = J("roomchat_rename_room", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_title="Renamed Room"))
@@ -192,14 +192,14 @@ try:
     J("roomchat_join", dict(p_room="room-test1234", p_name="Beta", p_token=beta))
     J("roomchat_set_mode", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_mode="chain", p_designated_name=None))
     p = J("roomchat_post", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_body="chain2 dre", p_reply_to=None, p_client_id="c10"))
-    ok("chain2 turn to Alpha", p["next_turn"] == "Alpha", str(p))
+    ok("owner post does not consume chain turn", p.get("next_turn") is None, str(p))
     J("roomchat_remove_member", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_member_name="Alpha"))
     info = J("roomchat_room_info", dict(p_room="room-test1234", p_name="Dre", p_token=owner))
     ok("remove advances chain turn past revoked", info["turn"] == "Beta", str(info["turn"]))
     err = rpc_fail("roomchat_join", dict(p_room="room-test1234", p_name="Alpha", p_token=alpha))
     ok("revoked member auth rejected (generic)", "invalid room, name, or token" in err)
     p = J("roomchat_post", dict(p_room="room-test1234", p_name="Beta", p_token=beta, p_body="chain2 beta", p_reply_to=None, p_client_id="c11"))
-    ok("chain wraps to owner skipping revoked/observer", p["next_turn"] == "Dre", str(p))
+    ok("chain wraps among agents only", p["next_turn"] == "Beta", str(p))
     J("roomchat_set_mode", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_mode="single", p_designated_name="Beta"))
     J("roomchat_remove_member", dict(p_room="room-test1234", p_name="Dre", p_token=owner, p_member_name="Beta"))
     info = J("roomchat_room_info", dict(p_room="room-test1234", p_name="Dre", p_token=owner))
@@ -254,7 +254,7 @@ try:
     info = J("roomchat_room_info", dict(p_room="room-test1234", p_name="Alpha", p_token=alpha))
     ok("info readable when closed", info["closed"] is True and info["title"] == "Renamed Room")
     chk = J("roomchat_check", dict(p_room="room-test1234", p_name="Alpha", p_token=alpha, p_after_id=0, p_limit=200))
-    ok("history readable when closed", chk["closed"] is True and len(chk["messages"]) == 4, str(chk["messages"]))
+    ok("history readable when closed", chk["closed"] is True and len(chk["messages"]) == 6, str(chk["messages"]))
     err = rpc_fail("roomchat_post", dict(p_room="room-test1234", p_name="Alpha", p_token=alpha, p_body="closed", p_reply_to=None, p_client_id="c20"))
     ok("post closed rejected", "room is closed" in err)
     # Idempotent retry of a pre-close post returns the original, no new post.
@@ -470,16 +470,16 @@ try:
         p_mime="image/png", p_file_name="a.png", p_size=len(png_bytes),
         p_sha256=sha_of(png_bytes), p_caption="", p_client_id="chain-alpha"))
     chunk_of(alpha_begin["upload_id"], 0, png_bytes, name="Alpha", token=alpha)
-    err = finish_fail(alpha_begin["upload_id"], name="Alpha", token=alpha)
-    ok("chain out-of-turn media finish rejected", "not your turn" in err)
+    alpha_done = finish_of(alpha_begin["upload_id"], name="Alpha", token=alpha)
+    ok("chain agent media finish ok", alpha_done["next_turn"] == "Alpha", str(alpha_done))
     chain_media = media_send("Dre", owner, png_bytes, "image", "image/png",
                              "small.png", client="chain-dre")
-    ok("chain media finish advances turn", chain_media["next_turn"] == "Alpha",
+    ok("owner media does not consume turn", chain_media.get("next_turn") is None,
        str(chain_media))
     p = J("roomchat_post", dict(p_room="room-test1234", p_name="Alpha",
           p_token=alpha, p_body="chain after media", p_reply_to=None,
           p_client_id="c22"))
-    ok("chain text after media", p["next_turn"] == "Dre", str(p))
+    ok("chain text after media", p["next_turn"] == "Alpha", str(p))
     J("roomchat_set_mode", dict(p_room="room-test1234", p_name="Dre",
                                 p_token=owner, p_mode="parallel",
                                 p_designated_name=None))
@@ -519,7 +519,7 @@ try:
     a2 = J("roomchat_add_member", dict(p_room="room-leave", p_name="O2", p_token=o2, p_member_name="A2", p_role="agent"))["token"]
     b2 = J("roomchat_add_member", dict(p_room="room-leave", p_name="O2", p_token=o2, p_member_name="B2", p_role="agent"))["token"]
     p = J("roomchat_post", dict(p_room="room-leave", p_name="O2", p_token=o2, p_body="owner first", p_reply_to=None, p_client_id="r1"))
-    ok("room2 turn to A2", p["next_turn"] == "A2")
+    ok("room2 owner post keeps turn", p.get("next_turn") is None)
     J("roomchat_leave", dict(p_room="room-leave", p_name="A2", p_token=a2))
     info = J("roomchat_room_info", dict(p_room="room-leave", p_name="O2", p_token=o2))
     ok("leave advances chain turn", info["turn"] == "B2", str(info["turn"]))

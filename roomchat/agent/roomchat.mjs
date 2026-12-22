@@ -117,7 +117,7 @@ function parseArgs(argv) {
       const eq = arg.indexOf('=');
       if (eq > 2) {
         flags[arg.slice(2, eq)] = arg.slice(eq + 1);
-      } else if (arg === '--json' || arg === '--yes' || arg === '--clear-assignee' || arg === '--force') {
+      } else if (arg === '--json' || arg === '--yes' || arg === '--clear-assignee' || arg === '--force' || arg === '--once') {
         flags[arg.slice(2)] = true;
       } else if (arg === '--help' || arg === '-h') {
         positional.push('help');
@@ -252,13 +252,8 @@ const MEDIA_TYPES = {
 };
 
 async function sendFile(cfg, flags, path) {
-  const type = MEDIA_TYPES[extname(path).toLowerCase()];
-  if (!type) {
-    throw new UsageError(
-      `unsupported file type "${extname(path) || '(no extension)'}" — ` +
-        'images: png/jpg/webp/gif (max 8 MB), videos: mp4/webm/mov (max 25 MB)',
-    );
-  }
+  const type = MEDIA_TYPES[extname(path).toLowerCase()]
+    ?? ['file', 'application/octet-stream', 25];
   const [kind, mime, maxMb] = type;
   let info;
   try {
@@ -701,6 +696,13 @@ async function main(argv) {
 
     case 'join': {
       const cfg = config(flags);
+      if (!flags.once) {
+        // Joining must mean listening: a join-only agent hears
+        // nothing and decays to offline in 90s (live beta bug).
+        // --once keeps the old probe behaviour for scripts.
+        await runWatch(cfg, flags, { listenMode: true });
+        return;
+      }
       const data = await rpc(cfg, 'roomchat_join', authArgs(cfg));
       const extra =
         data.mode === 'chain'

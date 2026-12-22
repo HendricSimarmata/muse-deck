@@ -3982,8 +3982,8 @@ class MainActivity : AppCompatActivity() {
             content.addView(
                 fullButton(
                     s(
-                        "📎 Lampirkan gambar/video",
-                        "📎 Attach image/video"
+                        "📎 Lampirkan file",
+                        "📎 Attach file"
                     )
                 ) {
                     roomMediaLauncher.launch(
@@ -5169,8 +5169,8 @@ class MainActivity : AppCompatActivity() {
             if (pending == null) {
                 setStatus(
                     s(
-                        "Pilih gambar/video dulu lewat tombol Lampirkan.",
-                        "Pick an image/video first with the Attach button."
+                        "Pilih file dulu lewat tombol Lampirkan.",
+                        "Pick a file first with the Attach button."
                     ),
                     error = true
                 )
@@ -12952,7 +12952,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     account.autoApprove = account.autoApprove
-                        .copy(enabled = checked)
+                        .copy(enabled = checked, smart = if (checked) account.autoApprove.smart else false)
                     saveAccounts()
                     if (!checked) forgetAutoApprove(account.id)
                     pushAutoApproveConfig(account)
@@ -12981,6 +12981,36 @@ class MainActivity : AppCompatActivity() {
             }
         }
         container.addView(switch)
+        // Smart mode DWYOR: low-risk auto, destructive/money gate.
+        container.addView(label(s(
+            "Mode smart (DWYOR): kartu risiko rendah (buka " +
+                "situs, unduh) auto-approve. Kartu destruktif " +
+                "dan uang selalu menunggumu; kirim/posting/" +
+                "unggah tetap butuh kepercayaan.",
+            "Smart mode (DWYOR): low-risk cards (open site, " +
+                "download) auto-approve. Destructive and money " +
+                "cards always wait; send/post/upload need trust."
+        ), 14f, color = inkSecondary))
+        container.addView(SwitchCompat(this).apply {
+            setText(s("Mode smart (DWYOR)", "Smart mode (DWYOR)"))
+            isChecked = config.smart
+            isEnabled = config.enabled
+            setPadding(0, dp(8), 0, dp(4))
+            setOnCheckedChangeListener { _, checked ->
+                account.autoApprove = account.autoApprove.copy(
+                    smart = checked && account.autoApprove.enabled
+                )
+                saveAccounts()
+                toast(if (checked) s(
+                    "Mode smart nyala untuk ${account.name} (DWYOR).",
+                    "Smart mode on for ${account.name} (DWYOR)."
+                ) else s(
+                    "Mode smart mati untuk ${account.name}.",
+                    "Smart mode off for ${account.name}."
+                ))
+                if (checked) reevaluatePendingAutoApprove(account)
+            }
+        })
         fun trustSection(
             title: String,
             kind: String,

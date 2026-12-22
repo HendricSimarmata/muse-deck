@@ -92,6 +92,8 @@ val AUTO_APPROVE_CHECKOUT_KEYWORDS = listOf(
 
 data class AutoApproveConfig(
     val enabled: Boolean = false,
+    /** Smart opt-in: low-risk auto, destructive/money gate. DWYOR. */
+    val smart: Boolean = false,
     val warned: Boolean = false,
     val trustedSites: List<String> = emptyList(),
     val trustedCategories: List<String> = emptyList(),
@@ -100,6 +102,7 @@ data class AutoApproveConfig(
     /** Perbaiki config termuat: entri valid saja, dedupe, cap. */
     fun sanitized(forceOff: Boolean = false): AutoApproveConfig = copy(
         enabled = if (forceOff) false else enabled,
+        smart = if (forceOff) false else smart,
         warned = if (forceOff) false else warned,
         trustedSites = sanitizeTrustList(trustedSites) {
             sanitizeTrustSite(it)
@@ -302,8 +305,21 @@ private fun containsWord(lower: String, needle: String): Boolean {
     }
 }
 
+private val DESTRUCTIVE_WORDS = listOf(
+    "delete", "erase", "remove permanently", "destroy", "format",
+    "uninstall", "revoke", "wipe", "drop table", "terminate",
+    "password", "credential", "secret key", "api key",
+    "hapus permanen", "menghapus", "hapus semua", "cabut akses",
+    "kata sandi", "kredensial", "kunci rahasia"
+)
+
+fun isDestructiveText(text: String): Boolean {
+    val lower = text.lowercase()
+    return DESTRUCTIVE_WORDS.any { containsWord(lower, it) }
+}
+
 enum class AutoApproveMatchedBy(val wire: String) {
-    SITE("site"), CATEGORY("category"), CHAT("chat")
+    SITE("site"), CATEGORY("category"), CHAT("chat"), SMART("smart")
 }
 
 sealed interface AutoApproveDecision {
@@ -325,8 +341,8 @@ fun autoApproveDecide(
     chatPath: String
 ): AutoApproveDecision {
     if (!config.enabled || !gatesOpen) return AutoApproveDecision.Ignore
-    if (card.isCheckout()) {
-        return AutoApproveDecision.Pending(checkout = true)
+    if (card.isCheckout() || isDestructiveText(card.summary)) {
+        return AutoApproveDecision.Pending(checkout = card.isCheckout())
     }
     if (card.site.isNotEmpty() && card.site in config.trustedSites) {
         return AutoApproveDecision.Click(AutoApproveMatchedBy.SITE)
@@ -337,6 +353,9 @@ fun autoApproveDecide(
     }
     if (chatPath.isNotEmpty() && chatPath in config.trustedChats) {
         return AutoApproveDecision.Click(AutoApproveMatchedBy.CHAT)
+    }
+    if (config.smart && category in listOf("open-site", "download")) {
+        return AutoApproveDecision.Click(AutoApproveMatchedBy.SMART)
     }
     return AutoApproveDecision.Pending(checkout = false)
 }

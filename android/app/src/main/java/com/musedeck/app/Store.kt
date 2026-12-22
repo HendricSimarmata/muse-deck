@@ -91,6 +91,9 @@ class Store(context: Context) {
                             warned = o.optBoolean(
                                 "autoApproveWarned", false
                             ),
+                            smart = o.optBoolean(
+                                "autoApproveSmart", false
+                            ),
                             trustedSites = jsonStringList(
                                 o.optJSONArray("trustedSites")
                             ),
@@ -126,6 +129,7 @@ class Store(context: Context) {
                     .put("pinned", a.pinned)
                     .put("autoApproveEnabled", a.autoApprove.enabled)
                     .put("autoApproveWarned", a.autoApprove.warned)
+                    .put("autoApproveSmart", a.autoApprove.smart)
                     .put(
                         "trustedSites",
                         JSONArray(a.autoApprove.trustedSites)

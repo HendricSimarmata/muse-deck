@@ -4647,6 +4647,7 @@ async fn set_auto_approve(
     account_id: String,
     enabled: bool,
     acknowledge_warning: bool,
+    smart: Option<bool>,
 ) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
         return Err("Muse Deck is locked.".to_string());
@@ -4664,6 +4665,12 @@ async fn set_auto_approve(
             account.auto_approve.warned = true;
         }
         account.auto_approve.enabled = enabled;
+        if let Some(smart) = smart {
+            account.auto_approve.smart = smart && enabled;
+        }
+        if !enabled {
+            account.auto_approve.smart = false;
+        }
         store.save_state()?;
     }
     if !enabled {
