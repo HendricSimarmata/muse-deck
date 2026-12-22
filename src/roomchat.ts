@@ -1399,17 +1399,18 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       }
       box.appendChild(row);
       lastMessageId = Math.max(lastMessageId, m.id);
-      recentMsgs.push(m);
-      if (recentMsgs.length > 50) recentMsgs.splice(0, recentMsgs.length - 50);
+      const recent = recentByRoom.get(entryKey(entry)) || [];
+      recent.push(m);
+      if (recent.length > 50) recent.splice(0, recent.length - 50);
+      recentByRoom.set(entryKey(entry), recent);
       const bcfg = bridgeCfg(entry);
       if (bcfg.on && m.id > bcfg.cursor && m.body) {
         const bridgedNames = getAccounts()
           .filter((a) => bcfg.accountIds.includes(a.id))
           .map((a) => bridgeMemberName(a.name));
         if (shouldBridgeTrigger(m.from, bridgedNames)) {
-          bridgeQueue.push(m);
-          saveBridge(entry, { ...bcfg, cursor: m.id });
-          void drainBridge(entry);
+          bridgeQueue.push({ entry, message: m });
+          void drainBridge();
         }
       }
     }
@@ -1428,7 +1429,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   async function poll(force = false) {
     const entry = active();
     if (pollBusy || !store.url || !store.anon || !entry) return;
-    if (!force && $("panel-room").classList.contains("hidden")) return;
+    if (!force && !bridgeCfg(entry).on && $("panel-room").classList.contains("hidden")) return;
     pollBusy = true;
     const stillActive = () => active() === entry;
     try {
@@ -1679,8 +1680,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     catch { return {}; }
   };
   let bridgeBusy = false;
-  const bridgeQueue: RoomMessage[] = [];
-  const recentMsgs: RoomMessage[] = [];
+  const bridgeQueue: Array<{ entry: RoomEntry; message: RoomMessage }> = [];
+  const recentByRoom = new Map<string, RoomMessage[]>();
+  const recentMsgs = (entry: RoomEntry) => recentByRoom.get(entryKey(entry)) || [];
   const bridgeCfg = (entry: RoomEntry): BridgeCfg =>
     loadBridge()[entryKey(entry)] || { on: false, accountIds: [], cursor: 0 };
   const saveBridge = (entry: RoomEntry, cfg: BridgeCfg) => {
@@ -1693,7 +1695,11 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     try { return new URL(link).searchParams.get("token") || ""; } catch { return ""; }
   };
   async function ensureBridgeMember(entry: RoomEntry, accountName: string): Promise<{ name: string; token: string }> {
-    const name = bridgeMemberName(accountName);
+    let name = bridgeMemberName(accountName);
+    const clash = members.find((m) => m.name === name && !m.revoked);
+    if (name === entry.name || (clash && clash.role !== "agent")) {
+      name = `${name}-bridge`.slice(0, 64);
+    }
     const existing = members.find((m) => m.name === name && !m.revoked);
     if (existing) {
       const stored = tokenFromLink(entry.links[name]);
@@ -1715,7 +1721,16 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   async function runBridge(entry: RoomEntry, message: RoomMessage) {
     const cfg = bridgeCfg(entry);
     if (!cfg.on) return;
-    const accounts = getAccounts().filter((a) => cfg.accountIds.includes(a.id));
+    let accounts = getAccounts().filter((a) => cfg.accountIds.includes(a.id));
+    const memberOrder = (a: { name: string }) => {
+      const i = members.findIndex((m) => m.name === bridgeMemberName(a.name));
+      return i < 0 ? 999 : i;
+    };
+    accounts = [...accounts].sort((x, y) => memberOrder(x) - memberOrder(y));
+    const designated = info?.designated;
+    if (entry.mode === "single" && designated) {
+      accounts = accounts.filter((a) => bridgeMemberName(a.name) === designated);
+    }
     const ask = async (a: { id: string; name: string; sleeping: boolean }) => {
       const member = await ensureBridgeMember(entry, a.name);
       await rpc(store, "roomchat_heartbeat", {
@@ -1724,12 +1739,15 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       }).catch(() => {});
       bridgeStatus(t("roomBridgeAsking", { name: member.name }));
       const prompt = bridgePrompt(displayTitle(entry), member.name,
-        recentMsgs.filter((m) => m.id < message.id), message);
+        recentMsgs(entry).filter((m) => m.id <= message.id), message);
       const reply = await invoke<string>("bridge_ask", { accountId: a.id, prompt });
       await rpc(store, "roomchat_post", {
         p_room: entry.room, p_name: member.name, p_token: member.token,
         p_body: reply.slice(0, 8000), p_reply_to: null, p_client_id: rand(8),
       });
+      const recent = recentByRoom.get(entryKey(entry)) || [];
+      recent.push({ id: message.id, from: member.name, body: reply.slice(0, 8000) });
+      recentByRoom.set(entryKey(entry), recent);
     };
     if (entry.mode === "parallel") {
       await Promise.all(accounts.map(async (a) => {
@@ -1742,16 +1760,18 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         catch (e) { announce(t("roomBridgeFailed", { name: a.name, error: friendly(e) })); }
       }
     }
+    const doneCfg = bridgeCfg(entry);
+    if (doneCfg.on) saveBridge(entry, { ...doneCfg, cursor: Math.max(doneCfg.cursor, message.id) });
     bridgeStatus(t("roomBridgeOn", { names: accounts.map((a) => a.name).join(", ") }));
     void poll(true);
   }
-  async function drainBridge(entry: RoomEntry) {
+  async function drainBridge() {
     if (bridgeBusy) return;
     bridgeBusy = true;
     try {
       while (bridgeQueue.length) {
-        const msg = bridgeQueue.shift()!;
-        await runBridge(entry, msg);
+        const item = bridgeQueue.shift()!;
+        await runBridge(item.entry, item.message);
       }
     } finally { bridgeBusy = false; }
   }
@@ -1790,6 +1810,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         await ensureBridgeMember(entry, a.name);
       }
     } catch (e) { noteActionError(e); return; }
+    await poll(true);
     saveBridge(entry, { on: true, accountIds: picked, cursor: lastMessageId });
     const names = getAccounts().filter((x) => picked.includes(x.id)).map((x) => x.name).join(", ");
     bridgeStatus(t("roomBridgeOn", { names }));

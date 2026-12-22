@@ -60,8 +60,9 @@ pub fn ask_script(prompt: &str, nonce: &str) -> String {
       // itself renders as a user bubble; take what follows its
       // last occurrence, falling back to the baseline diff.
       let reply = "";
-      const at = now.lastIndexOf(prompt.slice(0, 80));
-      if (at >= 0) reply = now.slice(at + prompt.slice(0, 80).length);
+      const tail = prompt.slice(-80);
+      const at = now.lastIndexOf(tail);
+      if (at >= 0) reply = now.slice(at + tail.length);
       else if (now.length > baseline.length) reply = now.slice(baseline.length);
       reply = reply.replace(/^[\s\S]{{0,200}}?(?=\S)/, (m) => m.includes('\n') ? '' : m).trim();
       if (reply && reply !== last) {{
