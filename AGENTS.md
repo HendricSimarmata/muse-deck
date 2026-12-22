@@ -132,16 +132,28 @@ updating must never be forced through onboarding.
   presence states in sync (tests/roomchat-presence.test.mjs,
   tests/roomchat-wait.test.mjs).
 - In-app room bridge (`src-tauri/src/bridge.rs`, room page
-  "Agents from my accounts"): the app drives chosen accounts
-  itself — new room message -> inject into that account's chat
-  (`bridge_ask`, same gates as broadcast: awake, route proven,
-  unlocked) -> capture the stable reply text -> post as its
-  auto-created member. No invite link for accounts in the app;
-  links stay the fallback for external agents. Bridged replies
-  never retrigger (loop guard), parallel asks at once, chain/
-  single asks in order. Capture is heuristic DOM diff — label
-  it honestly, never claim a reply API. Android has no bridge
-  yet (desktop first).
+  "Who joins this room?"): ONE main flow — tick an account and
+  it joins right away, untick and it leaves, any time, even
+  while the bridge is on (live bug: after Start only Stop
+  existed, so a second account could never be added). The app
+  drives seated accounts itself — new room message -> inject
+  into that account's chat (`bridge_ask`, same gates as
+  broadcast: awake, route proven, unlocked) -> capture the
+  stable reply text -> post as its auto-created member.
+  Seated accounts heartbeat `ready` continuously and render
+  ● ready (bridge) locally; heartbeat only while asking made
+  them decay to offline (live bug). @mention asks only the
+  named seats (@all = everyone); an agent message triggers
+  other seats only via explicit @mention, capped at 10 agent
+  posts per human message; a PASS reply posts nothing.
+  Invite-by-link (add member, join, copy/rotate rows) lives
+  in Advanced disclosures on desktop and Android — never in
+  the main flow, and creating a room must not pop it open.
+  Closed `<details>` contents need the explicit CSS hide rule
+  (author display rules resurrect them in some webviews).
+  Capture is heuristic DOM diff — label it honestly, never
+  claim a reply API. Android has no bridge yet (desktop
+  first); its room page keeps invite tools advanced-only.
 - Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
   decisions, prompt on first use (Allow once memory-only, Always/Block
   stored + revocable), only `muse.ai` hosts may prompt. Granting the

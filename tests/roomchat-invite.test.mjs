@@ -122,7 +122,8 @@ for (const id of ["room-attach", "room-attach-input",
   "room-attach-remove"]) {
   assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
 }
-assert.match(html, /accept="image\/png,image\/jpeg,image\/webp,image\/gif,video\/mp4,video\/webm,video\/quicktime/);
+assert.doesNotMatch(html, /id="room-attach-input"[^>]*accept=/,
+  "attach must accept every file type, not only image/video");
 for (const fn of ["roomchat_media_begin", "roomchat_media_chunk",
   "roomchat_media_finish", "roomchat_media_get_chunk"]) {
   assert.ok(room.includes(`"${fn}"`), `RPC ${fn} not called`);

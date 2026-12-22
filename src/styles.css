@@ -1108,3 +1108,13 @@ html[data-theme="dark"] .room-warn { background: rgba(255,159,10,.18); }
 
 .room-bridge-accounts { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
 .room-bridge-row { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; }
+
+/* Closed disclosures must really hide their contents: author
+   display rules on inputs/buttons otherwise resurrect them in
+   some webviews, which put the invite box back in the main flow. */
+#room-advanced:not([open]) > *:not(summary),
+#room-join-advanced:not([open]) > *:not(summary),
+#room-setup:not([open]) > *:not(summary) { display: none !important; }
+#room-advanced > summary, #room-join-advanced > summary {
+  cursor: pointer; font-weight: 650; padding: 8px 0;
+}

@@ -56,3 +56,34 @@ assert.match(bridge, /composer-not-found/);
 ok("rust bridge_ask registered with fail-closed gates");
 
 console.log(`roomchat-bridge: ${passed} PASS`);
+
+// --- one-flow bridge (Hermes roster concept): seat/unseat any
+// time, @mention picks responders, PASS means stay silent. ---
+assert.deepEqual(
+  room.mentionedBridgeNames("@Beta halo", ["Alpha", "Beta"]), ["Beta"]);
+assert.deepEqual(
+  room.mentionedBridgeNames("halo semua", ["Alpha", "Beta"]), []);
+assert.deepEqual(
+  room.mentionedBridgeNames("@alpha @Beta!", ["Alpha", "Beta"]),
+  ["Alpha", "Beta"]);
+assert.deepEqual(
+  room.mentionedBridgeNames("email a@Beta.com", ["Beta"]), []);
+ok("@mention picks responders, plain message picks everyone");
+
+assert.equal(room.bridgeReplyIsPass("PASS"), true);
+assert.equal(room.bridgeReplyIsPass("  pass. "), true);
+assert.equal(room.bridgeReplyIsPass("Passing this to Beta"), false);
+ok("PASS reply stays silent, real text posts");
+
+const html = read("index.html");
+assert.match(html, /id="room-advanced"/, "invite-by-link lives in advanced");
+assert.ok(
+  html.indexOf('id="room-advanced"') < html.indexOf('id="room-invite-member"'),
+  "add-member-by-link inside advanced");
+assert.ok(
+  html.indexOf('id="room-advanced"') < html.indexOf('id="room-join"') ||
+  html.includes('id="room-join-advanced"'),
+  "join-by-link inside advanced");
+assert.doesNotMatch(html, /id="room-attach-input"[^>]*accept=/,
+  "attach accepts every file type");
+ok("one main flow: invite links advanced-only, attach all files");

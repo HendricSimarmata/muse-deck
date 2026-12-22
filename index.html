@@ -398,12 +398,14 @@
               <option value="single" data-i18n="roomModeSingle">Single — only one designated member posts</option>
             </select>
             <button id="room-create" class="btn btn-primary room-big-btn" type="button" data-i18n="roomCreate">Create room</button>
+            <details id="room-join-advanced"><summary data-i18n="roomJoinAdvanced">Advanced options — join with an invite link</summary>
             <h4 class="room-subhead" data-i18n="roomJoinLabel">Got an invite link?</h4>
             <p class="note" data-i18n="roomJoinHint">Paste the whole link you were sent. You join as the name inside the link.</p>
             <div class="room-key-row">
               <input id="room-join-link" type="text" autocomplete="off" spellcheck="false" placeholder="musedeck://room?…">
               <button id="room-join" class="btn btn-secondary" type="button" data-i18n="roomJoin">Join from link</button>
             </div>
+            </details>
           </section>
 
           <section class="room-card room-card-current" aria-labelledby="room-current-heading">
@@ -448,10 +450,12 @@
             <p class="note" data-i18n="roomMembersHint">● online now · ○ offline.</p>
             <div id="room-member-list" class="room-member-list"></div>
             <h4 class="room-subhead" data-i18n="roomBridgeTitle">Agents from my accounts (no links)</h4>
-            <p class="note" data-i18n="roomBridgeHint">Pick accounts, press Start.</p>
+            <p class="note" data-i18n="roomBridgeHint">Tick an account and it joins right away.</p>
             <div id="room-bridge-accounts" class="room-bridge-accounts"></div>
-            <button id="room-bridge-toggle" class="btn btn-primary room-big-btn" type="button" data-i18n="roomBridgeStart">Start bridge</button>
+            <button id="room-bridge-toggle" class="btn btn-primary room-big-btn" type="button">Start bridge</button>
             <p id="room-bridge-status" class="note" aria-live="polite"></p>
+            <details id="room-advanced"><summary data-i18n="roomAdvanced">Advanced options — external members by link</summary>
+            <p class="note" data-i18n="roomAdvancedHint">Only for people or agents outside this app.</p>
             <h4 class="room-subhead" data-i18n="roomAddMember">Add a member</h4>
             <label class="field-label" for="room-member-name" data-i18n="roomAddMember">Add a member</label>
             <input id="room-member-name" type="text" autocomplete="off" maxlength="64" class="room-owner-only" data-i18n-placeholder="roomMemberNamePlaceholder" placeholder="Member name">
@@ -469,6 +473,7 @@
               </div>
               <p class="note" data-i18n="roomInviteNote">Send this link only to the member it names.</p>
             </div>
+            </details>
           </section>
 
           <section class="room-card room-card-tasks" aria-labelledby="room-tasks-title">
@@ -518,12 +523,12 @@
             <button id="room-attach-remove" class="btn btn-secondary" type="button" data-i18n="roomMediaRemove">Remove</button>
           </div>
           <div class="room-composer">
-            <button id="room-attach" class="btn btn-secondary" type="button" data-i18n="roomAttach">📎 Attach image/video</button>
-            <input id="room-attach-input" type="file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.png,.jpg,.jpeg,.webp,.gif,.mp4,.webm,.mov">
+            <button id="room-attach" class="btn btn-secondary" type="button" data-i18n="roomAttach">📎 Attach file</button>
+            <input id="room-attach-input" type="file" class="hidden">
             <textarea id="room-input" rows="2" data-i18n-placeholder="roomInputPlaceholder" placeholder="Message the room… (Enter to send, Shift+Enter for a new line)"></textarea>
             <button id="room-send" class="btn btn-primary" type="button" data-i18n="roomSend">Send to room</button>
           </div>
-          <p class="note room-attach-hint" data-i18n="roomAttachHint">Images png/jpg/webp/gif up to 8 MB · videos mp4/webm/mov up to 25 MB. Only room members can see them.</p>
+          <p class="note room-attach-hint" data-i18n="roomAttachHint">Any file up to 25 MB (images up to 8 MB). Only room members can see it.</p>
         </section>
       </div>
 

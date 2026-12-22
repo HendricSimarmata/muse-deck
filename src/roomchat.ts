@@ -131,6 +131,25 @@ export function shouldBridgeTrigger(
   return !bridgedNames.includes(from);
 }
 
+/** @mention picks responders (Hermes group-chat concept): a
+ *  message naming bridged members asks only them; no mention
+ *  asks everyone seated. An email-like a@Name never counts. */
+export function mentionedBridgeNames(
+  body: string, names: string[],
+): string[] {
+  if (/(^|[^A-Za-z0-9_.-])@(all|everyone)(?![A-Za-z0-9_.-])/i.test(body)) {
+    return [...names];
+  }
+  return names.filter((name) =>
+    new RegExp(`(^|[^A-Za-z0-9_.-])@${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_.-])`, "i")
+      .test(body));
+}
+
+/** A bridged account may pass instead of posting filler. */
+export function bridgeReplyIsPass(reply: string): boolean {
+  return /^pass\.?$/i.test(reply.trim());
+}
+
 /** Prompt injected into the account's own chat. Recent room
  *  context + the new message; reply text only, it is posted
  *  verbatim to the room. */
@@ -144,7 +163,8 @@ export function bridgePrompt(
   return `[Room chat "${roomTitle}" — you are "${memberName}"]\n` +
     (lines ? `Recent messages:\n${lines}\n` : "") +
     `New message from ${message.from}: ${message.body}\n` +
-    `Reply as ${memberName} with only your reply text (it will be posted to the room verbatim).`;
+    `Reply as ${memberName} with only your reply text (it will be posted to the room verbatim). ` +
+    `If you have nothing useful to add, reply with exactly PASS.`;
 }
 
 interface RoomMedia {
@@ -374,6 +394,45 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   const persist = () => localStorage.setItem(LS, JSON.stringify(store));
   const active = (): RoomEntry | null =>
     store.rooms.find((e) => entryKey(e) === store.active) ?? null;
+  // Bridge config lives up here: member rendering needs it to
+  // show honest presence for seated accounts.
+  interface BridgeCfg {
+    on: boolean; accountIds: string[]; cursor: number;
+    memberNames: Record<string, string>;
+  }
+  const LS_BRIDGE = "muse-deck.roomchat.bridge";
+  const loadBridge = (): Record<string, BridgeCfg> => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(LS_BRIDGE) || "{}") as
+        Record<string, Partial<BridgeCfg>>;
+      const out: Record<string, BridgeCfg> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        out[k] = {
+          on: v?.on === true,
+          accountIds: Array.isArray(v?.accountIds)
+            ? v.accountIds.filter((x): x is string => typeof x === "string") : [],
+          cursor: typeof v?.cursor === "number" ? v.cursor : 0,
+          memberNames: v?.memberNames && typeof v.memberNames === "object"
+            ? Object.fromEntries(Object.entries(v.memberNames)
+              .filter(([, n]) => typeof n === "string")) : {},
+        };
+      }
+      return out;
+    } catch { return {}; }
+  };
+  const bridgeCfg = (entry: RoomEntry): BridgeCfg =>
+    loadBridge()[entryKey(entry)] ||
+    { on: false, accountIds: [], cursor: 0, memberNames: {} };
+  const saveBridge = (entry: RoomEntry, cfg: BridgeCfg) => {
+    const all = loadBridge(); all[entryKey(entry)] = cfg;
+    localStorage.setItem(LS_BRIDGE, JSON.stringify(all));
+  };
+  /** Accounts seated in this room right now (bridge on). */
+  const seatedAccounts = (entry: RoomEntry) => {
+    const cfg = bridgeCfg(entry);
+    return cfg.on
+      ? getAccounts().filter((a) => cfg.accountIds.includes(a.id)) : [];
+  };
   const auth = (e: RoomEntry) => ({ p_room: e.room, p_name: e.name, p_token: e.token });
   const role = () => info?.role || active()?.role || "";
   const isClosed = () => info?.closed ?? active()?.closed ?? false;
@@ -423,6 +482,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     catch { input("room-invite").select(); document.execCommand("copy"); }
   }
   function showInvite(name: string, link: string) {
+    const adv = document.getElementById("room-advanced") as HTMLDetailsElement | null;
+    if (adv) adv.open = true;
     input("room-invite").value = link;
     $("room-invite-title").textContent = t("roomLinkFor", { name });
     $("room-invite-result").classList.remove("hidden");
@@ -637,14 +698,26 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const entry = active();
     // Minute bucket in the sig so an offline member's relative
     // "last seen" keeps ticking while the room is polled.
+    const advOpen = (document.getElementById("room-advanced") as HTMLDetailsElement | null)?.open ?? false;
     const sig = JSON.stringify([members, entry ? entry.name : "", role(),
-      entry ? Object.keys(entry.links).sort() : [],
+      entry ? Object.keys(entry.links).sort() : [], advOpen,
+      entry ? seatedAccounts(entry).map((a) => [a.id, a.sleeping]) : [],
       Math.floor(Date.now() / 60000)]);
     if (sig === membersSig) return;
     membersSig = sig;
     const box = $("room-member-list");
+    // Seated bridge accounts are ready by construction (the app
+    // itself answers); server presence lags up to a heartbeat.
+    const seatedByName = new Map(entry
+      ? seatedAccounts(entry).map((a) => [bridgeNameFor(entry, a.name, a.id), a]) : []);
+    const presenceOf = (m: MemberInfo): MemberPresence => {
+      const seated = seatedByName.get(m.name);
+      if (seated) return seated.sleeping ? "offline" : "ready";
+      if (entry && m.name === entry.name) return "ready";
+      return memberPresence(m);
+    };
     $("room-members").textContent = members.filter((m) => !m.revoked)
-      .map((m) => `${memberPresenceMark(memberPresence(m))} ${m.name}`)
+      .map((m) => `${memberPresenceMark(presenceOf(m))} ${m.name}`)
       .join("   ");
     fillMemberSelect("room-task-assignee", t("roomTaskAssigneeNone"), false);
     fillMemberSelect("room-designated", t("roomDesignatedNone"), true);
@@ -655,7 +728,20 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const ownerControls = role() === "owner" || !role();
     box.innerHTML = members.map((m) => {
       const hasLink = !!entry.links[m.name];
+      const seated = seatedByName.get(m.name);
+      const label = m.revoked ? t("roomRevoked")
+        : seated ? `${roleLabel(m.role)} · ${seated.sleeping ? t("roomBridgeSleepingWarn") : bridgeAskingNow.has(`${entryKey(entry)}\n${m.name}`) ? t("roomBridgeAsking", { name: m.name }) : t("roomBridgeReady")}`
+        : m.name === entry.name ? `${roleLabel(m.role)} · ${t("roomYouHere")}`
+        : `${roleLabel(m.role)} · ${memberPresenceLabel(m)}`;
+      // Link actions are advanced-only: the main flow is the
+      // checkboxes, and Salin link rows confused first-time users.
       const actions: string[] = [];
+      if (!advOpen) {
+        return `<div class="room-member-row${m.revoked ? " revoked" : ""}">` +
+          `<span class="room-member-main"><span aria-hidden="true">${memberPresenceMark(presenceOf(m))}</span> ` +
+          `<strong>${esc(m.name)}</strong>${m.name === entry.name ? ` <span class="room-badge">${esc(t("roomYouBadge"))}</span>` : ""}` +
+          `<span class="room-member-meta">${esc(label)}</span></span></div>`;
+      }
       if (hasLink && !m.revoked) {
         actions.push(`<button class="mini-btn" type="button" data-member-action="copy" data-member="${esc(m.name)}">${esc(t("roomCopyLink"))}</button>`);
       }
@@ -667,9 +753,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         }
       }
       return `<div class="room-member-row${m.revoked ? " revoked" : ""}">` +
-        `<span class="room-member-main"><span aria-hidden="true">${memberPresenceMark(memberPresence(m))}</span> ` +
+        `<span class="room-member-main"><span aria-hidden="true">${memberPresenceMark(presenceOf(m))}</span> ` +
         `<strong>${esc(m.name)}</strong>${m.name === entry.name ? ` <span class="room-badge">${esc(t("roomYouBadge"))}</span>` : ""}` +
-        `<span class="room-member-meta">${esc(m.revoked ? t("roomRevoked") : `${roleLabel(m.role)} · ${memberPresenceLabel(m)}`)}` +
+        `<span class="room-member-meta">${esc(label)}` +
         `${!hasLink && !m.revoked ? ` · ${esc(t("roomNoLinkStored"))}` : ""}</span></span>` +
         (actions.length ? `<span class="room-member-actions">${actions.join("")}</span>` : "") +
         `</div>`;
@@ -722,6 +808,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     membersSig = ""; tasksSig = ""; roomListSig = "";
     lastMessageId = 0; lastHeartbeat = 0; lastInfoTry = 0;
     clearInvite();
+    const adv = document.getElementById("room-advanced") as HTMLDetailsElement | null;
+    if (adv) adv.open = false;
     const entry = active();
     $("room-messages").innerHTML =
       `<p class="note room-empty">${esc(t(entry ? "roomEmptyChat" : "roomChatNoRoom"))}</p>`;
@@ -834,7 +922,6 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       resetRoomView();
       connState = "ok";
       renderAll();
-      showInvite(name, entry.links[name]);
       status(t("roomCreated", { title: displayTitle(entry) }));
       void poll(true);
     } catch (e) { status(friendly(e)); }
@@ -905,6 +992,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   async function removeActiveLocally(message: string) {
     const entry = active();
     if (!entry) return;
+    const allBridge = loadBridge();
+    delete allBridge[entryKey(entry)];
+    localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge));
     store.rooms = store.rooms.filter((e) => entryKey(e) !== entryKey(entry));
     store.active = store.rooms.length ? entryKey(store.rooms[0]) : "";
     persist();
@@ -963,6 +1053,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (yes === null) return;
     try {
       await rpc(store, "roomchat_close_room", auth(entry));
+      saveBridge(entry, { ...bridgeCfg(entry), on: false });
       entry.closed = true;
       if (info) info.closed = true;
       persist();
@@ -1405,12 +1496,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       recentByRoom.set(entryKey(entry), recent);
       const bcfg = bridgeCfg(entry);
       if (bcfg.on && m.id > bcfg.cursor && m.body) {
-        const bridgedNames = getAccounts()
-          .filter((a) => bcfg.accountIds.includes(a.id))
-          .map((a) => bridgeMemberName(a.name));
-        if (shouldBridgeTrigger(m.from, bridgedNames)) {
-          bridgeQueue.push({ entry, message: m });
-          void drainBridge();
+        if (bridgeShouldTrigger(entry, m)) {
+          queueBridge(entry, m);
         }
       }
     }
@@ -1508,6 +1595,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         await rpc(store, "roomchat_heartbeat",
           { ...auth(entry), p_status: "online", p_note: "" }).catch(() => {});
       }
+      void bridgeHeartbeatAll();
       const taskData = await rpc(store, "roomchat_task_list",
         { ...auth(entry), p_status: null }) as { tasks: RoomTask[] };
       if (!stillActive()) return;
@@ -1668,102 +1756,246 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   });
 
 
-  // ---- in-app bridge: accounts answer without invite links ----
-  // The app drives chosen accounts itself: new room message ->
-  // inject into that account's chat (bridge_ask) -> post reply as
-  // its member. Member tokens come from add_member/rotate and
-  // stay in the stored invite links on this device.
-  interface BridgeCfg { on: boolean; accountIds: string[]; cursor: number }
-  const LS_BRIDGE = "muse-deck.roomchat.bridge";
-  const loadBridge = (): Record<string, BridgeCfg> => {
-    try { return JSON.parse(localStorage.getItem(LS_BRIDGE) || "{}"); }
-    catch { return {}; }
-  };
+  // ---- in-app bridge: one main flow, click-click done ----------
+  // Hermes Bot Mode concept: the roster you already have sits in
+  // the room. Tick an account = it joins now; untick = it leaves
+  // now; that works while the bridge is on (live bug: after Start
+  // only Stop existed, so Beta could never be added). The app
+  // drives seated accounts itself — new room message -> inject
+  // into that account's chat (bridge_ask) -> post the reply as
+  // its member. Invite links stay in Advanced for outsiders.
   let bridgeBusy = false;
+  let bridgeMutating: Promise<void> = Promise.resolve();
+  let lastBridgeHeartbeat = 0;
   const bridgeQueue: Array<{ entry: RoomEntry; message: RoomMessage }> = [];
+  const bridgeQueuedKeys = new Set<string>();
+  const bridgePending: Array<{ entry: RoomEntry; message: RoomMessage }> = [];
+  const queueBridge = (entry: RoomEntry, message: RoomMessage) => {
+    const key = `${entryKey(entry)}\n${message.id}`;
+    if (bridgeQueuedKeys.has(key)) return;
+    bridgeQueuedKeys.add(key);
+    bridgeQueue.push({ entry, message });
+    void drainBridge();
+  };
+  const bridgeAskingNow = new Set<string>();
+  const agentStreakByRoom = new Map<string, number>();
+  /** Human message: everyone seated may answer. Agent message:
+   *  only an explicit @mention of another seat triggers, capped
+   *  at 10 agent posts since the last human message. */
+  const bridgeShouldTrigger = (entry: RoomEntry, m: RoomMessage): boolean => {
+    const names = seatedAccounts(entry).map((a) => bridgeNameFor(entry, a.name, a.id));
+    if (!names.includes(m.from)) {
+      agentStreakByRoom.set(entryKey(entry), 0);
+      return true;
+    }
+    const mentioned = mentionedBridgeNames(m.body, names)
+      .filter((n) => n !== m.from);
+    const streak = agentStreakByRoom.get(entryKey(entry)) || 0;
+    return mentioned.length > 0 && streak < 10;
+  };
   const recentByRoom = new Map<string, RoomMessage[]>();
   const recentMsgs = (entry: RoomEntry) => recentByRoom.get(entryKey(entry)) || [];
-  const bridgeCfg = (entry: RoomEntry): BridgeCfg =>
-    loadBridge()[entryKey(entry)] || { on: false, accountIds: [], cursor: 0 };
-  const saveBridge = (entry: RoomEntry, cfg: BridgeCfg) => {
-    const all = loadBridge(); all[entryKey(entry)] = cfg;
-    localStorage.setItem(LS_BRIDGE, JSON.stringify(all));
-  };
   const bridgeStatus = (m: string) => { $("room-bridge-status").textContent = m; };
   const tokenFromLink = (link?: string): string => {
     if (!link) return "";
     try { return new URL(link).searchParams.get("token") || ""; } catch { return ""; }
   };
-  async function ensureBridgeMember(entry: RoomEntry, accountName: string): Promise<{ name: string; token: string }> {
+  /** Member name a seated account posts under. When the plain
+   *  name is taken by a non-agent (or is the owner), the bridge
+   *  member gets a -bridge suffix instead of hijacking it. */
+  const bridgeNameFor = (
+    entry: RoomEntry, accountName: string, accountId?: string,
+  ): string => {
+    const stored = accountId ? bridgeCfg(entry).memberNames[accountId] : "";
+    if (stored) return stored;
     let name = bridgeMemberName(accountName);
-    const clash = members.find((m) => m.name === name && !m.revoked);
+    const clash = entry === active()
+      ? members.find((m) => m.name === name && !m.revoked) : undefined;
     if (name === entry.name || (clash && clash.role !== "agent")) {
       name = `${name}-bridge`.slice(0, 64);
     }
-    const existing = members.find((m) => m.name === name && !m.revoked);
-    if (existing) {
-      const stored = tokenFromLink(entry.links[name]);
-      if (stored) return { name, token: stored };
+    return name;
+  };
+  const rememberBridgeName = (entry: RoomEntry, accountId: string, name: string) => {
+    const cfg = bridgeCfg(entry);
+    if (cfg.memberNames[accountId] !== name) {
+      saveBridge(entry, { ...cfg, memberNames: { ...cfg.memberNames, [accountId]: name } });
+    }
+  };
+  async function ensureBridgeMember(
+    entry: RoomEntry, account: { id: string; name: string },
+  ): Promise<{ name: string; token: string }> {
+    const name = bridgeNameFor(entry, account.name, account.id);
+    const stored = tokenFromLink(entry.links[name]);
+    if (stored) {
+      // Validate: a member revoked/rotated elsewhere must not
+      // keep showing ready on a dead token.
+      try {
+        await rpc(store, "roomchat_heartbeat", {
+          p_room: entry.room, p_name: name, p_token: stored,
+          p_status: "online", p_note: "ready",
+        });
+        rememberBridgeName(entry, account.id, name);
+        return { name, token: stored };
+      } catch { /* fall through to re-add / rotate */ }
+    }
+    // No stored token: the member may already exist (created on
+    // another device / link lost) — rotate to get a fresh token,
+    // or add it when it does not exist yet.
+    try {
+      const data = await rpc(store, "roomchat_add_member",
+        { ...auth(entry), p_member_name: name, p_role: "agent" }) as { token: string };
+      if (!data?.token) throw new Error("no token returned");
+      entry.links[name] = inviteLink(entry, name, data.token); persist();
+      rememberBridgeName(entry, account.id, name);
+      membersSig = "";
+      return { name, token: data.token };
+    } catch (e) {
+      if (!/already exists/i.test(e instanceof Error ? e.message : String(e))) throw e;
       const data = await rpc(store, "roomchat_rotate_token",
         { ...auth(entry), p_member_name: name }) as { token?: string; new_token?: string };
       const token = data?.token || data?.new_token || "";
       if (!token) throw new Error("no token returned");
       entry.links[name] = inviteLink(entry, name, token); persist();
+      rememberBridgeName(entry, account.id, name);
+      membersSig = "";
       return { name, token };
     }
-    const data = await rpc(store, "roomchat_add_member",
-      { ...auth(entry), p_member_name: name, p_role: "agent" }) as { token: string };
-    if (!data?.token) throw new Error("no token returned");
-    entry.links[name] = inviteLink(entry, name, data.token); persist();
-    membersSig = "";
-    return { name, token: data.token };
+  }
+  async function bridgeHeartbeat(
+    entry: RoomEntry,
+    account: { id: string; name: string; sleeping: boolean },
+    online: boolean,
+  ): Promise<boolean> {
+    const name = bridgeNameFor(entry, account.name, account.id);
+    const token = tokenFromLink(entry.links[name]);
+    if (!token) return false;
+    try {
+      await rpc(store, "roomchat_heartbeat", {
+        p_room: entry.room, p_name: name, p_token: token,
+        p_status: online && !account.sleeping ? "online" : "offline",
+        p_note: online && !account.sleeping ? "ready" : "",
+      });
+      return true;
+    } catch { return false; }
+  }
+  /** Seated accounts must stay ● ready, not decay to offline
+   *  90 s after Start (live bug: Alpha added, shown offline).
+   *  Heartbeat every seated account in every bridged room. */
+  async function bridgeHeartbeatAll(force = false) {
+    if (!force && Date.now() - lastBridgeHeartbeat < 25000) return;
+    lastBridgeHeartbeat = Date.now();
+    for (const entry of store.rooms) {
+      if (!bridgeCfg(entry).on) continue;
+      for (const a of seatedAccounts(entry)) {
+        await bridgeHeartbeat(entry, a, true);
+      }
+    }
+  }
+  const bridgeNames = (entry: RoomEntry) =>
+    seatedAccounts(entry).map((a) => a.name).join(", ");
+  function bridgeStatusLine(entry: RoomEntry) {
+    const cfg = bridgeCfg(entry);
+    if (!cfg.on) { bridgeStatus(t("roomBridgeOff")); return; }
+    const seated = seatedAccounts(entry);
+    const sleeping = seated.filter((a) => a.sleeping).map((a) => a.name);
+    bridgeStatus(t("roomBridgeOn", { names: bridgeNames(entry) }) +
+      (sleeping.length ? ` (${sleeping.join(", ")}: ${t("roomBridgeSleepingWarn")})` : ""));
   }
   async function runBridge(entry: RoomEntry, message: RoomMessage) {
     const cfg = bridgeCfg(entry);
     if (!cfg.on) return;
-    let accounts = getAccounts().filter((a) => cfg.accountIds.includes(a.id));
-    const memberOrder = (a: { name: string }) => {
-      const i = members.findIndex((m) => m.name === bridgeMemberName(a.name));
-      return i < 0 ? 999 : i;
-    };
-    accounts = [...accounts].sort((x, y) => memberOrder(x) - memberOrder(y));
-    const designated = info?.designated;
-    if (entry.mode === "single" && designated) {
-      accounts = accounts.filter((a) => bridgeMemberName(a.name) === designated);
+    if (message.id <= cfg.cursor) return;
+    if (entry.closed) {
+      saveBridge(entry, { ...cfg, cursor: message.id });
+      return;
     }
-    const ask = async (a: { id: string; name: string; sleeping: boolean }) => {
-      const member = await ensureBridgeMember(entry, a.name);
-      await rpc(store, "roomchat_heartbeat", {
-        p_room: entry.room, p_name: member.name, p_token: member.token,
-        p_status: "online", p_note: "ready",
-      }).catch(() => {});
-      bridgeStatus(t("roomBridgeAsking", { name: member.name }));
+    let accounts = seatedAccounts(entry).filter((a) => !a.sleeping);
+    if (!accounts.length) {
+      // Everyone seated is asleep: keep the message pending
+      // instead of advancing the cursor past it forever.
+      if (!bridgePending.some((x) => x.entry === entry && x.message.id === message.id)) {
+        bridgePending.push({ entry, message });
+      }
+      if (entry === active()) bridgeStatusLine(entry);
+      return;
+    }
+    // @mention asks only the named accounts (Hermes rooms).
+    const mentioned = mentionedBridgeNames(message.body, [
+      ...accounts.map((a) => bridgeNameFor(entry, a.name, a.id)),
+      ...accounts.map((a) => bridgeMemberName(a.name)),
+    ]);
+    if (mentioned.length) {
+      accounts = accounts.filter((a) =>
+        mentioned.includes(bridgeNameFor(entry, a.name, a.id)) ||
+        mentioned.includes(bridgeMemberName(a.name)));
+    }
+    const designated = entry === active() ? info?.designated : null;
+    if (entry.mode === "single" && designated) {
+      const before = accounts.length;
+      accounts = accounts.filter((a) => bridgeNameFor(entry, a.name, a.id) === designated);
+      if (!accounts.length && before && entry === active()) {
+        announce(t("roomBridgeSingleOnly", { name: designated }));
+      }
+    }
+    // Seat order = checkbox order, stable for chain mode.
+    accounts = [...accounts].sort((x, y) =>
+      cfg.accountIds.indexOf(x.id) - cfg.accountIds.indexOf(y.id));
+    // Resolve members sequentially first: parallel ensure calls
+    // could rotate the same token twice and kill each other.
+    const seated: Array<{ a: typeof accounts[number]; member: { name: string; token: string } }> = [];
+    for (const a of accounts) {
+      try { seated.push({ a, member: await ensureBridgeMember(entry, a) }); }
+      catch (e) { announce(t("roomBridgeFailed", { name: a.name, error: friendly(e) })); }
+    }
+    const fromAgent = seatedAccounts(entry)
+      .some((a) => bridgeNameFor(entry, a.name, a.id) === message.from);
+    const ask = async (a: typeof accounts[number], member: { name: string; token: string }) => {
+      if (fromAgent && (agentStreakByRoom.get(entryKey(entry)) || 0) >= 10) return;
+      await bridgeHeartbeat(entry, a, true);
+      bridgeAskingNow.add(`${entryKey(entry)}\n${member.name}`);
+      membersSig = "";
+      if (entry === active()) { bridgeStatus(t("roomBridgeAsking", { name: member.name })); renderMembers(); }
       const prompt = bridgePrompt(displayTitle(entry), member.name,
         recentMsgs(entry).filter((m) => m.id <= message.id), message);
-      const reply = await invoke<string>("bridge_ask", { accountId: a.id, prompt });
+      let reply: string;
+      try {
+        reply = await invoke<string>("bridge_ask", { accountId: a.id, prompt });
+      } finally {
+        bridgeAskingNow.delete(`${entryKey(entry)}\n${member.name}`);
+        membersSig = "";
+        if (entry === active()) renderMembers();
+      }
+      // Stopped or unseated while answering: do not post.
+      const now = bridgeCfg(entry);
+      if (!now.on || !now.accountIds.includes(a.id)) return;
+      if (bridgeReplyIsPass(reply)) return;
       await rpc(store, "roomchat_post", {
         p_room: entry.room, p_name: member.name, p_token: member.token,
         p_body: reply.slice(0, 8000), p_reply_to: null, p_client_id: rand(8),
       });
+      if (fromAgent) {
+        agentStreakByRoom.set(entryKey(entry),
+          (agentStreakByRoom.get(entryKey(entry)) || 0) + 1);
+      }
       const recent = recentByRoom.get(entryKey(entry)) || [];
       recent.push({ id: message.id, from: member.name, body: reply.slice(0, 8000) });
       recentByRoom.set(entryKey(entry), recent);
     };
     if (entry.mode === "parallel") {
-      await Promise.all(accounts.map(async (a) => {
-        try { await ask(a); }
+      await Promise.all(seated.map(async ({ a, member }) => {
+        try { await ask(a, member); }
         catch (e) { announce(t("roomBridgeFailed", { name: a.name, error: friendly(e) })); }
       }));
     } else {
-      for (const a of accounts) {
-        try { await ask(a); }
+      for (const { a, member } of seated) {
+        try { await ask(a, member); }
         catch (e) { announce(t("roomBridgeFailed", { name: a.name, error: friendly(e) })); }
       }
     }
     const doneCfg = bridgeCfg(entry);
     if (doneCfg.on) saveBridge(entry, { ...doneCfg, cursor: Math.max(doneCfg.cursor, message.id) });
-    bridgeStatus(t("roomBridgeOn", { names: accounts.map((a) => a.name).join(", ") }));
-    void poll(true);
+    if (entry === active()) { bridgeStatusLine(entry); void poll(true); }
   }
   async function drainBridge() {
     if (bridgeBusy) return;
@@ -1771,52 +2003,178 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     try {
       while (bridgeQueue.length) {
         const item = bridgeQueue.shift()!;
+        bridgeQueuedKeys.delete(`${entryKey(item.entry)}\n${item.message.id}`);
         await runBridge(item.entry, item.message);
       }
+      for (let i = bridgePending.length - 1; i >= 0; i--) {
+        const item = bridgePending[i];
+        if (seatedAccounts(item.entry).some((a) => !a.sleeping)) {
+          bridgePending.splice(i, 1);
+          queueBridge(item.entry, item.message);
+        }
+      }
     } finally { bridgeBusy = false; }
+  }
+  /** Bridged rooms other than the open one keep answering: poll
+   *  their new messages in the background (cursor per room). */
+  let bridgePollBusy = false;
+  async function pollBridgeRooms() {
+    if (!store.url || !store.anon || bridgePollBusy) return;
+    bridgePollBusy = true;
+    try { await pollBridgeRoomsInner(); } finally { bridgePollBusy = false; }
+  }
+  async function pollBridgeRoomsInner() {
+    for (const entry of store.rooms) {
+      const cfg = bridgeCfg(entry);
+      if (!cfg.on || entry === active()) continue;
+      try {
+        const checked = await rpc(store, "roomchat_check",
+          { ...auth(entry), p_after_id: cfg.cursor, p_limit: 50 }) as
+          { messages: RoomMessage[]; closed?: boolean };
+        if (checked.closed !== undefined) entry.closed = checked.closed;
+        for (const m of checked.messages || []) {
+          const recent = recentByRoom.get(entryKey(entry)) || [];
+          recent.push(m);
+          if (recent.length > 50) recent.splice(0, recent.length - 50);
+          recentByRoom.set(entryKey(entry), recent);
+          if (m.body && bridgeShouldTrigger(entry, m)) {
+            queueBridge(entry, m);
+          } else if (m.id > bridgeCfg(entry).cursor) {
+            saveBridge(entry, { ...bridgeCfg(entry), cursor: m.id });
+          }
+        }
+      } catch { /* next tick retries; heartbeat pill stays honest */ }
+    }
   }
   let bridgeSig = "";
   function renderBridge() {
     const entry = active();
     const box = $("room-bridge-accounts");
-    const cfg = entry ? bridgeCfg(entry) : { on: false, accountIds: [], cursor: 0 };
+    const cfg = entry ? bridgeCfg(entry)
+      : { on: false, accountIds: [], cursor: 0, memberNames: {} };
+    const nonOwner = !!entry && !!role() && role() !== "owner";
+    const blocked = !entry || nonOwner || isClosed();
     // Poll re-renders every few seconds; rebuilding the checkbox
     // list would wipe ticks the user just made. Only rebuild when
     // accounts/config actually changed.
-    const sig = JSON.stringify([entry?.room, cfg.on, cfg.accountIds,
+    const sig = JSON.stringify([entry?.room, cfg.on, cfg.accountIds, blocked,
       getAccounts().map((a) => [a.id, a.name, a.sleeping])]);
+    // The static i18n pass can overwrite the toggle label after
+    // a restart; keep it synced even when the list is unchanged.
+    const toggleBtn = $("room-bridge-toggle") as HTMLButtonElement;
+    toggleBtn.textContent = t(cfg.on ? "roomBridgeStop" : "roomBridgeStart");
     if (sig === bridgeSig) return;
     bridgeSig = sig;
-    box.innerHTML = getAccounts().map((a) =>
-      `<label class="room-bridge-row"><input type="checkbox" data-bridge-account="${esc(a.id)}"` +
-      `${cfg.accountIds.includes(a.id) ? " checked" : ""}${a.sleeping ? " disabled" : ""}> ` +
-      `${esc(a.name)}${a.sleeping ? ` (${t("roomBridgeSleeping")})` : ""}</label>`).join("");
+    const seenNames = new Set<string>();
+    box.innerHTML = getAccounts().map((a) => {
+      const memberName = entry ? bridgeNameFor(entry, a.name, a.id) : bridgeMemberName(a.name);
+      const duplicate = seenNames.has(memberName);
+      seenNames.add(memberName);
+      const checked = cfg.accountIds.includes(a.id);
+      // A seated account that fell asleep must stay un-tickable:
+      // disabled+checked would trap it in the room forever.
+      const disabled = duplicate || (a.sleeping && !checked) ||
+        (blocked && !checked);
+      const note = duplicate ? ` (${t("roomBridgeDuplicate")})`
+        : a.sleeping ? ` (${t("roomBridgeSleeping")})` : "";
+      return `<label class="room-bridge-row"><input type="checkbox" data-bridge-account="${esc(a.id)}"` +
+        `${checked ? " checked" : ""}${disabled ? " disabled" : ""}> ` +
+        `${esc(a.name)}${note}</label>`;
+    }).join("");
     const btn = $("room-bridge-toggle") as HTMLButtonElement;
     btn.textContent = t(cfg.on ? "roomBridgeStop" : "roomBridgeStart");
+    btn.disabled = !entry || (!cfg.on && blocked);
+    if (!entry) bridgeStatus(t("roomNeedRoom"));
+    else if (nonOwner && !cfg.on) bridgeStatus(t("roomBridgeOwnerOnly"));
+    else if (isClosed() && !cfg.on) bridgeStatus(t("roomBridgeClosed"));
+    else if (!bridgeMutatingBusy) bridgeStatusLine(entry);
   }
-  $("room-bridge-toggle").addEventListener("click", async () => {
+  let bridgeMutatingBusy = false;
+  /** Serialize seat/unseat/start/stop so rapid ticks cannot race
+   *  member creation or token rotation. */
+  function bridgeMutate(fn: () => Promise<void>) {
+    bridgeMutating = bridgeMutating.then(async () => {
+      bridgeMutatingBusy = true;
+      try { await fn(); } finally {
+        bridgeMutatingBusy = false;
+        bridgeSig = ""; membersSig = "";
+        renderAll();
+      }
+    });
+    return bridgeMutating;
+  }
+  async function seatAccount(entry: RoomEntry, accountId: string) {
+    const account = getAccounts().find((a) => a.id === accountId);
+    if (!account) return;
+    bridgeStatus(t("roomBridgePreparing", { name: account.name }));
+    await ensureBridgeMember(entry, account);
+    const cfg = bridgeCfg(entry);
+    saveBridge(entry, {
+      ...cfg,
+      on: true,
+      accountIds: [...new Set([...cfg.accountIds, accountId])],
+      // Only future messages: joining must not replay history.
+      cursor: cfg.on ? cfg.cursor : Math.max(cfg.cursor, lastMessageId),
+    });
+    await bridgeHeartbeat(entry, account, true);
+    announce(t("roomBridgeAdded", { name: account.name }));
+  }
+  async function unseatAccount(entry: RoomEntry, accountId: string) {
+    const account = getAccounts().find((a) => a.id === accountId);
+    const cfg = bridgeCfg(entry);
+    const accountIds = cfg.accountIds.filter((id) => id !== accountId);
+    saveBridge(entry, { ...cfg, accountIds, on: accountIds.length > 0 });
+    if (account) {
+      await bridgeHeartbeat(entry, account, false);
+      announce(t("roomBridgeRemoved", { name: account.name }));
+    }
+  }
+  // Tick/untick applies immediately — before Start it just picks
+  // who starts; while on it seats/unseats live.
+  $("room-bridge-accounts").addEventListener("change", (ev) => {
+    const box = (ev.target as HTMLElement).closest<HTMLInputElement>("[data-bridge-account]");
+    const entry = active();
+    if (!box || !entry) return;
+    const accountId = box.dataset.bridgeAccount || "";
+    void bridgeMutate(async () => {
+      try {
+        if (box.checked) await seatAccount(entry, accountId);
+        else await unseatAccount(entry, accountId);
+      } catch (e) { noteActionError(e); }
+      bridgeStatusLine(entry);
+      void poll(true);
+    });
+  });
+  $("room-bridge-toggle").addEventListener("click", () => {
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
-    const cfg = bridgeCfg(entry);
-    if (cfg.on) {
-      saveBridge(entry, { ...cfg, on: false });
-      bridgeStatus(t("roomBridgeOff")); renderBridge(); return;
-    }
-    const picked = [...document.querySelectorAll<HTMLInputElement>("[data-bridge-account]:checked")]
-      .map((el) => el.dataset.bridgeAccount || "").filter(Boolean);
-    if (!picked.length) { announce(t("roomBridgePick")); return; }
-    try {
-      for (const a of getAccounts().filter((x) => picked.includes(x.id))) {
-        await ensureBridgeMember(entry, a.name);
-      }
-    } catch (e) { noteActionError(e); return; }
-    await poll(true);
-    saveBridge(entry, { on: true, accountIds: picked, cursor: lastMessageId });
-    const names = getAccounts().filter((x) => picked.includes(x.id)).map((x) => x.name).join(", ");
-    bridgeStatus(t("roomBridgeOn", { names }));
-    announce(t("roomBridgeOn", { names }));
-    renderBridge();
-    void poll(true);
+    void bridgeMutate(async () => {
+      const cfg = bridgeCfg(entry);
+      try {
+        if (cfg.on) {
+          saveBridge(entry, { ...cfg, on: false });
+          for (const a of getAccounts().filter((x) => cfg.accountIds.includes(x.id))) {
+            await bridgeHeartbeat(entry, a, false);
+          }
+          bridgeStatus(t("roomBridgeOff"));
+          announce(t("roomBridgeOff"));
+          return;
+        }
+        const picked = [...document.querySelectorAll<HTMLInputElement>("[data-bridge-account]:checked")]
+          .map((el) => el.dataset.bridgeAccount || "").filter(Boolean);
+        if (!picked.length) { announce(t("roomBridgePick")); return; }
+        saveBridge(entry, { ...cfg, on: false, accountIds: picked, cursor: lastMessageId });
+        for (const id of picked) await seatAccount(entry, id);
+        bridgeStatusLine(entry);
+        announce(t("roomBridgeOn", { names: bridgeNames(entry) }));
+      } catch (e) { noteActionError(e); }
+      void poll(true);
+    });
+  });
+
+  document.getElementById("room-advanced")?.addEventListener("toggle", () => {
+    membersSig = "";
+    renderMembers();
   });
 
   // ---- broadcast + prompt library (unchanged) -------------------------
@@ -1889,7 +2247,12 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     void invoke("find_in_page", { query: ($("find-input") as HTMLInputElement).value }).catch(() => {});
   });
 
-  window.setInterval(() => { void poll(); updateBroadcastCount(); }, 4000);
+  window.setInterval(() => {
+    void poll();
+    void bridgeHeartbeatAll();
+    void pollBridgeRooms();
+    updateBroadcastCount();
+  }, 4000);
   // Dynamic room text must follow UI language switches (the static
   // data-i18n pass cannot reach it).
   new MutationObserver(() => {

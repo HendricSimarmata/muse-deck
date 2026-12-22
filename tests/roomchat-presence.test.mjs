@@ -113,9 +113,9 @@ assert.equal(room.memberPresenceLabel(member({ note: "listening" })),
   "mendengarkan — belum tentu membalas");
 assert.equal(room.memberPresenceLabel(member({})),
   "online — belum mendengarkan");
-assert.match(i18n.t("roomMembersHint"), /perintah wait/);
+assert.match(i18n.t("roomMembersHint"), /Centang akunmu/);
 i18n.setUiLanguage("en");
-assert.match(i18n.t("roomMembersHint"), /wait command/);
+assert.match(i18n.t("roomMembersHint"), /Tick your accounts/);
 ok("EN+ID labels: listening / not listening yet / offline+last seen");
 
 // Schema contract: room_info members expose note + last_seen_at
@@ -145,8 +145,8 @@ assert.match(kt, /fun lastSeenAgo\(lastSeenAt: String\?, nowMs: Long\)/);
 for (const s of ["siap balas", "ready to reply",
   "mendengarkan — belum tentu membalas", "listening — may not reply",
   "online — belum mendengarkan", "online — not listening yet",
-  "terakhir terlihat", "last seen", "perintah wait",
-  "wait command"]) {
+  "terakhir terlihat", "last seen", "centang",
+  "tick your accounts"]) {
   assert.ok(main.includes(s), `Android label missing: ${s}`);
 }
 assert.match(main, /member\.optString\("last_seen_at"\)/);

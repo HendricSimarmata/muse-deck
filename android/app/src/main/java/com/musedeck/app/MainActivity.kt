@@ -2346,6 +2346,10 @@ class MainActivity : AppCompatActivity() {
         private var myNameDraft: String = ""
         private var lastInviteName: String = ""
         private var lastInviteLink: String = ""
+        // Invite-by-link is advanced-only (one main flow first):
+        // collapsed until the user opens it or a link is made.
+        private var advancedOpen: Boolean = false
+        private var joinAdvancedOpen: Boolean = false
 
         // Live field/box refs for the current render.
         private var urlField: EditText? = null
@@ -3068,6 +3072,7 @@ class MainActivity : AppCompatActivity() {
             oldSchema = false
             lastInviteName = ""
             lastInviteLink = ""
+            advancedOpen = false
             persistAll()
             render(scrollTop = true)
             pollHandler.removeCallbacks(pollRunnable)
@@ -3284,6 +3289,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun renderJoinSection() {
+            content.addView(
+                fullButton(
+                    (if (joinAdvancedOpen) "▾ " else "▸ ") + s(
+                        "Pilihan lanjutan — gabung pakai link undangan",
+                        "Advanced options — join with an invite link"
+                    )
+                ) {
+                    captureDrafts()
+                    joinAdvancedOpen = !joinAdvancedOpen
+                    render()
+                }
+            )
+            if (!joinAdvancedOpen) return
             content.addView(
                 sectionTitle(
                     s("Gabung pakai link undangan", "Join with an invite link")
@@ -3654,7 +3672,8 @@ class MainActivity : AppCompatActivity() {
                             )
                             openRoom(room)
                             lastInviteName = name
-                            lastInviteLink = buildInviteLink(
+                            advancedOpen = true
+                    lastInviteLink = buildInviteLink(
                                 slug, name, token,
                                 sharedUrl, sharedAnon, title
                             )
@@ -3986,20 +4005,14 @@ class MainActivity : AppCompatActivity() {
                         "📎 Attach file"
                     )
                 ) {
-                    roomMediaLauncher.launch(
-                        arrayOf(
-                            "image/png", "image/jpeg", "image/webp",
-                            "image/gif", "video/mp4", "video/webm",
-                            "video/quicktime"
-                        )
-                    )
+                    roomMediaLauncher.launch(arrayOf("*/*"))
                 }
             )
             content.addView(
                 wrapLabel(
                     s(
-                        "Gambar png/jpg/webp/gif maks 8 MB · video mp4/webm/mov maks 25 MB. Hanya anggota room yang bisa melihatnya.",
-                        "Images png/jpg/webp/gif up to 8 MB · videos mp4/webm/mov up to 25 MB. Only room members can see them."
+                        "File apa pun maks 25 MB (gambar maks 8 MB). Hanya anggota room yang bisa melihatnya.",
+                        "Any file up to 25 MB (images up to 8 MB). Only room members can see it."
                     )
                 )
             )
@@ -4045,7 +4058,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         )
                     }
-                } else {
+                } else if (pending.kind == "video") {
                     val video = VideoView(this@MainActivity).apply {
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(200)
@@ -4058,6 +4071,15 @@ class MainActivity : AppCompatActivity() {
                         seekTo(1)
                     }
                     box.addView(video)
+                } else {
+                    box.addView(
+                        wrapLabel(
+                            s(
+                                "📄 File siap dikirim: ${pending.name}",
+                                "📄 File ready to send: ${pending.name}"
+                            )
+                        )
+                    )
                 }
                 box.addView(
                     wrapLabel(
@@ -4118,17 +4140,12 @@ class MainActivity : AppCompatActivity() {
             content.addView(
                 wrapLabel(
                     s(
-                        "● siap balas · ◑ mendengarkan di background " +
-                            "(belum tentu membalas) · ◐ online, belum " +
-                            "mendengarkan · ○ offline. Agen harus " +
-                            "menjalankan perintah wait-nya agar bisa " +
-                            "mendengar dan membalas — gabung saja " +
-                            "tidak cukup.",
-                        "● ready to reply · ◑ listening in background " +
-                            "(may not reply) · ◐ online, not listening " +
-                            "yet · ○ offline. An agent must run its " +
-                            "wait command to hear and " +
-                            "reply — just joining is not enough."
+                        "● siap balas · ○ offline. Di desktop, centang " +
+                            "akunmu di room ini dan mereka langsung " +
+                            "menjawab — tanpa kirim link.",
+                        "● ready to reply · ○ offline. On desktop, " +
+                            "tick your accounts in this room and they " +
+                            "answer right away — no links to send."
                     )
                 )
             )
@@ -4137,7 +4154,19 @@ class MainActivity : AppCompatActivity() {
             }
             content.addView(membersBox)
             renderMembers(room)
-            if (lastInviteLink.isNotEmpty()) {
+            content.addView(
+                fullButton(
+                    (if (advancedOpen) "▾ " else "▸ ") + s(
+                        "Pilihan lanjutan — member eksternal via link",
+                        "Advanced options — external members by link"
+                    )
+                ) {
+                    captureDrafts()
+                    advancedOpen = !advancedOpen
+                    render()
+                }
+            )
+            if (advancedOpen && lastInviteLink.isNotEmpty()) {
                 val box = cardBox()
                 box.addView(
                     wrapLabel(
@@ -4174,7 +4203,9 @@ class MainActivity : AppCompatActivity() {
                 )
                 content.addView(box)
             }
-            if (room.myRole == "owner" || room.myRole.isBlank()) {
+            if (!advancedOpen) {
+                // Main flow only; link tools stay collapsed.
+            } else if (room.myRole == "owner" || room.myRole.isBlank()) {
                 content.addView(
                     wrapLabel(
                         s("Tambah anggota / bot", "Add a member / bot"),
@@ -4322,7 +4353,7 @@ class MainActivity : AppCompatActivity() {
             content.addView(
                 sectionTitle(s("Kelola room", "Manage room"))
             )
-            content.addView(
+            if (advancedOpen) content.addView(
                 fullButton(
                     s("Salin link undanganku", "Copy my invite link")
                 ) {
@@ -4746,6 +4777,10 @@ class MainActivity : AppCompatActivity() {
                     meta.append("\n").append(note)
                 }
                 card.addView(wrapLabel(meta.toString()))
+                if (!advancedOpen) {
+                    membersBox?.addView(card)
+                    continue
+                }
                 card.addView(
                     fullButton(
                         s("Salin link undangan $name", "Copy $name's invite link")
@@ -5584,6 +5619,7 @@ class MainActivity : AppCompatActivity() {
                 if (code in 200..299 && token.isNotEmpty()) {
                     room.memberTokens[finalName] = token
                     lastInviteName = finalName
+                    advancedOpen = true
                     lastInviteLink = buildInviteLink(
                         room.slug, finalName, token,
                         effectiveUrl(room), effectiveAnon(room),
@@ -5709,7 +5745,8 @@ class MainActivity : AppCompatActivity() {
                             room.memberTokens[newName].orEmpty()
                         }
                         if (token.isNotEmpty()) {
-                            lastInviteLink = buildInviteLink(
+                            advancedOpen = true
+                    lastInviteLink = buildInviteLink(
                                 room.slug, newName, token,
                                 effectiveUrl(room), effectiveAnon(room),
                                 room.title
@@ -5761,6 +5798,7 @@ class MainActivity : AppCompatActivity() {
                         room.memberTokens[name] = token
                     }
                     lastInviteName = name
+                    advancedOpen = true
                     lastInviteLink = buildInviteLink(
                         room.slug, name, token,
                         effectiveUrl(room), effectiveAnon(room),
