@@ -2073,6 +2073,39 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         : t("roomSetupCopyFailed")));
   });
 
+  // Generic AI agent: creates a normal room member and copies a
+  // run command for roomchat/agent/ai-worker.mjs. The API key is
+  // a placeholder the owner fills in locally — it never enters
+  // this app, the repo, or chat.
+  async function addAiAgent(mode: "fast" | "saver") {
+    const entry = active();
+    if (!entry) { announce(t("roomNeedRoom")); return; }
+    const name = ($("room-ai-name") as HTMLInputElement).value.trim();
+    const endpoint = ($("room-ai-endpoint") as HTMLInputElement).value.trim();
+    const model = ($("room-ai-model") as HTMLInputElement).value.trim();
+    if (!name || !endpoint || !model) {
+      announce(t("roomAiHint")); return;
+    }
+    try {
+      const data = await rpc(store, "roomchat_add_member",
+        { ...auth(entry), p_member_name: name, p_role: "agent" }) as
+        { token?: string };
+      if (!data?.token) throw new Error("no token returned");
+      const link = inviteLink(entry, name, data.token);
+      entry.links[name] = link; persist(); membersSig = "";
+      const cmd =
+        `ROOM_INVITE='${link}' AI_BASE_URL='${endpoint}' ` +
+        `AI_MODEL='${model}' AI_API_KEY='ISI-KEY-KAMU' ` +
+        `node ai-worker.mjs${mode === "saver" ? " --once" : ""}` +
+        `  # ambil ai-worker.mjs dari roomchat/agent/ di repo Muse Deck`;
+      const ok = await copyText(cmd);
+      announce(ok ? t("roomAiCopied", { name }) : cmd);
+      void poll(true);
+    } catch (e) { noteActionError(e); }
+  }
+  $("room-ai-add-fast").addEventListener("click", () => void addAiAgent("fast"));
+  $("room-ai-add-saver").addEventListener("click", () => void addAiAgent("saver"));
+
   document.getElementById("room-advanced")?.addEventListener("toggle", () => {
     membersSig = "";
     renderMembers();

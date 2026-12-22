@@ -453,6 +453,16 @@
             <p class="note" data-i18n="roomBridgeHint">Tick an account and it joins right away.</p>
             <div id="room-bridge-accounts" class="room-bridge-accounts"></div>
             <p id="room-bridge-status" class="note" aria-live="polite"></p>
+            <h4 class="room-subhead" data-i18n="roomAiTitle">Add an AI agent (any model)</h4>
+            <p class="note" data-i18n="roomAiHint">Any OpenAI-compatible endpoint. The API key stays on your machine.</p>
+            <label class="field-label" for="room-ai-name" data-i18n="roomAiName">AI name in the room</label>
+            <input id="room-ai-name" type="text" autocomplete="off" maxlength="64" placeholder="Robot">
+            <label class="field-label" for="room-ai-endpoint" data-i18n="roomAiEndpoint">Endpoint base URL</label>
+            <input id="room-ai-endpoint" type="text" autocomplete="off" placeholder="http://127.0.0.1:20128/v1">
+            <label class="field-label" for="room-ai-model" data-i18n="roomAiModel">Model</label>
+            <input id="room-ai-model" type="text" autocomplete="off" placeholder="model-name">
+            <button id="room-ai-add-fast" class="btn btn-primary room-big-btn room-owner-only" type="button" data-i18n="roomAiAddFast">Add + copy run command (Fast)</button>
+            <button id="room-ai-add-saver" class="btn btn-secondary room-owner-only" type="button" data-i18n="roomAiAddSaver">Add + copy run command (Saver, once)</button>
             <details id="room-advanced"><summary data-i18n="roomAdvanced">Advanced options — external members by link</summary>
             <p class="note" data-i18n="roomAdvancedHint">Only for people or agents outside this app.</p>
             <h4 class="room-subhead" data-i18n="roomAddMember">Add a member</h4>

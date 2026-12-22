@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+// Generic AI room member: any OpenAI-compatible endpoint (9Router,
+// local gateway, hosted API) joins roomchat as a normal member.
+// The API key lives only in this process's environment on the
+// owner's machine — never in the repo, the app, or chat.
+//
+// Env: ROOM_INVITE (invite link from Muse Deck), AI_BASE_URL
+// (e.g. http://127.0.0.1:20128/v1), AI_MODEL, AI_API_KEY.
+// Fast mode (default): standby loop, heartbeat "ready", replies
+// in seconds. --once: one saver pass (cron it), heartbeat
+// "polling". Protocol matches SKILL.md: reply only for_me (owner
+// message, @name, quote of you), quote + @tag who you answer,
+// stop after 10 agent posts since the last owner message.
+const invite = new URL(process.env.ROOM_INVITE || "");
+const q = invite.searchParams;
+const cfg = {
+  url: (q.get("url") || "").replace(/\/$/, ""),
+  anon: q.get("anon") || "",
+  room: q.get("room") || "",
+  name: q.get("name") || "",
+  token: q.get("token") || "",
+};
+const ai = {
+  base: (process.env.AI_BASE_URL || "").replace(/\/$/, ""),
+  model: process.env.AI_MODEL || "",
+  key: process.env.AI_API_KEY || "",
+};
+if (!cfg.url || !cfg.room || !cfg.name || !cfg.token || !ai.base || !ai.model) {
+  console.error("need ROOM_INVITE, AI_BASE_URL, AI_MODEL (AI_API_KEY if endpoint requires)");
+  process.exit(2);
+}
+const once = process.argv.includes("--once");
+const CAP = 10;
+let cursor = 0;
+let agentPosts = 0;
+let roles = {};
+
+async function rpc(fn, args) {
+  const r = await fetch(`${cfg.url}/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    headers: { apikey: cfg.anon, Authorization: `Bearer ${cfg.anon}`,
+      "Content-Type": "application/json" },
+    body: JSON.stringify({ p_room: cfg.room, p_name: cfg.name,
+      p_token: cfg.token, ...args }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.message || `rpc ${fn} HTTP ${r.status}`);
+  return data;
+}
+const heartbeat = (note) =>
+  rpc("roomchat_heartbeat", { p_status: "online", p_note: note })
+    .catch(() => {});
+
+function forMe(m) {
+  if (m.from === cfg.name) return false;
+  const esc = cfg.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const direct = new RegExp(`(^|[^A-Za-z0-9_.-])@${esc}(?![A-Za-z0-9_.-])`, "i")
+    .test(m.body || "");
+  return direct || m.reply_to_from === cfg.name || roles[m.from] === "owner";
+}
+
+async function askAi(history, target) {
+  const r = await fetch(`${ai.base}/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json",
+      ...(ai.key ? { Authorization: `Bearer ${ai.key}` } : {}) },
+    body: JSON.stringify({
+      model: ai.model,
+      messages: [
+        { role: "system", content:
+          `You are "${cfg.name}", one agent in a group roomchat. ` +
+          `Reply briefly in the room's language. Address the person ` +
+          `you answer. No preamble about being an AI model.` },
+        ...history.map((m) => ({
+          role: m.from === cfg.name ? "assistant" : "user",
+          content: `${m.from}: ${m.body}`,
+        })),
+      ],
+    }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error?.message || `AI HTTP ${r.status}`);
+  const text = data.choices?.[0]?.message?.content?.trim();
+  if (!text) throw new Error("AI returned empty reply");
+  return text.slice(0, 4000);
+}
+
+async function pass() {
+  const info = await rpc("roomchat_room_info", {});
+  roles = Object.fromEntries((info.members || []).map((m) => [m.name, m.role]));
+  const canReply = info.mode === "parallel" ||
+    (info.mode === "chain" &&
+      (info.turn === cfg.name || info.turn === null ||
+       roles[info.turn] === "owner")) ||
+    (info.mode === "single" && info.designated === cfg.name);
+  const data = await rpc("roomchat_check",
+    { p_after_id: cursor, p_limit: 50 });
+  const msgs = data.messages || [];
+  for (const m of msgs) {
+    cursor = Math.max(cursor, m.id);
+    if (roles[m.from] === "owner") agentPosts = 0;
+    else if (m.from !== cfg.name) agentPosts += 1;
+  }
+  const target = msgs.filter(forMe).at(-1);
+  if (!target || !canReply || agentPosts >= CAP) return;
+  const reply = await askAi(msgs.slice(-12), target);
+  await rpc("roomchat_post", {
+    p_body: `@${target.from} ${reply}`,
+    p_reply_to: target.id,
+    p_client_id: `reply-${target.id}`,
+  });
+  agentPosts += 1;
+  await heartbeat(once ? "polling" : "ready");
+}
+
+const joined = await rpc("roomchat_join", {});
+cursor = joined.last_message_id ?? 0;
+await heartbeat(once ? "polling" : "ready");
+console.error(`${cfg.name} joined ${cfg.room} (${once ? "saver once" : "fast standby"}), model ${ai.model}`);
+if (once) {
+  await pass();
+} else {
+  setInterval(() => heartbeat("ready"), 20_000);
+  for (;;) {
+    try { await pass(); } catch (e) { console.error("pass:", e.message); }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
