@@ -276,11 +276,10 @@ function avatarColor(account: Account): string {
 }
 
 let activePanel: PanelId = "accounts";
-/** Full pages replace the 200px column (Projects, Room): the
- *  sidebar hides and the native account webview must hide too,
- *  or it would cover the page. */
+/** Only Room is a full page. Projects is a sidebar like
+ *  Accounts (wider, 340px) so the Muse stays visible. */
 function isFullPagePanel(panel: PanelId): boolean {
-  return panel === "room" || panel === "projects";
+  return panel === "room";
 }
 /** Route country code shown on every account row (e.g. "SG"),
  *  derived from the effective isolation timezone/language. */
@@ -860,9 +859,8 @@ function toggleSidebar() {
 }
 
 /** Switch panels (rail icons). Accounts/route/privacy/settings
- *  live in the 200px column; Projects and Room & broadcast are
- *  full pages in the main pane, so they hide the column + the
- *  native account view. */
+ *  live in the 200px column; Projects is a wider 340px sidebar
+ *  with the chat still visible; Room is the only full page. */
 function setPanel(panel: PanelId) {
   activePanel = panel;
   if (isFullPagePanel(panel)) drawerOpen = false;
@@ -3051,10 +3049,9 @@ async function openSavedChat(project: Project, chat: SavedChat) {
   closeDrawer();
   const ok = await organizeAction(null, null, () =>
     invoke("open_saved_chat", { projectId: project.id, chatId: chat.id }));
-  // The chat loads in its account's page: leave the Projects
-  // page so the user actually sees it (and the native view is
-  // unhidden by the panel switch).
-  if (ok) showPanel("accounts");
+  // The chat loads beside the Projects sidebar (wide), so
+  // stay put; only the narrow drawer closes to reveal it.
+  if (ok && isNarrowWindow()) closeDrawer();
 }
 
 function moveAccountMenu(account: Account) {
@@ -3290,9 +3287,9 @@ function buildOrgRow(row: OrgRow, index: number): HTMLLIElement {
 
 
 // ------------------------------------------------- projects page
-// Projects used to sit under the account list in the 200px
-// column; they now have their own rail icon and full page (like
-// Room & broadcast), while account folders stay in Accounts.
+// Projects have their own rail icon and a wider sidebar
+// (340px, chat stays visible); account folders stay in
+// Accounts. Narrow windows get it as a drawer.
 // The page skeleton is built here once; renderProjectsPage
 // rebuilds only the card list when what it shows changed, so
 // the search box never loses focus mid-typing.
@@ -3371,7 +3368,7 @@ function initProjectsUi() {
         autocomplete="off" spellcheck="false">
     </div>
     <div id="projects-list" class="projects-list"></div>`;
-  main.insertBefore(page, viewHost);
+  $("sidebar").appendChild(page);
   $("projects-back").addEventListener("click", () => showPanel("accounts"));
   $("projects-new").addEventListener("click", createProjectModal);
   $<HTMLInputElement>("projects-search").addEventListener("input", (event) => {

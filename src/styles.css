@@ -587,6 +587,8 @@ html[data-theme="dark"] #status-route.route-fail { color: var(--danger); }
     visibility: hidden;
   }
   #app.drawer-open #sidebar { transform: none; visibility: visible; }
+  /* Projects drawer is generous, never squeezed. */
+  #app.projects-open #sidebar { width: min(340px, calc(100vw - 44px)); }
   #app.sidebar-collapsed #sidebar { display: flex; }
   #topbar { gap: 4px; padding: 2px 6px; }
   .status-hide-mid { display: none !important; }
@@ -1049,23 +1051,21 @@ html[data-theme="dark"] .room-warn { background: rgba(255,159,10,.18); }
 }
 #toast-undo:hover, #toast-undo:focus-visible { filter: brightness(1.15); }
 
-/* ---------- Projects full page ---------- */
-/* Own rail icon + full page like Room: sidebar and the native
-   account view hide while it is open (syncNativeViewsHidden).
-   Cards are roomy (gaptek-first), unlike the 34px account rows:
-   one project = one card, chats are full-width tap targets. */
-#app.projects-open { grid-template-columns: 44px 1fr; grid-template-areas: "rail topbar" "rail main" "rail status"; }
-#app.projects-open #sidebar { display: none; }
-#app.projects-open #view-host { display: none; }
-.projects-page { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 14px 18px 18px; background: var(--canvas); }
-.projects-head { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; max-width: 860px; margin: 0 auto 10px; }
+/* ---------- Projects sidebar ---------- */
+/* Own rail icon + wider sidebar (340px, generous on purpose):
+   the Muse stays visible beside it. Cards are roomy
+   (gaptek-first): one project = one card, chats are
+   full-width tap targets. */
+#app.projects-open { grid-template-columns: 44px 340px 1fr; }
+.projects-page { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 12px; background: var(--canvas); }
+.projects-head { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
 .projects-head-main { flex: 1; min-width: 220px; }
 .projects-head h2 { font-size: 1.0625rem; font-weight: 650; letter-spacing: -0.01em; }
 .projects-subtitle { margin-top: 2px; font-size: 0.8125rem; }
 .projects-head .btn { min-height: 32px; font-size: 0.8125rem; padding: 5px 13px; }
-.projects-toolbar { max-width: 860px; margin: 0 auto 12px; }
+.projects-toolbar { margin: 0 0 12px; }
 .projects-search { width: 100%; height: 34px; padding: 0 12px; border: 1px solid var(--hairline); border-radius: 10px; background: var(--surface); color: var(--ink); font: inherit; font-size: 0.875rem; }
-.projects-list { display: flex; flex-direction: column; gap: 12px; max-width: 860px; margin: 0 auto; }
+.projects-list { display: flex; flex-direction: column; gap: 12px; }
 .proj-card { background: var(--surface); border-radius: 14px; box-shadow: var(--shadow-card); padding: 12px 14px; min-width: 0; }
 .proj-card.drop-target { outline: 2px dashed var(--accent); outline-offset: -2px; }
 .proj-head { display: flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer; }

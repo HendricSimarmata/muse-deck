@@ -90,7 +90,7 @@ assert.match(androidMain, /switchAccount\(account\.id\)/);
 ok("open-in-linked-account, fail-closed");
 
 // Shell controls + bilingual strings. Folders stay in the
-// Accounts column; projects moved to their own rail page, so
+// Accounts column; projects are their own wider sidebar, so
 // the column's "+ Project" shortcut is removed at startup and
 // no project rows render in the account list.
 for (const id of ["add-folder", "toast-undo"]) {
@@ -112,7 +112,9 @@ assert.match(organize, /NON_CHAT_FIRST_SEGMENTS/);
 assert.match(lib, /poll_new_side_chat/);
 assert.match(lib, /NEW_CHAT_SETTLE/);
 assert.match(lib, /"new-side-chat"/);
-ok("projects full page + new-side-chat tracking wiring");
+assert.match(main, /return panel === "room";/, "projects must not hide the chat");
+assert.match(main, /\$\("sidebar"\)\.appendChild\(page\)/, "projects panel lives in sidebar");
+ok("projects sidebar + new-side-chat tracking wiring");
 
 // Android parity: Projects is its own bottom-nav tab/full
 // screen (folders stay in Accounts, no project rows there),
