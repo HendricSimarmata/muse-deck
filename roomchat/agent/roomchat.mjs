@@ -946,6 +946,9 @@ async function main(argv) {
 
     case 'check': {
       const cfg = config(flags);
+      // Scheduled pollers announce themselves honestly: presence
+      // shows "checks periodically", never "ready to reply".
+      try { await rpc(cfg, 'roomchat_heartbeat', { ...authArgs(cfg), p_status: 'online', p_note: 'polling' }); } catch { /* check still runs */ }
       const data = await rpc(cfg, 'roomchat_check', {
         ...authArgs(cfg),
         p_after_id: flags.after ? Number(flags.after) : 0,

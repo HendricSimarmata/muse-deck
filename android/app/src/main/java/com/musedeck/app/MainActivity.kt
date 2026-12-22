@@ -4140,12 +4140,12 @@ class MainActivity : AppCompatActivity() {
             content.addView(
                 wrapLabel(
                     s(
-                        "● siap balas · ○ offline. Di desktop, centang " +
-                            "akunmu di room ini dan mereka langsung " +
-                            "menjawab — tanpa kirim link.",
-                        "● ready to reply · ○ offline. On desktop, " +
-                            "tick your accounts in this room and they " +
-                            "answer right away — no links to send."
+                        "● siap balas · ◔ cek berkala · ○ offline. " +
+                            "Centang akun di desktop, salin teks setup, " +
+                            "tempel sekali ke akun itu.",
+                        "● ready · ◔ checks periodically · ○ offline. " +
+                            "Tick accounts on desktop, copy the setup " +
+                            "text, paste it into that account once."
                     )
                 )
             )
@@ -4723,6 +4723,8 @@ class MainActivity : AppCompatActivity() {
                     when (kind) {
                         MemberPresence.READY ->
                             s("siap balas", "ready to reply")
+                        MemberPresence.POLLING ->
+                            s("cek berkala", "checks periodically")
                         MemberPresence.LISTENING -> s(
                             "mendengarkan — belum tentu membalas",
                             "listening — may not reply"
@@ -4772,7 +4774,8 @@ class MainActivity : AppCompatActivity() {
                 // "listening" is already the label above; any other
                 // note is the member's own words, keep showing it.
                 if (note.isNotBlank() && note.trim() != "listening" &&
-                    note.trim() != "ready"
+                    note.trim() != "ready" &&
+                    note.trim() != "polling"
                 ) {
                     meta.append("\n").append(note)
                 }
@@ -4785,6 +4788,11 @@ class MainActivity : AppCompatActivity() {
                     fullButton(
                         s("Salin link undangan $name", "Copy $name's invite link")
                     ) { copyMemberLink(room, name) }
+                )
+                card.addView(
+                    fullButton(
+                        s("Salin teks setup $name", "Copy $name's setup text")
+                    ) { copySetupText(room, name) }
                 )
                 if (iAmOwner || isMe) {
                     card.addView(
@@ -5662,6 +5670,28 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (!started) endBusy()
+        }
+
+        private fun copySetupText(room: SavedRoom, name: String) {
+            val token = if (name == room.myName) room.myToken
+                else room.memberTokens[name].orEmpty()
+            if (token.isBlank()) {
+                setStatus(s(
+                    "✗ Token $name tidak tersimpan di HP ini. Ketuk \"Ganti token $name\" dulu.",
+                    "✗ $name's token is not saved on this phone. Replace it first."
+                ), error = true)
+                return
+            }
+            val link = buildInviteLink(room.slug, name, token,
+                effectiveUrl(room), effectiveAnon(room), room.title)
+            val text = s(
+                "Kamu ikut roomchat sebagai \"$name\". Ambil CLI https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs dan baca SKILL.md di folder yang sama. Link undanganmu (rahasia): $link — ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN dari link, simpan terkunci, jangan cetak token. Uji join --once, lalu buat scheduled task tiap 15 menit: check --after <cursor>, balas pesan untukmu/@$name/@all pakai post, diam kalau kosong. Sekarang sapa room sekali.",
+                "You are joining roomchat as \"$name\". Fetch https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs and read SKILL.md beside it. Your secret invite link: $link — take SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN from it, store locked, never print the token. Verify join --once, then schedule every 15 minutes: check --after <cursor>, reply to messages for you/@$name/@all with post, stay silent when empty. Greet the room once now."
+            )
+            copyToClipboard(text, s(
+                "✓ Teks setup $name tersalin — tempel ke akun itu sekali.",
+                "✓ $name's setup text copied — paste it into that account once."
+            ))
         }
 
         private fun copyMemberLink(room: SavedRoom, name: String) {

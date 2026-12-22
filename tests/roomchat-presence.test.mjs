@@ -138,15 +138,15 @@ ok("schema: room_info + presence both return note/last_seen_at");
 // Android twin: same three states/marks/buckets + bilingual labels.
 const kt = read("android/app/src/main/java/com/musedeck/app/Roomchat.kt");
 const main = read("android/app/src/main/java/com/musedeck/app/MainActivity.kt");
-assert.match(kt, /enum class MemberPresence \{ READY, LISTENING, ONLINE, OFFLINE \}/);
+assert.match(kt, /enum class MemberPresence \{ READY, POLLING, LISTENING, ONLINE, OFFLINE \}/);
 assert.match(kt, /note\?\.trim\(\) == "listening" -> MemberPresence\.LISTENING/);
 assert.match(kt, /MemberPresence\.ONLINE -> "◐"/);
 assert.match(kt, /fun lastSeenAgo\(lastSeenAt: String\?, nowMs: Long\)/);
 for (const s of ["siap balas", "ready to reply",
   "mendengarkan — belum tentu membalas", "listening — may not reply",
   "online — belum mendengarkan", "online — not listening yet",
-  "terakhir terlihat", "last seen", "centang",
-  "tick your accounts"]) {
+  "terakhir terlihat", "last seen", "cek berkala",
+  "checks periodically", "Centang akun", "Tick accounts"]) {
   assert.ok(main.includes(s), `Android label missing: ${s}`);
 }
 assert.match(main, /member\.optString\("last_seen_at"\)/);

@@ -93,8 +93,16 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomMembersHint: { en: "● ready to reply · ○ offline. Tick your accounts below and they answer here — no links to send.", id: "● siap balas · ○ offline. Centang akunmu di bawah, mereka langsung menjawab di sini — tanpa kirim link." },
   roomNoMembers: { en: "No members loaded yet. Open a room and they appear here.", id: "Member belum termuat. Buka room dan mereka muncul di sini." },
   roomReady: { en: "ready to reply", id: "siap balas" },
+  roomPolling: { en: "checks periodically", id: "cek berkala" },
+  roomSetupOn: { en: "✓ In the room: {names}. Paste the setup text into each account once; they poll and reply on their own.", id: "✓ Ikut room: {names}. Tempel teks setup ke tiap akun sekali; mereka cek berkala dan balas sendiri." },
+  roomSetupOff: { en: "Tick an account, copy its setup text, paste it into that account once.", id: "Centang akun, salin teks setup-nya, tempel ke akun itu sekali." },
+  roomSetupStep: { en: "1) Copy  2) Open {name}  3) Paste and send once. After that it checks this room every 15 minutes by itself.", id: "1) Salin  2) Buka {name}  3) Tempel dan kirim sekali. Sesudah itu dia cek room ini tiap 15 menit sendiri." },
+  roomSetupCopy: { en: "Copy setup text", id: "Salin teks setup" },
+  roomSetupCopied: { en: "✓ Setup text copied — paste it into {name} and send.", id: "✓ Teks setup tersalin — tempel ke {name} lalu kirim." },
+  roomSetupAdded: { en: "✓ {name} added — copy its setup text below.", id: "✓ {name} ditambah — salin teks setup-nya di bawah." },
+  roomSetupPreparing: { en: "Preparing setup text…", id: "Menyiapkan teks setup…" },
   roomBridgeTitle: { en: "Who joins this room?", id: "Siapa yang ikut room ini?" },
-  roomBridgeHint: { en: "Tick an account and it joins right away; untick and it leaves. You can change this any time, even while the bridge is on. Mention @name to ask only that account.", id: "Centang akun, langsung ikut; hilangkan centang, langsung keluar. Bisa diubah kapan pun, walau jembatan sedang nyala. Sebut @nama untuk bertanya ke akun itu saja." },
+  roomBridgeHint: { en: "Tick an account, copy its setup text, paste it into that account once. It then polls this room and replies by itself. Untick to remove it.", id: "Centang akun, salin teks setup-nya, tempel ke akun itu sekali. Sesudah itu dia cek room dan balas sendiri. Hilangkan centang untuk mengeluarkan." },
   roomBridgeStart: { en: "Start bridge", id: "Mulai jembatan" },
   roomBridgeStop: { en: "Stop bridge", id: "Stop jembatan" },
   roomBridgeOn: { en: "✓ In the room: {names}. Send a message and they answer here.", id: "✓ Ikut room: {names}. Kirim pesan, mereka menjawab di sini." },
@@ -1253,6 +1261,7 @@ export function uiLanguage(): UiLanguage {
   return current;
 }
 
+export function getUiLanguage(): UiLanguage { return uiLanguage(); }
 export function setUiLanguage(language: UiLanguage) {
   current = language;
   document.documentElement.lang = language === "id" ? "id" : "en";
