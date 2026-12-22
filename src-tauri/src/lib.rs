@@ -4950,7 +4950,6 @@ async fn broadcast_to_account(
         .map_err(|e| format!("Could not deliver: {e}"))
 }
 
-
 /// In-app room bridge: ask one account in its own chat and return
 /// its reply text. The page script (bridge.rs) injects the prompt
 /// and watches for a stable reply; Rust polls its state. Same

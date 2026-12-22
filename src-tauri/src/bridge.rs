@@ -89,9 +89,7 @@ pub fn ask_script(prompt: &str, nonce: &str) -> String {
 /// JS reading one bridge job's state as JSON (for eval callback).
 pub fn poll_script(nonce: &str) -> String {
     let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        "JSON.stringify((window.__mdBridge || {{}})[{nonce_json}] || {{status:'missing'}})"
-    )
+    format!("JSON.stringify((window.__mdBridge || {{}})[{nonce_json}] || {{status:'missing'}})")
 }
 
 #[cfg(test)]
