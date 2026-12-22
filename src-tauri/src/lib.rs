@@ -4966,7 +4966,12 @@ async fn bridge_ask(app: AppHandle, account_id: String, prompt: String) -> Resul
             state.machine.lock().unwrap().traffic_allowed() && !*state.locked.lock().unwrap();
         let store = state.store.lock().unwrap();
         (
-            store.state.accounts.iter().find(|a| a.id == account_id).cloned(),
+            store
+                .state
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .cloned(),
             allowed,
         )
     };
@@ -4981,7 +4986,16 @@ async fn bridge_ask(app: AppHandle, account_id: String, prompt: String) -> Resul
     let webview = app
         .get_webview(&account_label(&account.id))
         .ok_or("Account view not ready.")?;
-    let nonce = format!("b{}-{}", now_secs(), account.id.chars().filter(|c| c.is_alphanumeric()).take(12).collect::<String>());
+    let nonce = format!(
+        "b{}-{}",
+        now_secs(),
+        account
+            .id
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(12)
+            .collect::<String>()
+    );
     webview
         .eval(bridge::ask_script(&prompt, &nonce))
         .map_err(|e| format!("Could not deliver: {e}"))?;
@@ -5008,7 +5022,12 @@ async fn bridge_ask(app: AppHandle, account_id: String, prompt: String) -> Resul
         };
         match v.get("status").and_then(|x| x.as_str()) {
             Some("done") => {
-                let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let text = v
+                    .get("text")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 if text.is_empty() {
                     return Err("The account replied with no readable text.".into());
                 }

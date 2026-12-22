@@ -131,6 +131,17 @@ updating must never be forced through onboarding.
   Never present listening as can-reply; keep desktop/Android
   presence states in sync (tests/roomchat-presence.test.mjs,
   tests/roomchat-wait.test.mjs).
+- In-app room bridge (`src-tauri/src/bridge.rs`, room page
+  "Agents from my accounts"): the app drives chosen accounts
+  itself — new room message -> inject into that account's chat
+  (`bridge_ask`, same gates as broadcast: awake, route proven,
+  unlocked) -> capture the stable reply text -> post as its
+  auto-created member. No invite link for accounts in the app;
+  links stay the fallback for external agents. Bridged replies
+  never retrigger (loop guard), parallel asks at once, chain/
+  single asks in order. Capture is heuristic DOM diff — label
+  it honestly, never claim a reply API. Android has no bridge
+  yet (desktop first).
 - Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
   decisions, prompt on first use (Allow once memory-only, Always/Block
   stored + revocable), only `muse.ai` hosts may prompt. Granting the
