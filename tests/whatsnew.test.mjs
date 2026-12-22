@@ -38,3 +38,13 @@ assert.equal(
 ok("next feature release re-arms the tour exactly once");
 
 console.log(`\nALL ${passed} CHECKS PASSED`);
+
+// Smart auto-approve step exists, EN+ID, targets a visible element.
+import { readFileSync } from "node:fs";
+const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+const i18n = readFileSync(new URL("../src/i18n.ts", import.meta.url), "utf8");
+assert.match(main, /whatsNewSmartTitle/);
+assert.match(main, /target: "#decision-bell", titleKey: "whatsNewSmartTitle"/);
+assert.match(i18n, /Smart auto-approve \(DWYOR\)/);
+assert.match(i18n, /Auto-approve smart \(DWYOR\)/);
+ok("smart auto-approve whats-new step EN+ID, visible target");

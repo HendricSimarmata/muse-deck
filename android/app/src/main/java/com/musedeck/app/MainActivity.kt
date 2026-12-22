@@ -11008,6 +11008,31 @@ class MainActivity : AppCompatActivity() {
             )
         ),
         TourStep(
+            s(
+                "Auto-approve smart (DWYOR)",
+                "Smart auto-approve (DWYOR)"
+            ),
+            s(
+                "Pegal mantengin kartu persetujuan? Buka " +
+                    "dialog auto-approve akun, nyalakan " +
+                    "Auto-approve lalu Mode smart: kartu " +
+                    "risiko rendah (buka situs, unduh) " +
+                    "approve sendiri. Kartu destruktif dan " +
+                    "uang selalu menunggumu; kirim/posting/" +
+                    "unggah tetap butuh kepercayaan. Mati " +
+                    "secara bawaan, tiap klik tercatat — " +
+                    "DWYOR, risiko tanggung sendiri.",
+                "Tired of babysitting approval cards? Open " +
+                    "an account's auto-approve dialog, turn " +
+                    "on Auto-approve then Smart mode: " +
+                    "low-risk cards (open site, download) " +
+                    "approve themselves. Destructive and " +
+                    "money cards always wait; send/post/" +
+                    "upload still need trust. Off by " +
+                    "default, every click logged — DWYOR."
+            )
+        ),
+        TourStep(
             s("Privasi + File + Setelan", "Privacy + Files + Settings"),
             s(
                 "Tab Privasi berisi kartu rute, switch VPN, " +

@@ -5238,6 +5238,7 @@ const WHATS_NEW_STEPS: TourStep[] = [
   { target: "#rail", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody", panel: "accounts" },
   { target: ".accounts", titleKey: "whatsNewHubTitle", bodyKey: "whatsNewHubBody", panel: "accounts" },
   { target: "#decision-bell", titleKey: "whatsNewInboxTitle", bodyKey: "whatsNewInboxBody", panel: "accounts" },
+  { target: "#decision-bell", titleKey: "whatsNewSmartTitle", bodyKey: "whatsNewSmartBody", panel: "accounts" },
   {
     target: "#privacy-box",
     titleKey: "whatsNewPrivacyTitle",

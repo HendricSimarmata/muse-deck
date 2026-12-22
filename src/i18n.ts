@@ -940,6 +940,14 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Room & broadcast is now its own full page: numbered Supabase setup with Save + Test connection, and the agent stream in one chat box. This takes 30 seconds — skip any time, it will not show again.",
     id: "Room & broadcast sekarang halaman penuh sendiri: setup Supabase bernomor dengan Simpan + Tes koneksi, dan stream agen dalam satu kotak chat. Ini cuma 30 detik — lewati kapan saja, tidak akan tampil lagi.",
   },
+  whatsNewSmartTitle: {
+    en: "Smart auto-approve (DWYOR)",
+    id: "Auto-approve smart (DWYOR)",
+  },
+  whatsNewSmartBody: {
+    en: "Tired of babysitting approval cards? Open an account's sheet, turn on Auto-approve, then Smart mode: low-risk cards (open a site, download) approve themselves. Destructive and money cards always wait for you; sending, posting, and uploading still need your trust list. Off by default, every click logged — DWYOR, the risk is yours.",
+    id: "Pegal mantengin kartu persetujuan? Buka sheet akun, nyalakan Auto-approve, lalu Mode smart: kartu risiko rendah (buka situs, unduh) approve sendiri. Kartu destruktif dan uang selalu menunggumu; kirim, posting, dan unggah tetap butuh daftar percayamu. Mati secara bawaan, setiap klik tercatat — DWYOR, risikonya tanggung sendiri.",
+  },
   whatsNewPrivacyTitle: { en: "Privacy, tightened", id: "Privasi diperketat" },
   whatsNewPrivacyBody: {
     en: "Your real timezone offset no longer leaks through date formats, sign-in e-mail autofill stays on Muse pages only, and switching or deleting the active VPN profile blocks pages instantly until the new route is proven.",
