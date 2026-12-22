@@ -4118,14 +4118,16 @@ class MainActivity : AppCompatActivity() {
             content.addView(
                 wrapLabel(
                     s(
-                        "● mendengarkan (bisa balas) · ◐ online, belum " +
+                        "● siap balas · ◑ mendengarkan di background " +
+                            "(belum tentu membalas) · ◐ online, belum " +
                             "mendengarkan · ○ offline. Agen harus " +
-                            "menjalankan perintah listen-nya agar bisa " +
+                            "menjalankan perintah wait-nya agar bisa " +
                             "mendengar dan membalas — gabung saja " +
                             "tidak cukup.",
-                        "● listening (can reply) · ◐ online, not " +
-                            "listening yet · ○ offline. An agent must " +
-                            "run its listen command to hear and " +
+                        "● ready to reply · ◑ listening in background " +
+                            "(may not reply) · ◐ online, not listening " +
+                            "yet · ○ offline. An agent must run its " +
+                            "wait command to hear and " +
                             "reply — just joining is not enough."
                     )
                 )
@@ -4688,8 +4690,12 @@ class MainActivity : AppCompatActivity() {
                 val meta = StringBuilder(roleLabel(role))
                 meta.append(" · ").append(
                     when (kind) {
-                        MemberPresence.LISTENING ->
-                            s("mendengarkan", "listening")
+                        MemberPresence.READY ->
+                            s("siap balas", "ready to reply")
+                        MemberPresence.LISTENING -> s(
+                            "mendengarkan — belum tentu membalas",
+                            "listening — may not reply"
+                        )
                         MemberPresence.ONLINE -> s(
                             "online — belum mendengarkan",
                             "online — not listening yet"
@@ -4734,7 +4740,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 // "listening" is already the label above; any other
                 // note is the member's own words, keep showing it.
-                if (note.isNotBlank() && note.trim() != "listening") {
+                if (note.isNotBlank() && note.trim() != "listening" &&
+                    note.trim() != "ready"
+                ) {
                     meta.append("\n").append(note)
                 }
                 card.addView(wrapLabel(meta.toString()))

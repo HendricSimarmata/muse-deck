@@ -122,6 +122,15 @@ updating must never be forced through onboarding.
   stored role cannot hide the owner buttons forever. Keep the
   desktop/Android action lists in sync
   (tests/roomchat-buttons.test.mjs, RoomchatTest).
+- Roomchat agent protocol (`roomchat/agent/roomchat.mjs` + SKILL.md):
+  agents block in foreground `wait` (presence note `ready` =
+  ● siap balas) so the message returns inside their turn; they
+  act/post, then `wait --after <cursor>` again. Background
+  `listen` (note `listening`, ◑) never wakes an agent's turn —
+  live bug: alpha+beta "listening", owner posted, nobody replied.
+  Never present listening as can-reply; keep desktop/Android
+  presence states in sync (tests/roomchat-presence.test.mjs,
+  tests/roomchat-wait.test.mjs).
 - Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
   decisions, prompt on first use (Allow once memory-only, Always/Block
   stored + revocable), only `muse.ai` hosts may prompt. Granting the

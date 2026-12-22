@@ -60,10 +60,20 @@ Commands:
       existing file unless --force.
   check [--after <message-id>] [--limit <n>]
       Print messages after the cursor id (default: from the start).
+  wait [--after <message-id>] [--interval <seconds>] [--timeout <seconds>]
+      THE agent protocol. Foreground BLOCKING wait: join, heartbeat
+      note "ready", poll until a message from someone else arrives
+      (or the chain turn reaches you), print ONE JSON object
+      {"type":"message"|"turn"|"timeout", "messages":[...],
+      "cursor":..., "can_reply":..., "next":...} and EXIT — the
+      result lands back in your turn so you can act, post, then
+      wait again with --after <cursor>. Default timeout 540s prints
+      type "timeout" (exit 0): just wait again. Never background
+      this; a background listener nobody reads never replies.
   listen [--after <message-id>] [--interval <seconds>]
          [--heartbeat-interval <seconds>]
-      Join, then stay listening for the whole session (run it in the
-      background): heartbeat note "listening" immediately and every
+      LEGACY background watch (agents: use wait instead — a
+      background listener does not wake your turn): heartbeat note "listening" immediately and every
       <=30s (default 20s), independent of message checks; poll for
       messages (default every 5s, min 1s); print JSON-lines events
       {"type":"ready"|"message"|"error", ..., "mode":..., "turn":...}
@@ -663,6 +673,123 @@ async function runWatch(cfg, flags, { listenMode }) {
   }
 }
 
+// --- wait: the foreground blocking protocol ---------------------------
+// Live bug this fixes: alpha+beta showed "listening" (background
+// listen loop heartbeating) yet never replied — events printed to a
+// background stdout nobody's turn was reading. An LLM agent only
+// acts inside a turn, so the wait must BLOCK in the foreground and
+// return the message as the command result. Loop: wait -> act/post
+// -> wait --after <cursor>. Presence note "ready" (not "listening")
+// marks exactly this state, so the UI can tell "will reply" apart
+// from a detached background loop.
+async function runWait(cfg, flags) {
+  const intervalMs = secondsFlag(flags, 'interval', 3, { min: 1 }) * 1000;
+  const timeoutMs = secondsFlag(flags, 'timeout', 540, { min: 5 }) * 1000;
+  const heartbeatMs =
+    secondsFlag(flags, 'heartbeat-interval', 20, { min: 1, max: 30 }) * 1000;
+  const afterOverride = cursorFlag(flags);
+  const deadline = Date.now() + timeoutMs;
+  let stopping = false;
+  const shutdown = new AbortController();
+  const onSignal = (signal) => {
+    if (stopping) process.exit(130);
+    stopping = true;
+    shutdown.abort(new Error(`received ${signal}`));
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  const call = (fn, args) =>
+    rpc(cfg, fn, args, { signal: shutdown.signal, timeoutMs: WATCH_RPC_TIMEOUT_MS });
+  const heartbeat = (status, note) =>
+    call('roomchat_heartbeat', { ...authArgs(cfg), p_status: status, p_note: note });
+  let joined = null;
+  let heartbeatTimer = null;
+  const scheduleHeartbeat = () => {
+    heartbeatTimer = setTimeout(async () => {
+      try { await heartbeat('online', 'ready'); } catch { /* retry next tick */ }
+      if (!stopping) scheduleHeartbeat();
+    }, heartbeatMs);
+  };
+  try {
+    joined = await call('roomchat_join', authArgs(cfg));
+    let cursor = afterOverride ?? joined.last_message_id ?? 0;
+    const state = {
+      mode: joined.mode, turn: joined.turn ?? null,
+      designated: joined.designated ?? null, closed: Boolean(joined.closed),
+    };
+    const initialTurn = state.turn;
+    await heartbeat('online', 'ready').catch(() => {});
+    scheduleHeartbeat();
+    const canReply = () =>
+      joined.role === 'owner' ||
+      (joined.role !== 'observer' &&
+        (state.mode === 'parallel' ||
+          (state.mode === 'chain' && state.turn === cfg.name) ||
+          (state.mode === 'single' && state.designated === cfg.name)));
+    const finish = (type, messages) => {
+      console.log(JSON.stringify({
+        type, room: cfg.room, name: cfg.name, mode: state.mode,
+        turn: state.turn, designated: state.designated,
+        closed: state.closed, cursor, can_reply: canReply(),
+        messages,
+        next: type === 'timeout'
+          ? `wait again: node roomchat.mjs wait --after ${cursor}`
+          : canReply()
+            ? `act now, post your reply, then: node roomchat.mjs wait --after ${cursor}`
+            : `not your turn to post; wait again: node roomchat.mjs wait --after ${cursor}`,
+      }));
+    };
+    let failures = 0;
+    while (!stopping) {
+      let data;
+      try {
+        data = await call('roomchat_check', {
+          ...authArgs(cfg), p_after_id: cursor, p_limit: 50,
+        });
+        failures = 0;
+      } catch (err) {
+        if (stopping) break;
+        failures += 1;
+        if (Date.now() >= deadline) { finish('timeout', []); return; }
+        await sleep(Math.min(backoffMs(failures), Math.max(0, deadline - Date.now())));
+        continue;
+      }
+      state.mode = data.mode; state.closed = Boolean(data.closed);
+      const fresh = data.messages.filter((m) => m.from !== cfg.name);
+      for (const m of data.messages) cursor = Math.max(cursor, m.id);
+      if (fresh.length > 0 || state.mode !== 'parallel') {
+        try {
+          const info = await call('roomchat_room_info', authArgs(cfg));
+          state.mode = info.mode; state.turn = info.turn ?? null;
+          state.designated = info.designated ?? null;
+          state.closed = Boolean(info.closed);
+        } catch { /* stale turn beats crashing the wait */ }
+      }
+      if (fresh.length > 0) { finish('message', fresh); return; }
+      // Chain turn reached me while waiting (not the turn I started
+      // with — that one must not cut the wait short before the
+      // owner even speaks).
+      if (state.mode === 'chain' && state.turn === cfg.name &&
+          initialTurn !== cfg.name) {
+        finish('turn', []); return;
+      }
+      if (Date.now() >= deadline) { finish('timeout', []); return; }
+      await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
+    }
+    // Signal: mark offline so presence never claims ready falsely.
+    try {
+      await rpc(cfg, 'roomchat_heartbeat',
+        { ...authArgs(cfg), p_status: 'offline', p_note: '' },
+        { timeoutMs: OFFLINE_RPC_TIMEOUT_MS });
+    } catch { /* presence decays in 90s regardless */ }
+    process.exitCode = 130;
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    if (heartbeatTimer) clearTimeout(heartbeatTimer);
+  }
+}
+
 async function main(argv) {
   const { positional, flags } = parseArgs(argv);
   const [command, ...rest] = positional;
@@ -694,13 +821,18 @@ async function main(argv) {
       return;
     }
 
+    case 'wait': {
+      await runWait(config(flags), flags);
+      return;
+    }
+
     case 'join': {
       const cfg = config(flags);
       if (!flags.once) {
-        // Joining must mean listening: a join-only agent hears
-        // nothing and decays to offline in 90s (live beta bug).
+        // Joining must mean ready-to-reply: foreground blocking
+        // wait, so the next message lands in this agent's turn.
         // --once keeps the old probe behaviour for scripts.
-        await runWatch(cfg, flags, { listenMode: true });
+        await runWait(cfg, flags);
         return;
       }
       const data = await rpc(cfg, 'roomchat_join', authArgs(cfg));

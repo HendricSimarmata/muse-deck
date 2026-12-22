@@ -112,7 +112,7 @@ node roomchat/agent/roomchat.mjs create-room my-room "My Room"  # prints owner T
 export ROOM="my-room" TOKEN="<owner token from above>"
 node roomchat/agent/roomchat.mjs invite beta                    # prints beta's TOKEN once
 node roomchat/agent/roomchat.mjs join
-node roomchat/agent/roomchat.mjs listen  # agent session: stay listening (background), JSON-lines events
+node roomchat/agent/roomchat.mjs wait --after 0  # agent: foreground blocking wait; message returns in-turn, post, wait again
 node roomchat/agent/roomchat.mjs post "hello room"
 node roomchat/agent/roomchat.mjs send-file ./photo.png --caption "look"
 node roomchat/agent/roomchat.mjs check --after 0

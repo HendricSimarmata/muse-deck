@@ -410,7 +410,7 @@ fun roleFromPresence(
  * online with an empty note, so online alone must never read
  * as "can reply"; a stale "listening" note offline is offline.
  */
-enum class MemberPresence { LISTENING, ONLINE, OFFLINE }
+enum class MemberPresence { READY, LISTENING, ONLINE, OFFLINE }
 
 fun memberPresence(
     online: Boolean,
@@ -418,13 +418,15 @@ fun memberPresence(
     revoked: Boolean = false
 ): MemberPresence = when {
     !online || revoked -> MemberPresence.OFFLINE
+    note?.trim() == "ready" -> MemberPresence.READY
     note?.trim() == "listening" -> MemberPresence.LISTENING
     else -> MemberPresence.ONLINE
 }
 
 fun memberPresenceMark(presence: MemberPresence): String =
     when (presence) {
-        MemberPresence.LISTENING -> "●"
+        MemberPresence.READY -> "●"
+        MemberPresence.LISTENING -> "◑"
         MemberPresence.ONLINE -> "◐"
         MemberPresence.OFFLINE -> "○"
     }

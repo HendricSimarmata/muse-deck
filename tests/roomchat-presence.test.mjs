@@ -52,6 +52,8 @@ ok("parseMember normalizes room_info/presence rows, old rows degrade");
 
 // The three honest states; stale listening note offline is offline.
 assert.equal(room.memberPresence(
+  { online: true, note: "ready", revoked: false }), "ready");
+assert.equal(room.memberPresence(
   { online: true, note: "listening", revoked: false }), "listening");
 assert.equal(room.memberPresence(
   { online: true, note: "", revoked: false }), "online");
@@ -61,10 +63,11 @@ assert.equal(room.memberPresence(
   { online: false, note: "listening", revoked: false }), "offline");
 assert.equal(room.memberPresence(
   { online: true, note: "listening", revoked: true }), "offline");
-assert.equal(room.memberPresenceMark("listening"), "●");
+assert.equal(room.memberPresenceMark("ready"), "●");
+assert.equal(room.memberPresenceMark("listening"), "◑");
 assert.equal(room.memberPresenceMark("online"), "◐");
 assert.equal(room.memberPresenceMark("offline"), "○");
-ok("listening / online-not-listening / offline + ● ◐ ○ marks");
+ok("ready / listening / online / offline + ● ◑ ◐ ○ marks");
 
 // Old room_info (no note field) + presence merge keeps it honest.
 const merged = room.mergePresenceNotes(
@@ -92,8 +95,10 @@ ok("lastSeenAgo buckets justNow/minutes/hours/days, junk -> null");
 const member = (over) => ({ name: "Bot", role: "agent", online: true,
   revoked: false, note: "", lastSeenAt: null, ...over });
 i18n.setUiLanguage("en");
+assert.equal(room.memberPresenceLabel(member({ note: "ready" })),
+  "ready to reply");
 assert.equal(room.memberPresenceLabel(member({ note: "listening" })),
-  "listening");
+  "listening — may not reply");
 assert.equal(room.memberPresenceLabel(member({})),
   "online — not listening yet");
 assert.match(room.memberPresenceLabel(member({ online: false,
@@ -102,13 +107,15 @@ assert.match(room.memberPresenceLabel(member({ online: false,
 assert.equal(room.memberPresenceLabel(member({ online: false })),
   "offline");
 i18n.setUiLanguage("id");
+assert.equal(room.memberPresenceLabel(member({ note: "ready" })),
+  "siap balas");
 assert.equal(room.memberPresenceLabel(member({ note: "listening" })),
-  "mendengarkan");
+  "mendengarkan — belum tentu membalas");
 assert.equal(room.memberPresenceLabel(member({})),
   "online — belum mendengarkan");
-assert.match(i18n.t("roomMembersHint"), /perintah listen/);
+assert.match(i18n.t("roomMembersHint"), /perintah wait/);
 i18n.setUiLanguage("en");
-assert.match(i18n.t("roomMembersHint"), /listen command/);
+assert.match(i18n.t("roomMembersHint"), /wait command/);
 ok("EN+ID labels: listening / not listening yet / offline+last seen");
 
 // Schema contract: room_info members expose note + last_seen_at
@@ -131,14 +138,15 @@ ok("schema: room_info + presence both return note/last_seen_at");
 // Android twin: same three states/marks/buckets + bilingual labels.
 const kt = read("android/app/src/main/java/com/musedeck/app/Roomchat.kt");
 const main = read("android/app/src/main/java/com/musedeck/app/MainActivity.kt");
-assert.match(kt, /enum class MemberPresence \{ LISTENING, ONLINE, OFFLINE \}/);
+assert.match(kt, /enum class MemberPresence \{ READY, LISTENING, ONLINE, OFFLINE \}/);
 assert.match(kt, /note\?\.trim\(\) == "listening" -> MemberPresence\.LISTENING/);
 assert.match(kt, /MemberPresence\.ONLINE -> "◐"/);
 assert.match(kt, /fun lastSeenAgo\(lastSeenAt: String\?, nowMs: Long\)/);
-for (const s of ["mendengarkan", "listening",
+for (const s of ["siap balas", "ready to reply",
+  "mendengarkan — belum tentu membalas", "listening — may not reply",
   "online — belum mendengarkan", "online — not listening yet",
-  "terakhir terlihat", "last seen", "perintah listen",
-  "listen command"]) {
+  "terakhir terlihat", "last seen", "perintah wait",
+  "wait command"]) {
   assert.ok(main.includes(s), `Android label missing: ${s}`);
 }
 assert.match(main, /member\.optString\("last_seen_at"\)/);

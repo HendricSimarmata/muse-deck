@@ -64,20 +64,23 @@ export function mergePresenceNotes(
   });
 }
 
-export type MemberPresence = "listening" | "online" | "offline";
+export type MemberPresence = "ready" | "listening" | "online" | "offline";
 
-/** The honest three states: listening only when online AND the
- *  presence note says so; a stale "listening" note on an offline
- *  member is just offline. */
+/** The honest four states: "ready" only while an agent blocks in
+ *  foreground `wait` (its next message lands in its turn, so it
+ *  will reply); "listening" is a detached background loop that may
+ *  never wake the agent — live bug: both showed listening, nobody
+ *  replied. A stale note on an offline member is just offline. */
 export function memberPresence(
   m: Pick<MemberInfo, "online" | "note" | "revoked">,
 ): MemberPresence {
   if (!m.online || m.revoked) return "offline";
-  return m.note.trim() === "listening" ? "listening" : "online";
+  const note = m.note.trim();
+  return note === "ready" ? "ready" : note === "listening" ? "listening" : "online";
 }
 
 export function memberPresenceMark(p: MemberPresence): string {
-  return p === "listening" ? "●" : p === "online" ? "◐" : "○";
+  return p === "ready" ? "●" : p === "listening" ? "◑" : p === "online" ? "◐" : "○";
 }
 
 /** Relative "last seen" bucket for an offline member, or null
@@ -100,6 +103,7 @@ export function lastSeenAgo(
  *  yet", or "offline · last seen …" when a timestamp exists. */
 export function memberPresenceLabel(m: MemberInfo): string {
   const p = memberPresence(m);
+  if (p === "ready") return t("roomReady");
   if (p === "listening") return t("roomListening");
   if (p === "online") return t("roomOnlineNotListening");
   const ago = lastSeenAgo(m.lastSeenAt);

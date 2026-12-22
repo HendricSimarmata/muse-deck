@@ -296,6 +296,10 @@ class RoomchatTest {
         // Joined once, then silent: online with an empty note is
         // NOT listening; a stale listening note offline is offline.
         assertEquals(
+            MemberPresence.READY,
+            memberPresence(online = true, note = "ready")
+        )
+        assertEquals(
             MemberPresence.LISTENING,
             memberPresence(online = true, note = "listening")
         )
@@ -317,7 +321,8 @@ class RoomchatTest {
                 online = true, note = "listening", revoked = true
             )
         )
-        assertEquals("●", memberPresenceMark(MemberPresence.LISTENING))
+        assertEquals("●", memberPresenceMark(MemberPresence.READY))
+        assertEquals("◑", memberPresenceMark(MemberPresence.LISTENING))
         assertEquals("◐", memberPresenceMark(MemberPresence.ONLINE))
         assertEquals("○", memberPresenceMark(MemberPresence.OFFLINE))
     }
