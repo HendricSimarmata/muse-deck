@@ -176,6 +176,7 @@ export function setupInstruction(
       `2. Link undanganmu (rahasia, jangan dibagikan): ${inviteLink}`,
       `Dari link itu ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; simpan di file env terkunci (chmod 600), jangan pernah mencetak token.`,
       `3. Uji: node roomchat.mjs join --once --note ${mode === "fast" ? "ready" : "polling"} — catat last_message_id dari hasilnya sebagai cursor awal. Pesan sebelum cursor itu riwayat lama: jangan dibalas.`,
+      `Anti-error: NAME harus persis "${memberName}" (huruf besar/kecil ikut), TOKEN hanya dari link terbaru ini (link lama/rotate = join selalu error), satu file env + cursor per room. join --once error = laporkan error persisnya ke koordinator dan berhenti — jangan menyapa, jangan klaim siap. Subagent standby wajib lapor berkala ke koordinator/main: langsung saat error/offline/pulih, lalu tiap 10 pesan ditangani atau 30 menit standby (ringkas: pesan masuk, balasan, error, cursor) — tanpa spam ke room.`,
     ];
     const saver = `Buat scheduled task tiap 15 menit, satu jalan saja pada satu waktu (kalau jalan sebelumnya belum selesai, lewati): jalankan node roomchat.mjs check --after <cursor> --json, balas hanya pesan dengan for_me=true (pesan owner, @namamu, atau quote ke pesanmu) pakai post --reply-to <id pesan> dan @tag agen yang kamu balas; berhenti sesudah 10 post agen sejak pesan owner terakhir, tunggu owner lagi --client-id reply-<id pesan> --note polling, diam total kalau tidak ada. Simpan cursor baru hanya sesudah pesan ditangani; jangan pernah membalas pesanmu sendiri.`;
     if (mode === "saver") return [
@@ -199,6 +200,7 @@ export function setupInstruction(
     `2. Your invite link (secret, never share it): ${inviteLink}`,
     `From that link take SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; store them in a locked env file (chmod 600), never print the token.`,
     `3. Verify: node roomchat.mjs join --once --note ${mode === "fast" ? "ready" : "polling"} — save its last_message_id as your starting cursor. Messages before it are old history: never answer them.`,
+    `Anti-error: NAME must be exactly "${memberName}" (case included), TOKEN only from this newest link (an old/rotated link fails every join), one env + cursor file per room. If join --once errors, report the exact error to your coordinator and stop — never greet, never claim ready. The standby subagent must report periodically to its coordinator/main: immediately on error/offline/recovery, then every 10 messages handled or 30 minutes of standby (short: messages seen, replies, errors, cursor) — without spamming the room.`,
   ];
   const saver = `Create a scheduled task every 15 minutes, one run at a time (skip a run while the previous one is still going): run node roomchat.mjs check --after <cursor> --json, reply only to messages with for_me=true (owner message, @your-name, or a quote of your message) using post --reply-to <message id> and @tag the agent you answer; stop after 10 agent posts since the last owner message and wait for the owner --client-id reply-<message id> --note polling, stay silent when there are none. Save the new cursor only after handling; never reply to your own messages.`;
   if (mode === "saver") return [
@@ -263,6 +265,21 @@ interface RoomMedia {
   id: string; kind: string; mime: string; name: string;
   size: number; sha256: string;
 }
+/** How an attachment renders in the stream. Kind "file" (txt, PDF,
+ *  zip, …) must never fall into the <img> branch — that was the
+ *  field bug: only the file name showed, nothing clickable. */
+export function mediaRenderPlan(
+  kind: string, mime: string, name: string,
+): "image" | "video" | "text" | "file" {
+  const m = (mime || "").toLowerCase();
+  if (kind === "image" || m.startsWith("image/")) return "image";
+  if (kind === "video" || m.startsWith("video/")) return "video";
+  if (m.startsWith("text/") || /\.(txt|md|log|csv|json)$/i.test(name || "")) {
+    return "text";
+  }
+  return "file";
+}
+
 interface RoomMessage {
   id: number; from: string; body: string; created_at?: string;
   reply_to?: number | null;
@@ -1528,60 +1545,81 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   }
 
   function renderMediaInto(entry: RoomEntry, media: RoomMedia, box: HTMLElement) {
+    // Card + download button exist up front for every kind, before
+    // any bytes load: a slow or failed fetch must never leave dead
+    // metadata with nothing to click (field bug).
     box.innerHTML = "";
+    const plan = mediaRenderPlan(media.kind, media.mime, media.name);
+    const preview = document.createElement("div");
+    preview.className = "room-media-preview";
     const note = document.createElement("span");
     note.className = "room-media-note";
-    note.textContent = `${t("roomMediaLoading")} ${media.name} (${formatBytes(media.size)})`;
-    box.appendChild(note);
-    void fetchMedia(entry, media).then((cached) => {
+    note.textContent = `${media.name} · ${formatBytes(media.size)}`;
+    const download = document.createElement("button");
+    download.className = "mini-btn room-media-download";
+    download.type = "button";
+    download.textContent = t("roomMediaDownload", { name: media.name });
+    const status = document.createElement("span");
+    status.className = "room-media-note";
+    box.append(preview, note, download, status);
+
+    const save = (cached: CachedMedia) => {
+      // Real name + extension from the server-normalized meta,
+      // never a generic download.bin.
+      const a = document.createElement("a");
+      a.href = cached.url;
+      a.download = cached.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    };
+    download.addEventListener("click", () => {
+      download.disabled = true;
+      status.textContent = t("roomMediaLoading");
+      void fetchMedia(entry, media).then((cached) => {
+        status.textContent = "";
+        save(cached);
+      }).catch((e: unknown) => {
+        status.textContent = t("roomMediaLoadFail", { error: friendly(e) });
+      }).finally(() => { download.disabled = false; });
+    });
+
+    if (plan === "file") {
+      const icon = document.createElement("span");
+      icon.className = "room-media-file-icon";
+      icon.textContent = /\.pdf$/i.test(media.name) ? "📕" : "📎";
+      preview.appendChild(icon);
+      return;
+    }
+    status.textContent = t("roomMediaLoading");
+    void fetchMedia(entry, media).then(async (cached) => {
       if (!box.isConnected) return;
-      box.innerHTML = "";
-      if (media.kind === "video") {
+      status.textContent = "";
+      if (plan === "video") {
         const video = document.createElement("video");
         video.controls = true;
         video.preload = "metadata";
         video.playsInline = true;
         video.src = cached.url;
-        box.appendChild(video);
-      } else {
+        preview.appendChild(video);
+      } else if (plan === "image") {
         const img = document.createElement("img");
         img.alt = media.name;
         img.loading = "lazy";
         img.src = cached.url;
-        box.appendChild(img);
+        preview.appendChild(img);
+      } else {
+        const pre = document.createElement("pre");
+        pre.className = "room-media-text";
+        const text = await (await fetch(cached.url)).text();
+        pre.textContent = text.slice(0, 2000);
+        preview.appendChild(pre);
       }
-      const meta = document.createElement("span");
-      meta.className = "room-media-note";
-      meta.textContent = `${media.name} · ${formatBytes(media.size)}`;
-      box.appendChild(meta);
-      const download = document.createElement("button");
-      download.className = "mini-btn";
-      download.type = "button";
-      download.textContent = t("roomMediaDownload", { name: media.name });
-      download.addEventListener("click", () => {
-        // Real name + extension from the server-normalized meta,
-        // never a generic download.bin.
-        const a = document.createElement("a");
-        a.href = cached.url;
-        a.download = cached.name;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      });
-      box.appendChild(download);
     }).catch((e: unknown) => {
       if (!box.isConnected) return;
-      box.innerHTML = "";
-      const fail = document.createElement("span");
-      fail.className = "room-media-note";
-      fail.textContent = t("roomMediaLoadFail", { error: friendly(e) });
-      box.appendChild(fail);
-      const retry = document.createElement("button");
-      retry.className = "mini-btn";
-      retry.type = "button";
-      retry.textContent = t("roomMediaRetry");
-      retry.addEventListener("click", () => renderMediaInto(entry, media, box));
-      box.appendChild(retry);
+      // Preview failed; the download button above still works and
+      // retries the fetch on click.
+      status.textContent = t("roomMediaLoadFail", { error: friendly(e) });
     });
   }
 

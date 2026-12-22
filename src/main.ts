@@ -1979,10 +1979,10 @@ function showEmailModal(account: Account) {
 function rowHeightPx(): number {
   const root =
     Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-  // Single ultra-compact density: 34px rows at the default 16px
+  // Two text lines (name + usage) need 42px at the default 16px
   // root; rem-based so large system text grows rows instead of
-  // clipping them (CSS height is max(34px, 2.125rem)).
-  return Math.max(34, Math.round(2.125 * root));
+  // clipping/overlapping them (CSS max(42px, 2.625rem) matches).
+  return Math.max(42, Math.round(2.625 * root));
 }
 
 function filteredAccounts(snap: Snapshot): Account[] {
@@ -2339,7 +2339,7 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   li.dataset.accountId = account.id;
   li.dataset.index = String(index);
   li.tabIndex = 0;
-  // One 34px line: coloured avatar (radar dot on its corner),
+  // One 42px row: coloured avatar (radar dot on its corner),
   // name, route country code, pin, green toggle, … menu. Session
   // status lives in the title/aria-label and the account sheet;
   // sleeping uses the short label so it stays readable.
