@@ -134,6 +134,7 @@ fun parseInviteLink(raw: String): ParsedInvite? {
     val start = text.indexOf("musedeck://")
     val link = if (start >= 0) {
         text.substring(start).takeWhile { !it.isWhitespace() }
+            .trimEnd(')', ']', '}', '>', '.', ',', ';', '"', '\'')
     } else {
         text
     }
@@ -196,6 +197,9 @@ private fun urlDecode(value: String): String = try {
  * Returns "" when nothing usable remains.
  */
 fun normalizeMemberName(raw: String): String {
+    // A name the server already accepts must pass through exact:
+    // trimming "Budi." to "Budi" breaks invite auth.
+    if (isValidMemberName(raw.trim())) return raw.trim()
     val cleaned = raw.trim()
         .replace(Regex("\\s+"), "-")
         .replace(Regex("[^A-Za-z0-9_.-]"), "")
@@ -262,6 +266,9 @@ fun normalizeSupabaseUrl(raw: String): String? {
     // Keep only scheme://host[:port] — paths are never part of the
     // project URL and a stray path breaks every RPC call.
     val authority = url.substringAfter("://").substringBefore('/')
+    // Userinfo (https://good.supabase.co@evil.example) makes the
+    // real host evil.example — refuse, never send tokens there.
+    if (authority.contains('@')) return null
     return "$scheme://$authority"
 }
 
@@ -590,8 +597,10 @@ fun parseMediaMeta(obj: JSONObject?): RoomMediaMeta? {
     val name = obj.optString("name").trim()
     val size = obj.optLong("size", 0L)
     val sha = obj.optString("sha256").trim()
-    if (id.isEmpty() || kind !in listOf("image", "video", "file") ||
-        name.isEmpty() || size <= 0 || sha.length != 64
+    if (!id.matches(Regex("[A-Za-z0-9_-]{1,128}")) ||
+        kind !in listOf("image", "video", "file") ||
+        name.isEmpty() || size <= 0 || size > 25L * 1024 * 1024 ||
+        sha.length != 64
     ) {
         return null
     }
@@ -954,7 +963,8 @@ fun importMessageBody(
  */
 fun importClientId(slug: String, message: RoomExportMessage): String {
     val seed = slug + "\n" + message.id + "\n" + message.from +
-        "\n" + message.createdAt + "\n" + message.body
+        "\n" + message.createdAt + "\n" + message.body +
+        "\n" + message.mediaName + "\n" + message.replyTo
     return "import-" + sha256Hex(seed.toByteArray(Charsets.UTF_8))
         .take(32)
 }

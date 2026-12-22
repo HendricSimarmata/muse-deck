@@ -348,6 +348,8 @@ mod tests {
             pinned: false,
             auto_approve: crate::autoapprove::AutoApproveConfig::default(),
             folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
         });
         state.profiles.push(VpnProfileMeta {
             id: "p1".into(),

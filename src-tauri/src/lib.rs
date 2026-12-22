@@ -255,11 +255,8 @@ struct AccountSnapshot {
     /// derivation (working, no page change > 10 min), so the
     /// shell labels the radar as an estimate.
     agent_status: radar::AgentStatus,
-    /// Usage read off the account's own Muse Usage screen by
-    /// the page probe; null until that screen has been seen.
-    /// Never estimated.
-    weekly_used_pct: Option<u8>,
-    additional_millions: Option<u64>,
+    // Usage (weekly_used_pct / additional_millions) rides the
+    // flattened Account: persisted there, so sleep/restart keep it.
     /// Unix seconds when the current agent status began; null
     /// while unknown.
     status_since: Option<u64>,
@@ -525,6 +522,31 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
             .any(|a| a.id == account_id && !a.sleeping)
     };
     if !known_awake {
+        return;
+    }
+    if let radar::PageSignal::Usage {
+        weekly_used_pct,
+        additional_millions,
+    } = signal
+    {
+        // Persist on the account itself: the token line must
+        // survive sleep and restart, not live only in radar RAM.
+        let mut store = state.store.lock().unwrap();
+        let mut changed = false;
+        if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
+            if account.weekly_used_pct != weekly_used_pct
+                || account.additional_millions != additional_millions
+            {
+                account.weekly_used_pct = weekly_used_pct;
+                account.additional_millions = additional_millions;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = store.save_state();
+            drop(store);
+            emit_state(app);
+        }
         return;
     }
     let changed = state
@@ -859,8 +881,6 @@ fn snapshot(app: &AppHandle) -> Snapshot {
                     },
                     agent_status,
                     status_since,
-                    weekly_used_pct: radar.usage(&account.id).0,
-                    additional_millions: radar.usage(&account.id).1,
                     account: account.clone(),
                 }
             })
@@ -2520,6 +2540,8 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
             pinned: false,
             auto_approve: autoapprove::AutoApproveConfig::default(),
             folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
         };
         store.state.accounts.push(account.clone());
         store.state.active_account_id = Some(account.id.clone());
@@ -5447,6 +5469,8 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
             pinned: false,
             auto_approve: autoapprove::AutoApproveConfig::default(),
             folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
         };
         store.state.active_account_id = Some(account.id.clone());
         store.state.accounts.push(account);
@@ -5811,6 +5835,8 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
                 pinned: false,
                 auto_approve: autoapprove::AutoApproveConfig::default(),
                 folder_id: None,
+                weekly_used_pct: None,
+                additional_millions: None,
             };
             store.state.active_account_id = Some(account.id.clone());
             store.state.accounts.push(account);
@@ -6361,6 +6387,8 @@ pub fn run() {
                     pinned: false,
                     auto_approve: autoapprove::AutoApproveConfig::default(),
                     folder_id: None,
+                    weekly_used_pct: None,
+                    additional_millions: None,
                 };
                 store.state.active_account_id = Some(account.id.clone());
                 store.state.accounts.push(account);

@@ -607,7 +607,7 @@ function rand(n = 24) {
   return [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function initRoomchat(getAccounts: () => Array<{ id: string; name: string; sleeping: boolean }>, toast: (m: string) => void) {
+export function initRoomchat(getAccounts: () => Array<{ id: string; name: string; sleeping: boolean; active?: boolean }>, toast: (m: string) => void) {
   const store = loadStore();
   let members: MemberInfo[] = [];
   let tasks: RoomTask[] = [];
@@ -1303,14 +1303,15 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   });
 
   // ---- current-room actions ---------------------------------------
-  async function removeActiveLocally(message: string) {
-    const entry = active();
+  async function removeActiveLocally(message: string, target?: RoomEntry) {
+    const entry = target ?? active();
     if (!entry) return;
     const allBridge = loadBridge();
     delete allBridge[entryKey(entry)];
     localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge));
+    const wasActive = store.active === entryKey(entry);
     store.rooms = store.rooms.filter((e) => entryKey(e) !== entryKey(entry));
-    store.active = store.rooms.length ? entryKey(store.rooms[0]) : "";
+    if (wasActive) store.active = store.rooms.length ? entryKey(store.rooms[0]) : "";
     persist();
     resetRoomView();
     renderAll();
@@ -1408,7 +1409,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (yes === null) return;
     try {
       await rpc(store, "roomchat_delete_room", auth(entry));
-      await removeActiveLocally(t("roomDeletedDone", { title }));
+      await removeActiveLocally(t("roomDeletedDone", { title }), entry);
     } catch (e) { noteActionError(e); }
   });
 
@@ -1425,7 +1426,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (yes === null) return;
     try {
       await rpc(store, "roomchat_leave", auth(entry));
-      await removeActiveLocally(t("roomLeftDone", { title }));
+      await removeActiveLocally(t("roomLeftDone", { title }), entry);
     } catch (e) { noteActionError(e); }
   });
 
@@ -1574,7 +1575,17 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         const bcfg = bridgeCfg(entry);
         const renamed = Object.fromEntries(Object.entries(bcfg.memberNames)
           .map(([id, n]) => [id, n === name ? newName : n]));
-        saveBridge(entry, { ...bcfg, memberNames: renamed });
+        if (name === entry.name) {
+          // Migrate the bridge config to the new entry key, or
+          // seated accounts/cursor vanish after self-rename.
+          const allBridge = loadBridge();
+          delete allBridge[entryKey(entry)];
+          entry.name = newName;
+          allBridge[entryKey(entry)] = { ...bcfg, memberNames: renamed };
+          localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge));
+        } else {
+          saveBridge(entry, { ...bcfg, memberNames: renamed });
+        }
         bridgeSig = "";
         if (name === entry.name) {
           entry.name = newName;
@@ -2130,7 +2141,13 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     }
   }
 
+  let sendingRoom = false;
   async function sendRoom() {
+    if (sendingRoom) return;
+    sendingRoom = true;
+    try { await sendRoomInner(); } finally { sendingRoom = false; }
+  }
+  async function sendRoomInner() {
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
     const field = $("room-input") as HTMLTextAreaElement;
@@ -2602,8 +2619,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   renderPrompts();
 
   $("export-chat").addEventListener("click", async () => {
-    const account = getAccounts().find((a) => !a.sleeping);
+    const account = getAccounts().find((a) => a.active && !a.sleeping) ?? getAccounts().find((a) => !a.sleeping);
     if (!account) { toast(t("broadcastNone")); return; }
+    toast(account.name);
     try { await invoke("export_chat", { accountId: account.id }); } catch (e) { toast(String(e)); }
   });
 
@@ -2611,9 +2629,13 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && $("panel-room").classList.contains("hidden")) {
       e.preventDefault();
-      const bar = $("find-bar"); bar.classList.toggle("hidden");
+      const bar = $("find-bar"); bar.classList.toggle("hidden"); document.dispatchEvent(new CustomEvent("musedeck-findbar"));
       if (!bar.classList.contains("hidden")) ($("find-input") as HTMLInputElement).focus();
     }
+  });
+  ($("find-input") as HTMLInputElement).addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); $("find-go").click(); }
+    if (e.key === "Escape") { e.preventDefault(); $("find-bar").classList.add("hidden"); document.dispatchEvent(new CustomEvent("musedeck-findbar")); }
   });
   $("find-go").addEventListener("click", () => {
     void invoke("find_in_page", { query: ($("find-input") as HTMLInputElement).value }).catch(() => {});

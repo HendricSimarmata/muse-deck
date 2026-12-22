@@ -388,12 +388,12 @@ begin
   if v_room.turn_member_id = p_member_id then
     select id into v_next from public.members
      where room_id = p_room_id and revoked_at is null
-       and role <> 'observer' and position > v_member.position
+       and role = 'agent' and position > v_member.position
      order by position asc limit 1;
     if v_next is null then
       select id into v_next from public.members
        where room_id = p_room_id and revoked_at is null
-         and role <> 'observer'
+         and role = 'agent'
        order by position asc limit 1;
     end if;
     update public.rooms set turn_member_id = v_next where id = p_room_id;
@@ -906,9 +906,6 @@ declare
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
 
-  if a.member_role = 'observer' then
-    raise exception 'roomchat: observers cannot post' using errcode = 'P0001';
-  end if;
   if p_body is null or char_length(btrim(p_body)) = 0
      or char_length(p_body) > 8000 then
     raise exception 'roomchat: body must be 1-8000 characters'
@@ -934,6 +931,22 @@ begin
   -- not a new post.)
   v_room := public.roomchat__lock_open_room(a.room_id);
 
+  -- Re-check dedupe under the lock: a concurrent retry that
+  -- committed while we waited must return duplicate, not a raw
+  -- unique-violation.
+  if p_client_id is not null and p_client_id <> '' then
+    select * into v_existing from public.messages
+     where member_id = a.member_id and client_id = p_client_id;
+    if found then
+      return jsonb_build_object(
+        'id', v_existing.id, 'room', p_room, 'from', a.member_name,
+        'body', v_existing.body, 'duplicate', true
+      );
+    end if;
+  end if;
+  if a.member_role = 'observer' then
+    raise exception 'roomchat: observers cannot post' using errcode = 'P0001';
+  end if;
   perform public.roomchat__check_relay(v_room, a.member_id);
 
   if p_reply_to is not null and not exists (
@@ -1043,6 +1056,12 @@ declare
   v_pending integer;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role = 'observer' then
+    raise exception 'roomchat: observers cannot post' using errcode = 'P0001';
+  end if;
+  if a.closed then
+    raise exception 'roomchat: room is closed' using errcode = 'P0001';
+  end if;
   perform public.roomchat__cleanup_uploads();
 
   select * into meta
@@ -1958,6 +1977,26 @@ begin
   if not found then raise exception 'roomchat: member not found in this room' using errcode='22023'; end if;
   if v_target.role='owner' then raise exception 'roomchat: owner role cannot change' using errcode='P0001'; end if;
   update public.members set role=p_role where id=v_target.id;
+  if p_role = 'observer' then
+    -- Never leave chain/single pointing at someone who cannot
+    -- post: that locks the room for every agent.
+    update public.rooms set turn_member_id = (
+      select id from public.members
+       where room_id=a.room_id and revoked_at is null and role='agent'
+         and position > v_target.position
+       order by position asc limit 1)
+     where id=a.room_id and turn_member_id=v_target.id;
+    update public.rooms set turn_member_id = (
+      select id from public.members
+       where room_id=a.room_id and revoked_at is null and role='agent'
+       order by position asc limit 1)
+     where id=a.room_id and turn_member_id is null;
+    update public.rooms set designated_member_id = (
+      select id from public.members
+       where room_id=a.room_id and revoked_at is null and role='owner'
+       limit 1)
+     where id=a.room_id and designated_member_id=v_target.id;
+  end if;
   return jsonb_build_object('room',p_room,'name',p_member_name,'role',p_role);
 end; $$;
 

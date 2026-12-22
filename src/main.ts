@@ -671,6 +671,7 @@ function syncOverlayInert() {
     sheetAccountId !== null ||
     inboxOpen ||
     tourIndex >= 0 ||
+    !$("find-bar").classList.contains("hidden") ||
     !$("language-picker").classList.contains("hidden") ||
     !$("lock-screen").classList.contains("hidden");
   const app = $("app") as HTMLElement & { inert?: boolean };
@@ -785,6 +786,7 @@ function sidebarVisible(): boolean {
  * closing a modal opened from the drawer cannot resurrect the page
  * over the still-open drawer.
  */
+document.addEventListener("musedeck-findbar", () => syncNativeViewsHidden());
 function syncNativeViewsHidden() {
   const hidden =
     modalOpen ||
@@ -1653,7 +1655,9 @@ function render(snap: Snapshot, force = false) {
 
   renderAltProfiles(snap);
   $("download-dir-note").textContent = snap.downloadDir ?? t("downloadFolderDefault");
-  sidebarOpenPref = snap.sidebarOpen;
+  // Tour forces the sidebar open locally; a snapshot must not
+  // slam it shut mid-tour (spotlight would point at nothing).
+  if (tourIndex < 0) sidebarOpenPref = snap.sidebarOpen;
   syncDrawer();
   setChecked("set-notifications", snap.notificationsEnabled);
   setChecked("set-notification-sound", snap.notificationSound);
@@ -2231,6 +2235,7 @@ function renderAccountHub(snap: Snapshot) {
       return [
         a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
         a.email, a.folderId ?? "", isPinned(a), info?.kind ?? "", info?.since ?? 0,
+        a.weeklyUsedPct ?? null, a.additionalMillions ?? null,
       ];
     }),
   ]);
@@ -4024,7 +4029,7 @@ function renderAccountSheet() {
     account.folderId ?? "", foldersOf(snap).map((f) => [f.id, f.name]),
     account.sessionStatus, account.lastActiveAt, account.email,
     pinned, info?.kind ?? "",
-    approve.enabled, approve.warned,
+    approve.enabled, approve.warned, approve.smart,
     approve.trustedSites, approve.trustedCategories, approve.trustedChats,
     approveLog.length,
     approveLog.length ? approveLog[approveLog.length - 1].ts : 0,
@@ -5512,7 +5517,7 @@ async function main() {
   wireAccountHub();
   wireDrawer();
   wireRail();
-  initRoomchat(() => snapshot?.accounts ?? [], toast);
+  initRoomchat(() => (snapshot?.accounts ?? []).map((a) => ({ ...a, active: a.id === snapshot?.activeAccountId })), toast);
   setPanel("accounts");
   wireOnboarding();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));

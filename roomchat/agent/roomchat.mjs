@@ -147,32 +147,52 @@ Commands:
       invite). The owner cannot leave — close or delete the room instead.
 `;
 
+const BOOLEAN_FLAGS = new Set(['json','yes','clear-assignee','force','once']);
+const KNOWN_FLAGS = new Set([...BOOLEAN_FLAGS,
+  'after','anon-key','assignee','caption','client-id','designated',
+  'detail','heartbeat-interval','interval','invite-file','limit','mode',
+  'name','note','reply-to','report-every','report-every-minutes','role',
+  'room','state','status','timeout','title','url','watch']);
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
+  let literal = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '-h') {
+    if (literal) { positional.push(arg); continue; }
+    if (arg === '--') { literal = true; continue; }
+    if (arg === '-h' || arg === '--help') {
       positional.push('help');
     } else if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
-      if (eq > 2) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
-      } else if (arg === '--json' || arg === '--yes' || arg === '--clear-assignee' || arg === '--force' || arg === '--once') {
-        flags[arg.slice(2)] = true;
-      } else if (arg === '--help' || arg === '-h') {
-        positional.push('help');
+      const key = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
+      if (!KNOWN_FLAGS.has(key)) {
+        throw new UsageError(`unknown flag --${key} (see --help)`);
+      }
+      if (BOOLEAN_FLAGS.has(key)) {
+        if (eq > 2) {
+          const v = arg.slice(eq + 1).toLowerCase();
+          if (v !== 'true' && v !== 'false') {
+            throw new UsageError(`flag --${key} takes true or false`);
+          }
+          flags[key] = v === 'true';
+        } else flags[key] = true;
+      } else if (eq > 2) {
+        flags[key] = arg.slice(eq + 1);
       } else {
         const next = argv[i + 1];
         if (next === undefined || next.startsWith('--')) {
           throw new UsageError(`flag ${arg} needs a value`);
         }
-        flags[arg.slice(2)] = next;
+        flags[key] = next;
         i += 1;
       }
     } else {
       positional.push(arg);
     }
+  }
+  if (flags['client-id'] !== undefined && !String(flags['client-id']).trim()) {
+    throw new UsageError('flag --client-id must not be empty');
   }
   return { positional, flags };
 }
@@ -205,11 +225,13 @@ function parseInviteFile(path) {
   }
   const env = {};
   for (const line of text.split(/\r?\n/)) {
-    const m = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*)$/);
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.*)$/);
     if (!m) continue;
     let value = m[2].trim();
-    if (/^(".*"|'.*')$/.test(value)) value = value.slice(1, -1);
-    env[m[1]] = value;
+    const quoted = value.match(/^"([^"]*)"|^'([^']*)'/);
+    if (quoted) value = quoted[1] ?? quoted[2];
+    else value = value.replace(/\s+#.*$/, '').trim();
+    env[m[1].toUpperCase()] = value;
   }
   if (Object.keys(env).length === 0) {
     throw new UsageError(
@@ -228,8 +250,7 @@ function config(flags, { needRoom = true, needIdentity = true } = {}) {
   // env may be stale from another room, so the file wins over env.
   // Explicit flags still win over the file.
   const invitePath = flags['invite-file'] || process.env.ROOMCHAT_INVITE_FILE;
-  const invite = invitePath && (needRoom || needIdentity)
-    ? parseInviteFile(invitePath) : {};
+  const invite = invitePath ? parseInviteFile(invitePath) : {};
   const url = (flags.url || invite.url || process.env.SUPABASE_URL || '')
     .replace(/\/+$/, '');
   const anonKey = flags['anon-key'] || invite.anonKey ||
@@ -289,11 +310,19 @@ async function rpc(cfg, fn, args, opts = {}) {
       signal,
     });
   } catch (err) {
+    if (timer) clearTimeout(timer);
     throw new RpcError(`cannot reach ${cfg.url}: ${err.cause?.message || err.message}`);
+  }
+  let text;
+  try {
+    // Timer stays armed while the body streams: a stalled body
+    // must not hang the watchdog/heartbeat forever.
+    text = await res.text();
+  } catch (err) {
+    throw new RpcError(`cannot read response from ${cfg.url}: ${err.cause?.message || err.message}`);
   } finally {
     if (timer) clearTimeout(timer);
   }
-  const text = await res.text();
   let data = null;
   try {
     data = text ? JSON.parse(text) : null;
@@ -371,7 +400,7 @@ async function sendFile(cfg, flags, path) {
     p_size: data.length,
     p_sha256: sha256,
     p_caption: flags.caption || '',
-    p_client_id: randomUUID(),
+    p_client_id: flags['client-id'] || `file-${sha256.slice(0, 32)}`,
   });
   if (begin.duplicate) return begin;
   const chunks = Math.ceil(data.length / MEDIA_CHUNK);
@@ -536,7 +565,10 @@ async function memberRoles(cfg, opts = {}) {
     const roles = {};
     for (const m of info.members || []) roles[m.name] = m.role;
     return { roles, lastMessageId: info.last_message_id ?? null };
-  } catch { return { roles: {}, lastMessageId: null }; }
+  } catch (err) {
+    if (isDeadError(err)) throw err;
+    return { roles: {}, lastMessageId: null, degraded: true };
+  }
 }
 
 // listenMode: JSON-lines events on stdout. Otherwise (poll) messages
@@ -913,7 +945,13 @@ async function runWait(cfg, flags) {
       }
     } catch { /* fresh state */ }
     if (!Number.isInteger(entry.cursor) || entry.cursor < 0) entry.cursor = null;
-    if (!Number.isFinite(entry.last_report_at)) entry.last_report_at = Date.now();
+    if (!Number.isFinite(entry.last_report_at) ||
+        entry.last_report_at > Date.now() + 86400000) {
+      entry.last_report_at = Date.now();
+    }
+    for (const k of ['messages_since_report', 'errors_since_report']) {
+      if (!Number.isInteger(entry[k]) || entry[k] < 0) entry[k] = 0;
+    }
   }
   const saveState = async () => {
     if (!statePath) return;
@@ -927,7 +965,12 @@ async function runWait(cfg, flags) {
         JSON.stringify({ cursor: entry.cursor, rooms }, null, 2) + '\n',
         { mode: 0o600 });
       await chmod(statePath, 0o600).catch(() => {});
-    } catch { /* best effort: cursor also rides in the event */ }
+    } catch (err) {
+      if (!saveState.warned) {
+        saveState.warned = true;
+        console.error(`warning: cannot save state file ${statePath}: ${err.message}`);
+      }
+    }
   };
   let cursor = afterOverride ?? entry.cursor;
   let stopping = false;
@@ -1061,7 +1104,8 @@ async function runWait(cfg, flags) {
         episodeErrors += 1;
         await saveState();
         if (Date.now() >= deadline) {
-          cursor ??= 0;
+          // Never invent cursor 0: that replays all history.
+          cursor ??= null;
           const due = reportDue();
           await finish(due ? 'report' : 'timeout', [], due);
           return;
@@ -1072,6 +1116,14 @@ async function runWait(cfg, flags) {
     }
     if (!joined) { /* signal during join */ process.exitCode = 130; return; }
     cursor ??= joined.last_message_id ?? 0;
+    if (joined.last_message_id != null && cursor > joined.last_message_id) {
+      // State from another room / ahead of server: reset to the
+      // real head instead of standing deaf forever.
+      console.error(
+        `warning: cursor ${cursor} ahead of room head ` +
+        `${joined.last_message_id}; resetting`);
+      cursor = joined.last_message_id;
+    }
     entry.cursor = cursor;
     state.mode = joined.mode; state.turn = joined.turn ?? null;
     state.designated = joined.designated ?? null;
@@ -1553,7 +1605,7 @@ async function main(argv) {
           p_note: flags.note || '',
         });
       if (flags.watch) {
-        const intervalSec = Math.max(15, Number(flags.watch));
+        const intervalSec = secondsFlag(flags, 'watch', 60, { min: 15 });
         console.error(`heartbeat every ${intervalSec}s (Ctrl-C to stop)`);
         for (;;) {
           const data = await send();

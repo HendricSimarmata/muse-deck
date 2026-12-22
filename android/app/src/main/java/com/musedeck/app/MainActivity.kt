@@ -3036,6 +3036,12 @@ class MainActivity : AppCompatActivity() {
             fn: String,
             body: String
         ): Pair<Int, String> {
+            // Fail-closed covers native RPC too, not just WebView:
+            // a dropped tunnel must never leak the room token from
+            // the real IP.
+            if (this@MainActivity.vpnState.blocked) {
+                throw java.io.IOException("VPN blocked (fail-closed)")
+            }
             val conn = java.net.URL(
                 base.trimEnd('/') + "/rest/v1/rpc/" + fn
             ).openConnection() as java.net.HttpURLConnection
@@ -3058,8 +3064,19 @@ class MainActivity : AppCompatActivity() {
                 val code = conn.responseCode
                 val stream =
                     if (code in 200..299) conn.inputStream else conn.errorStream
-                val text = stream?.bufferedReader(Charsets.UTF_8)
-                    ?.use { it.readText() }.orEmpty()
+                val text = stream?.let { input ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        buf.write(chunk, 0, n)
+                        if (buf.size() > 32 * 1024 * 1024) {
+                            throw java.io.IOException("response too large")
+                        }
+                    }
+                    buf.toString("UTF-8")
+                }.orEmpty()
                 return code to text
             } finally {
                 conn.disconnect()
@@ -5970,7 +5987,8 @@ class MainActivity : AppCompatActivity() {
                 .lowercase(Locale.US)
                 .takeIf { it.matches(Regex("[a-z0-9]{1,10}")) }
                 ?: "bin"
-            return File(dir, "${meta.id}.$ext")
+            // Server id never becomes a path: hash it.
+            return File(dir, sha256Hex(meta.id.toByteArray(Charsets.UTF_8)).take(32) + ".$ext")
         }
 
         private fun showMediaFile(
@@ -6130,7 +6148,29 @@ class MainActivity : AppCompatActivity() {
             meta: RoomMediaMeta,
             container: LinearLayout
         ) {
-            if (!mediaDownloading.add(meta.id)) return
+            if (!mediaDownloading.add(meta.id)) {
+                // Another container is fetching it: wait for the
+                // cache instead of leaving this card stuck on
+                // "Memuat media…" forever.
+                Thread {
+                    var waited = 0
+                    while (mediaDownloading.contains(meta.id) && waited < 120) {
+                        Thread.sleep(500); waited++
+                    }
+                    val cached = mediaCacheFile(meta)
+                    runOnUiThread {
+                        if (!container.isAttachedToWindow) return@runOnUiThread
+                        if (cached.exists() && cached.length() == meta.size &&
+                            sha256Hex(cached.readBytes()) == meta.sha256
+                        ) {
+                            showMediaFile(meta, cached, container)
+                        } else {
+                            downloadAndShowMedia(room, meta, container)
+                        }
+                    }
+                }.start()
+                return
+            }
             val base = effectiveUrl(room)
             val anon = effectiveAnon(room)
             Thread {
@@ -6173,7 +6213,12 @@ class MainActivity : AppCompatActivity() {
                             )
                         } else {
                             if (target.exists()) target.delete()
-                            part.renameTo(target)
+                            if (!part.renameTo(target)) {
+                                failure = s(
+                                    "✗ Media gagal disimpan ke cache.",
+                                    "✗ The media could not be saved to cache."
+                                )
+                            }
                         }
                     } else {
                         part.delete()
@@ -6233,7 +6278,9 @@ class MainActivity : AppCompatActivity() {
             card.addView(container)
             val file = mediaCacheFile(meta)
             val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
-            if (file.exists() && file.length() == meta.size) {
+            if (file.exists() && file.length() == meta.size &&
+                sha256Hex(file.readBytes()) == meta.sha256
+            ) {
                 showMediaFile(meta, file, container)
             } else if (plan == MediaRenderPlan.FILE) {
                 // Generic files (zip, pdf, ...) are not pulled

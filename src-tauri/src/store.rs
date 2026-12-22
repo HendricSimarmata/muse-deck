@@ -78,6 +78,15 @@ pub struct Account {
     /// account itself is never deleted with its folder.
     #[serde(default)]
     pub folder_id: Option<String>,
+    /// Last usage read off this account's own Muse Usage screen
+    /// (weekly percent used + additional/referral millions left).
+    /// Persisted: sleeping or restarting must not make the token
+    /// line vanish. Null until that screen has been seen; never
+    /// estimated.
+    #[serde(default)]
+    pub weekly_used_pct: Option<u8>,
+    #[serde(default)]
+    pub additional_millions: Option<u64>,
 }
 
 /// Metadata for an optional alternative-route profile (VLESS/VMess
@@ -1260,6 +1269,8 @@ mod tests {
             pinned: false,
             auto_approve: AutoApproveConfig::default(),
             folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
         });
         state.route = RoutePref::Vpn;
         let text = serde_json::to_string(&state).unwrap();
@@ -1281,6 +1292,8 @@ mod tests {
             pinned: false,
             auto_approve: AutoApproveConfig::default(),
             folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
         }
     }
 

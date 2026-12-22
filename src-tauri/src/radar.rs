@@ -152,6 +152,7 @@ impl Tracker {
     /// Apply one page signal for an account Rust already validated.
     /// Returns true when the shell-visible status changed and a
     /// fresh snapshot should be emitted.
+    #[cfg(test)]
     pub fn usage(&self, account_id: &str) -> (Option<u8>, Option<u64>) {
         self.usage.get(account_id).copied().unwrap_or((None, None))
     }
