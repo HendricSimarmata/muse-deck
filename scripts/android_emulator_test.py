@@ -1109,7 +1109,7 @@ def main():
     # --- "Yang baru" pengguna lama hasil update: sekali saja ---
     simulate_whats_new_upgrade()
     launch()
-    wait_for("yang baru langkah 1", contains="Langkah 1 dari 4",
+    wait_for("yang baru langkah 1", contains="Langkah 1 dari 5",
              timeout=40)
     wait_for("yang baru: navigasi bawah",
              contains="Yang baru: navigasi bawah + tab Project")
@@ -1118,7 +1118,7 @@ def main():
     screenshot("whatsnew-step-1-nav")
     node, _ = wait_for("tombol Lanjut yang baru", text="Lanjut")
     tap_node(node)
-    wait_for("yang baru langkah 2", contains="Langkah 2 dari 4")
+    wait_for("yang baru langkah 2", contains="Langkah 2 dari 5")
     wait_for("yang baru: akun ultra-compact",
              contains="Akun ultra-compact")
     wait_for("yang baru: toggle kepadatan dihapus",
@@ -1130,23 +1130,31 @@ def main():
     screenshot("whatsnew-step-2-accounts")
     node, _ = wait_for("tombol Lanjut yang baru ke 3", text="Lanjut")
     tap_node(node)
-    wait_for("yang baru langkah 3", contains="Langkah 3 dari 4")
+    wait_for("yang baru langkah 3", contains="Langkah 3 dari 5")
     wait_for("yang baru: auto-approve smart",
              contains="Auto-approve smart (DWYOR)")
     node, _ = wait_for("tombol Lanjut yang baru ke 4", text="Lanjut")
     tap_node(node)
-    wait_for("yang baru langkah 4", contains="Langkah 4 dari 4")
+    wait_for("yang baru langkah 4", contains="Langkah 4 dari 5")
     wait_for("yang baru: Privasi File Setelan",
              contains="Privasi + File + Setelan")
     assert not hub_open(), "yang baru langkah 4: Akun harus menutup"
     assert privacy_open(), \
         "yang baru langkah 4: Privasi harus terbuka"
     screenshot("whatsnew-step-3-privacy")
+    node, _ = wait_for("tombol Lanjut yang baru ke 5", text="Lanjut")
+    tap_node(node)
+    wait_for("yang baru langkah 5", contains="Langkah 5 dari 5")
+    wait_for("yang baru: shortcut + balasan room",
+             contains="Shortcut akun + balasan room")
+    wait_for("yang baru: layar utama",
+             contains="Tambahkan ke layar utama")
+    screenshot("whatsnew-step-5-shortcut-room")
     node, _ = wait_for("tombol Selesai yang baru", text="Selesai")
     tap_node(node)
     assert chat_open(), "sesudah Yang baru harus kembali ke Chat"
     assert not hub_open(), "Akun harus tertutup sesudah Yang baru"
-    print("[ok] Yang baru 4 langkah jalan untuk pengguna lama",
+    print("[ok] Yang baru 5 langkah jalan untuk pengguna lama",
           flush=True)
     # Sekali saja: restart tidak memunculkannya lagi, akun utuh.
     adb("shell", "am", "force-stop", PKG)
@@ -1155,7 +1163,7 @@ def main():
     wait_for("Akun 2 sesudah restart Yang baru", text="Akun 2")
     time.sleep(3)  # beri kesempatan tour terlambat muncul (tidak boleh)
     xml = dump_ui()
-    assert find(xml, contains="Langkah 1 dari 4") is None, \
+    assert find(xml, contains="Langkah 1 dari 5") is None, \
         "Yang baru tampil lagi sesudah Selesai+restart"
     assert find(xml, contains="Yang baru:") is None, \
         "kartu Yang baru tampil lagi sesudah Selesai+restart"
