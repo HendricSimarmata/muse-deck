@@ -317,12 +317,13 @@ def open_projects():
     raise AssertionError("layar Project tidak terbuka sesudah ketuk tab")
 
 
-def scroll_overlay_until(text, tries=18):
+def scroll_overlay_until(text, tries=18, contains=False):
     """Geser halaman overlay (Room) sampai tombol berteks ini
     pusatnya di area yang bisa diketuk."""
     height = screen_height()
     for _ in range(tries):
-        candidates = [n for n in find_all(dump_ui(), text=text)
+        kw = {"contains": text} if contains else {"text": text}
+        candidates = [n for n in find_all(dump_ui(), **kw)
                       if bounds_center(n)[1] <= int(height * 0.86)
                       and bounds_center(n)[1] >= 80]
         clickable = [n for n in candidates
@@ -1917,7 +1918,12 @@ def main():
     wait_for("room: buat tanpa judul menjawab",
              contains="Judul room belum diisi")
     screenshot("room-create-empty-title")
-    # Gabung tanpa link undangan:
+    # Gabung tanpa link undangan: tombolnya di dalam disclosure
+    # "Pilihan lanjutan" yang tertutup secara default — buka dulu.
+    node = scroll_overlay_until(
+        "Pilihan lanjutan — gabung pakai link undangan",
+        contains=True)
+    tap_node(node)
     node = scroll_overlay_until("Gabung room")
     tap_node(node)
     scroll_overlay_top()
