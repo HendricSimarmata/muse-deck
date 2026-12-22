@@ -1118,3 +1118,5 @@ html[data-theme="dark"] .room-warn { background: rgba(255,159,10,.18); }
 #room-advanced > summary, #room-join-advanced > summary {
   cursor: pointer; font-weight: 650; padding: 8px 0;
 }
+
+.room-setup-card{margin:6px 0 10px 26px;padding:10px;border:1px solid var(--border,#ddd);border-radius:10px}

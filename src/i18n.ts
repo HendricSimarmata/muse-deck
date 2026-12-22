@@ -90,7 +90,7 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomLeftDone: { en: "✓ You left “{title}”. It was removed from this device.", id: "✓ Kamu keluar dari “{title}”. Room itu dihapus dari perangkat ini." },
   roomDeletedDone: { en: "✓ Room “{title}” deleted for everyone.", id: "✓ Room “{title}” dihapus untuk semua orang." },
   roomMembersTitle: { en: "Members", id: "Member" },
-  roomMembersHint: { en: "● ready to reply · ○ offline. Tick your accounts below and they answer here — no links to send.", id: "● siap balas · ○ offline. Centang akunmu di bawah, mereka langsung menjawab di sini — tanpa kirim link." },
+  roomMembersHint: { en: "● ready · ◔ checks periodically · ○ offline. Tick an account, copy its setup text, paste once.", id: "● siap balas · ◔ cek berkala · ○ offline. Centang akun, salin teks setup, tempel sekali." },
   roomNoMembers: { en: "No members loaded yet. Open a room and they appear here.", id: "Member belum termuat. Buka room dan mereka muncul di sini." },
   roomReady: { en: "ready to reply", id: "siap balas" },
   roomPolling: { en: "checks periodically", id: "cek berkala" },

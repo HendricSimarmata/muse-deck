@@ -72,9 +72,14 @@ export type MemberPresence = "ready" | "polling" | "listening" | "online" | "off
  *  never wake the agent — live bug: both showed listening, nobody
  *  replied. A stale note on an offline member is just offline. */
 export function memberPresence(
-  m: Pick<MemberInfo, "online" | "note" | "revoked">,
+  m: Pick<MemberInfo, "online" | "note" | "revoked" | "lastSeenAt">,
 ): MemberPresence {
-  if (!m.online || m.revoked) return "offline";
+  if (m.revoked) return "offline";
+  // Scheduled pollers check every ~15 min; server online lasts
+  // 90 s, so a polling note seen within 20 min is still polling.
+  if (m.note.trim() === "polling" && m.lastSeenAt &&
+      Date.now() - Date.parse(m.lastSeenAt) < 20 * 60000) return "polling";
+  if (!m.online) return "offline";
   const note = m.note.trim();
   return note === "ready" ? "ready" : note === "polling" ? "polling" : note === "listening" ? "listening" : "online";
 }
@@ -1221,6 +1226,11 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
           entry.links[newName] = relinkName(entry.links[name], newName);
           delete entry.links[name];
         }
+        const bcfg = bridgeCfg(entry);
+        const renamed = Object.fromEntries(Object.entries(bcfg.memberNames)
+          .map(([id, n]) => [id, n === name ? newName : n]));
+        saveBridge(entry, { ...bcfg, memberNames: renamed });
+        bridgeSig = "";
         if (name === entry.name) {
           entry.name = newName;
           store.active = entryKey(entry);
@@ -1762,7 +1772,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     let name = bridgeMemberName(accountName);
     const clash = entry === active()
       ? members.find((m) => m.name === name && !m.revoked) : undefined;
-    if (name === entry.name || (clash && clash.role !== "agent")) {
+    if (name === entry.name || clash) {
       name = `${name}-agent`.slice(0, 64);
     }
     return name;
@@ -1814,31 +1824,6 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       ? t("roomSetupOn", { names: bridgeNames(entry) })
       : t("roomSetupOff"));
   }
-  /** Other rooms: refresh closed state in background. */
-  let bridgePollBusy = false;
-  async function pollBridgeRooms() {
-    if (!store.url || !store.anon || bridgePollBusy) return;
-    bridgePollBusy = true;
-    try { await pollBridgeRoomsInner(); } finally { bridgePollBusy = false; }
-  }
-  async function pollBridgeRoomsInner() {
-    for (const entry of store.rooms) {
-      const cfg = bridgeCfg(entry);
-      if (entry === active()) continue;
-      try {
-        const checked = await rpc(store, "roomchat_check",
-          { ...auth(entry), p_after_id: cfg.cursor, p_limit: 50 }) as
-          { messages: RoomMessage[]; closed?: boolean };
-        if (checked.closed !== undefined) entry.closed = checked.closed;
-        for (const m of checked.messages || []) {
-          const recent = recentByRoom.get(entryKey(entry)) || [];
-          recent.push(m);
-          if (recent.length > 50) recent.splice(0, recent.length - 50);
-          recentByRoom.set(entryKey(entry), recent);
-        }
-      } catch { /* next tick retries; heartbeat pill stays honest */ }
-    }
-  }
   let bridgeSig = "";
   function renderBridge() {
     const entry = active();
@@ -1848,7 +1833,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const nonOwner = !!entry && !!role() && role() !== "owner";
     const blocked = !entry || nonOwner || isClosed();
     const sig = JSON.stringify([entry?.room, cfg.accountIds, blocked,
-      getAccounts().map((x) => [x.id, x.name, x.sleeping]),
+      getUiLanguage(), getAccounts().map((x) => [x.id, x.name, x.sleeping]),
       entry ? cfg.accountIds.map((id) => entry.links[cfg.memberNames[id] || ""]) : []]);
     if (sig === bridgeSig) return;
     bridgeSig = sig;
@@ -1896,14 +1881,19 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   async function unseatAccount(entry: RoomEntry, accountId: string) {
     const account = getAccounts().find((x) => x.id === accountId);
     const cfg = bridgeCfg(entry);
-    const accountIds = cfg.accountIds.filter((id) => id !== accountId);
-    saveBridge(entry, { ...cfg, accountIds, on: accountIds.length > 0 });
     if (account) {
       const name = bridgeNameFor(entry, account.name, account.id);
-      try { await rpc(store, "roomchat_remove_member",
-        { ...auth(entry), p_member_name: name }); } catch { /* already gone */ }
-      announce(t("roomBridgeRemoved", { name: account.name }));
+      try {
+        await rpc(store, "roomchat_remove_member",
+          { ...auth(entry), p_member_name: name });
+      } catch (e) {
+        if (!/not found|no such|unknown member/i.test(
+            e instanceof Error ? e.message : String(e))) throw e;
+      }
     }
+    const accountIds = cfg.accountIds.filter((id) => id !== accountId);
+    saveBridge(entry, { ...cfg, accountIds, on: accountIds.length > 0 });
+    if (account) announce(t("roomBridgeRemoved", { name: account.name }));
   }
   $("room-bridge-accounts").addEventListener("change", (ev) => {
     const box = (ev.target as HTMLElement).closest<HTMLInputElement>("[data-bridge-account]");
@@ -2011,7 +2001,6 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   window.setInterval(() => {
     void poll();
     
-    void pollBridgeRooms();
     updateBroadcastCount();
   }, 4000);
   // Dynamic room text must follow UI language switches (the static

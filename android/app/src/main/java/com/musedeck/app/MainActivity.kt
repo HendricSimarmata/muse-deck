@@ -4789,7 +4789,7 @@ class MainActivity : AppCompatActivity() {
                         s("Salin link undangan $name", "Copy $name's invite link")
                     ) { copyMemberLink(room, name) }
                 )
-                card.addView(
+                if (role == "agent") card.addView(
                     fullButton(
                         s("Salin teks setup $name", "Copy $name's setup text")
                     ) { copySetupText(room, name) }
