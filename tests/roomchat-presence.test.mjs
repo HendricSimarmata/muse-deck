@@ -115,7 +115,7 @@ assert.equal(room.memberPresenceLabel(member({})),
   "online — belum mendengarkan");
 assert.match(i18n.t("roomMembersHint"), /Centang akun/);
 i18n.setUiLanguage("en");
-assert.match(i18n.t("roomMembersHint"), /Tick your accounts/);
+assert.match(i18n.t("roomMembersHint"), /Tick an account/);
 ok("EN+ID labels: listening / not listening yet / offline+last seen");
 
 // Schema contract: room_info members expose note + last_seen_at
