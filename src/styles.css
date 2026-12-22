@@ -1120,3 +1120,9 @@ html[data-theme="dark"] .room-warn { background: rgba(255,159,10,.18); }
 }
 
 .room-setup-card{margin:6px 0 10px 26px;padding:10px;border:1px solid var(--border,#ddd);border-radius:10px}
+
+.room-scenarios{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-top:8px}
+.room-quote-chip{display:flex;gap:8px;align-items:center;justify-content:space-between;border-left:3px solid var(--accent,#0071e3);background:var(--fill);border-radius:8px;padding:6px 10px;margin-top:8px;font-size:.8125rem;overflow-wrap:anywhere}
+.room-quote-chip.hidden{display:none}
+.room-msg-quote{border-left:3px solid var(--accent,#0071e3);background:rgba(127,127,127,.12);border-radius:6px;padding:4px 8px;margin-top:4px;font-size:.8125rem;color:var(--ink-2);overflow-wrap:anywhere}
+.room-reply-btn{margin-left:auto}

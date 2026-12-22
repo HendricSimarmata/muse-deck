@@ -5250,6 +5250,7 @@ const WHATS_NEW_STEPS: TourStep[] = [
     openDetails: "app-box",
     panel: "settings",
   },
+  { target: "#rail-room", titleKey: "whatsNewRoomTitle", bodyKey: "whatsNewRoomBody", panel: "accounts" },
   { target: null, titleKey: "whatsNewFinishTitle", bodyKey: "whatsNewFinishBody" },
 ];
 

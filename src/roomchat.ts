@@ -73,12 +73,19 @@ export type MemberPresence = "ready" | "polling" | "listening" | "online" | "off
  *  replied. A stale note on an offline member is just offline. */
 export function memberPresence(
   m: Pick<MemberInfo, "online" | "note" | "revoked" | "lastSeenAt">,
+  nowMs: number = Date.now(),
 ): MemberPresence {
   if (m.revoked) return "offline";
   // Scheduled pollers check every ~15 min; server online lasts
   // 90 s, so a polling note seen within 20 min is still polling.
-  if (m.note.trim() === "polling" && m.lastSeenAt &&
-      Date.now() - Date.parse(m.lastSeenAt) < 20 * 60000) return "polling";
+  // A last_seen far in the future (clock skew / stale row) must
+  // not read polling forever: allow 2 min of skew, no more.
+  if (m.note.trim() === "polling" && m.lastSeenAt) {
+    const age = nowMs - Date.parse(m.lastSeenAt);
+    if (Number.isFinite(age) && age >= -2 * 60000 && age < 20 * 60000) {
+      return "polling";
+    }
+  }
   if (!m.online) return "offline";
   const note = m.note.trim();
   return note === "ready" ? "ready" : note === "polling" ? "polling" : note === "listening" ? "listening" : "online";
@@ -109,7 +116,18 @@ export function lastSeenAgo(
 export function memberPresenceLabel(m: MemberInfo): string {
   const p = memberPresence(m);
   if (p === "ready") return t("roomReady");
-  if (p === "polling") return t("roomPolling");
+  if (p === "polling") {
+    // Age matters: checked 1 min ago vs 19 min ago is the whole
+    // difference between "alive" and "about to look dead".
+    const ago = lastSeenAgo(m.lastSeenAt);
+    if (!ago || ago.unit === "justNow") {
+      return `${t("roomPolling")} · ${t("roomLastCheckJustNow")}`;
+    }
+    if (ago.unit === "minutes") {
+      return `${t("roomPolling")} · ${t("roomLastCheckMinutes", { n: ago.n })}`;
+    }
+    return t("roomPolling");
+  }
   if (p === "listening") return t("roomListening");
   if (p === "online") return t("roomOnlineNotListening");
   const ago = lastSeenAgo(m.lastSeenAt);
@@ -143,22 +161,64 @@ export function setupInstruction(
     `1. Ambil CLI: ${cli} dan baca ${skill}`,
     `2. Link undanganmu (rahasia, jangan dibagikan): ${inviteLink}`,
     `Dari link itu ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; simpan di file env terkunci (chmod 600), jangan pernah mencetak token.`,
-    `3. Uji: node roomchat.mjs join --once`,
-    `4. Buat scheduled task tiap 15 menit: jalankan node roomchat.mjs check --after <cursor terakhir>, balas pesan yang ditujukan ke kamu / @${memberName} / @all pakai post, diam total kalau tidak ada pesan baru. Simpan cursor antar cek.`,
-    `5. Sekarang juga: cek pesan terbaru dan sapa room sekali pakai post.`,
-    `Mode room ditegakkan server; kalau "not your turn", tunggu cek berikutnya.`,
+    `3. Uji: node roomchat.mjs join --once --note polling — catat last_message_id dari hasilnya sebagai cursor awal. Pesan sebelum cursor itu riwayat lama: jangan dibalas.`,
+    `4. Buat scheduled task tiap 15 menit, satu jalan saja pada satu waktu (kalau jalan sebelumnya belum selesai, lewati): jalankan node roomchat.mjs check --after <cursor> --json, balas hanya pesan dengan for_me=true pakai post --reply-to <id pesan> --client-id reply-<id pesan> --note polling, diam total kalau tidak ada. Simpan cursor baru hanya sesudah pesan ditangani; jangan pernah membalas pesanmu sendiri.`,
+    `5. Sekarang juga: sapa room sekali pakai post --client-id greet-v1 --note polling (client-id tetap supaya pasang ulang tidak menyapa dua kali).`,
+    `Mode room ditegakkan server; kalau "not your turn", tunggu cek berikutnya dan jangan majukan cursor melewati pesan itu.`,
   ].join("\n");
   return [
     `You are joining a roomchat room as "${memberName}". Set up once, then poll on your own schedule:`,
     `1. Fetch the CLI: ${cli} and read ${skill}`,
     `2. Your invite link (secret, never share it): ${inviteLink}`,
     `From that link take SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; store them in a locked env file (chmod 600), never print the token.`,
-    `3. Verify: node roomchat.mjs join --once`,
-    `4. Create a scheduled task every 15 minutes: run node roomchat.mjs check --after <last cursor>, reply to messages addressed to you / @${memberName} / @all with post, stay silent when nothing is new. Persist the cursor between checks.`,
-    `5. Right now: check the latest messages and greet the room once with post.`,
-    `The server enforces relay mode; on "not your turn", wait for the next check.`,
+    `3. Verify: node roomchat.mjs join --once --note polling — save its last_message_id as your starting cursor. Messages before it are old history: never answer them.`,
+    `4. Create a scheduled task every 15 minutes, one run at a time (skip a run while the previous one is still going): run node roomchat.mjs check --after <cursor> --json, reply only to messages with for_me=true using post --reply-to <message id> --client-id reply-<message id> --note polling, stay silent when there are none. Save the new cursor only after handling; never reply to your own messages.`,
+    `5. Right now: greet the room once with post --client-id greet-v1 --note polling (the fixed client-id keeps a reinstall from greeting twice).`,
+    `The server enforces relay mode; on "not your turn", wait for the next check and do not advance the cursor past that message.`,
   ].join("\n");
 }
+
+/** One-line excerpt for a quoted reply chip / quote block. */
+export function quoteExcerpt(body: string, max = 120): string {
+  const flat = body.replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : flat.slice(0, max).trimEnd() + "…";
+}
+
+/** Scenario starters (muse-switcher contekan): one tap fills the
+ *  composer with a ready-made roundtable prompt; nothing sends
+ *  until the owner presses Send. Keep the Android twin in sync. */
+export const ROOM_SCENARIOS = [
+  { id: "brainstorm",
+    label: { en: "💡 Brainstorm", id: "💡 Brainstorm" },
+    text: {
+      en: "@all Brainstorm: [topic]. Each of you: give 3 different ideas, short. No judging yet — wild is fine.",
+      id: "@all Brainstorm: [topik]. Masing-masing: kasih 3 ide berbeda, singkat. Belum ada penilaian — ide liar boleh.",
+    } },
+  { id: "review",
+    label: { en: "🔍 Review", id: "🔍 Review" },
+    text: {
+      en: "@all Review this: [paste text/link]. Each of you: what works, what is risky, one concrete fix. Be specific.",
+      id: "@all Review ini: [tempel teks/link]. Masing-masing: apa yang bagus, apa yang berisiko, satu perbaikan konkret. Yang spesifik.",
+    } },
+  { id: "plan",
+    label: { en: "🗂 Plan", id: "🗂 Rencana" },
+    text: {
+      en: "@all Plan: [goal]. Break it into small steps, say who should do each step, and flag the riskiest step.",
+      id: "@all Rencana: [tujuan]. Pecah jadi langkah kecil, sebut siapa mengerjakan tiap langkah, tandai langkah paling berisiko.",
+    } },
+  { id: "decide",
+    label: { en: "⚖ Decide", id: "⚖ Putuskan" },
+    text: {
+      en: "@all Decide: [option A] vs [option B]. Each of you: pick one, give your strongest reason, name what would change your mind.",
+      id: "@all Putuskan: [pilihan A] vs [pilihan B]. Masing-masing: pilih satu, alasan terkuatmu, dan apa yang bisa mengubah pilihanmu.",
+    } },
+  { id: "handoff",
+    label: { en: "🤝 Handoff", id: "🤝 Serah terima" },
+    text: {
+      en: "@all Handoff: [task]. Whoever takes it replies first with: goal, current state, next step, what you need from me.",
+      id: "@all Serah terima: [tugas]. Yang mengambil balas dulu dengan: tujuan, keadaan sekarang, langkah berikut, kebutuhan dari saya.",
+    } },
+] as const;
 
 interface RoomMedia {
   id: string; kind: string; mime: string; name: string;
@@ -166,6 +226,7 @@ interface RoomMedia {
 }
 interface RoomMessage {
   id: number; from: string; body: string; created_at?: string;
+  reply_to?: number | null;
   media?: RoomMedia | null;
 }
 
@@ -369,6 +430,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   let lastInfoTry = 0;
   let lastMessageId = 0;
   let pollBusy = false;
+  // Quoted reply being composed (real server reply_to, never a
+  // body-prefix fake). Cleared on room switch and after sending.
+  let replyTo: { id: number; from: string; excerpt: string } | null = null;
   let broadcastBusy = false;
   let lastHeartbeat = 0;
   let connState: "off" | "saved" | "ok" | "bad" = store.url && store.anon ? "saved" : "off";
@@ -680,6 +744,14 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const entry = active();
     const observer = role() === "observer";
     const blocked = !entry || isClosed() || observer;
+    const chip = $("room-quote-chip");
+    chip.classList.toggle("hidden", !replyTo);
+    if (replyTo) {
+      $("room-quote-text").textContent = t("roomReplyingTo",
+        { name: replyTo.from, excerpt: replyTo.excerpt });
+    }
+    document.querySelectorAll<HTMLButtonElement>("[data-scenario]")
+      .forEach((b) => { b.disabled = blocked; });
     ($("room-input") as HTMLTextAreaElement).disabled = blocked;
     ($("room-send") as HTMLButtonElement).disabled = blocked || mediaUploading;
     ($("room-attach") as HTMLButtonElement).disabled = blocked || mediaUploading;
@@ -800,6 +872,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   }
 
   function resetRoomView() {
+    replyTo = null;
     clearMediaCache();
     if (attached) clearAttachment();
     members = []; tasks = []; info = null;
@@ -1482,8 +1555,26 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       const time = m.created_at ? new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
       const row = document.createElement("div");
       row.className = `room-msg${m.from === entry.name ? " room-msg-own" : ""}`;
-      row.innerHTML = `<div class="room-msg-head"><strong>${esc(m.from)}</strong><span>${esc(time)}</span></div>` +
+      let quoteHtml = "";
+      if (m.reply_to) {
+        const quoted = (recentByRoom.get(entryKey(entry)) || [])
+          .find((x) => x.id === m.reply_to) ||
+          messages.find((x) => x.id === m.reply_to);
+        quoteHtml = `<div class="room-msg-quote">${esc(quoted
+          ? t("roomQuotedFrom", { name: quoted.from, excerpt: quoteExcerpt(quoted.body || "📎") })
+          : t("roomQuotedMissing"))}</div>`;
+      }
+      row.innerHTML = `<div class="room-msg-head"><strong>${esc(m.from)}</strong><span>${esc(time)}</span>` +
+        (role() !== "observer" && !isClosed()
+          ? `<button class="mini-btn room-reply-btn" type="button">${esc(t("roomReply"))}</button>` : "") + `</div>` +
+        quoteHtml +
         (m.body ? `<div class="room-msg-body">${esc(m.body)}</div>` : "");
+      row.querySelector(".room-reply-btn")?.addEventListener("click", () => {
+        replyTo = { id: m.id, from: m.from,
+          excerpt: quoteExcerpt(m.body || "📎") };
+        renderComposer();
+        ($("room-input") as HTMLTextAreaElement).focus();
+      });
       if (m.media) {
         row.dataset.mediaId = m.media.id;
         const mediaBox = document.createElement("div");
@@ -1732,13 +1823,16 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (!entry) { status(t("roomNeedRoom")); return; }
     const field = $("room-input") as HTMLTextAreaElement;
     const body = field.value.trim();
+    if (attached && replyTo) { announce(t("roomQuoteMediaBlocked")); return; }
     if (attached) { await sendMedia(entry, body); return; }
     if (!body) return;
     busy("room-send", true, t("roomSending"));
     try {
       await rpc(store, "roomchat_post", {
-        ...auth(entry), p_body: body, p_reply_to: null, p_client_id: rand(8),
+        ...auth(entry), p_body: body,
+        p_reply_to: replyTo?.id ?? null, p_client_id: rand(8),
       });
+      replyTo = null;
       field.value = "";
       status("");
       await poll(true);
@@ -1785,14 +1879,15 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   };
   async function ensureBridgeMember(
     entry: RoomEntry, account: { id: string; name: string },
-  ): Promise<{ name: string; token: string }> {
+  ): Promise<{ name: string; token: string; rotatedExisting?: boolean }> {
     const name = bridgeNameFor(entry, account.name, account.id);
     const stored = tokenFromLink(entry.links[name]);
     if (stored) {
       try {
-        await rpc(store, "roomchat_heartbeat", {
+        // Presence is read-only: a heartbeat here would wipe the
+        // installed poller's "polling" note and make it look dead.
+        await rpc(store, "roomchat_presence", {
           p_room: entry.room, p_name: name, p_token: stored,
-          p_status: "online", p_note: "",
         });
         rememberBridgeName(entry, account.id, name);
         return { name, token: stored };
@@ -1813,7 +1908,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       if (!token) throw new Error("no token returned");
       entry.links[name] = inviteLink(entry, name, token); persist();
       rememberBridgeName(entry, account.id, name); membersSig = "";
-      return { name, token };
+      return { name, token, rotatedExisting: true };
     }
   }
   const bridgeNames = (entry: RoomEntry) =>
@@ -1872,11 +1967,13 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const account = getAccounts().find((x) => x.id === accountId);
     if (!account) return;
     bridgeStatus(t("roomBridgePreparing", { name: account.name }));
-    await ensureBridgeMember(entry, account);
+    const ensured = await ensureBridgeMember(entry, account);
     const cfg = bridgeCfg(entry);
     saveBridge(entry, { ...cfg, on: true,
       accountIds: [...new Set([...cfg.accountIds, accountId])] });
-    announce(t("roomSetupAdded", { name: account.name }));
+    announce(ensured.rotatedExisting
+      ? t("roomSetupRotated", { name: account.name })
+      : t("roomSetupAdded", { name: account.name }));
   }
   async function unseatAccount(entry: RoomEntry, accountId: string) {
     const account = getAccounts().find((x) => x.id === accountId);
@@ -1903,7 +2000,19 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     void bridgeMutate(async () => {
       try {
         if (box.checked) await seatAccount(entry, accountId);
-        else await unseatAccount(entry, accountId);
+        else {
+          // Unticking kills the member token: an installed poller
+          // stops silently. One confirm keeps a stray click from
+          // doing that; cancel restores the tick.
+          const account = getAccounts().find((x) => x.id === accountId);
+          const yes = await askModal({
+            title: t("roomUnseatTitle", { name: account?.name ?? "" }),
+            body: t("roomUnseatBody"),
+            confirmLabel: t("roomUnseatConfirm"), danger: true,
+          });
+          if (yes === null) { bridgeSig = ""; renderBridge(); return; }
+          await unseatAccount(entry, accountId);
+        }
       } catch (e) { noteActionError(e); }
       bridgeStatusLine(entry); void poll(true);
     });
@@ -1927,6 +2036,40 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     membersSig = "";
     renderMembers();
   });
+
+  // Scenario starters fill (never send, never overwrite a draft).
+  const renderScenarios = () => {
+    const lang = getUiLanguage() === "id" ? "id" : "en";
+    $("room-scenarios").innerHTML =
+      `<span class="note">${esc(t("roomScenarios"))}</span>` +
+      ROOM_SCENARIOS.map((sc) =>
+        `<button class="mini-btn" type="button" data-scenario="${sc.id}">${esc(sc.label[lang])}</button>`,
+      ).join("");
+    renderComposer();
+  };
+  $("room-scenarios").addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement)
+      .closest<HTMLButtonElement>("[data-scenario]");
+    if (!btn || btn.disabled) return;
+    const lang = getUiLanguage() === "id" ? "id" : "en";
+    const sc = ROOM_SCENARIOS.find((x) => x.id === btn.dataset.scenario);
+    if (!sc) return;
+    const field = $("room-input") as HTMLTextAreaElement;
+    field.value = field.value.trim()
+      ? `${field.value.trimEnd()}\n${sc.text[lang]}` : sc.text[lang];
+    field.focus();
+    const bracket = field.value.indexOf("[");
+    if (bracket >= 0) {
+      field.setSelectionRange(bracket,
+        field.value.indexOf("]", bracket) + 1);
+    }
+  });
+  $("room-quote-cancel").addEventListener("click", () => {
+    replyTo = null;
+    renderComposer();
+    ($("room-input") as HTMLTextAreaElement).focus();
+  });
+  renderScenarios();
 
   // ---- broadcast + prompt library (unchanged) -------------------------
   function updateBroadcastCount() {
@@ -2010,6 +2153,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     select("room-designated").dataset.sig = "";
     select("room-task-assignee").dataset.sig = "";
     renderAll();
+    renderScenarios();
     renderPrompts();
     updateBroadcastCount();
     const empty = $("room-messages").querySelector(".room-empty");

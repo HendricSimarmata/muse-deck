@@ -131,29 +131,31 @@ updating must never be forced through onboarding.
   Never present listening as can-reply; keep desktop/Android
   presence states in sync (tests/roomchat-presence.test.mjs,
   tests/roomchat-wait.test.mjs).
-- In-app room bridge (`src-tauri/src/bridge.rs`, room page
-  "Who joins this room?"): ONE main flow — tick an account and
-  it joins right away, untick and it leaves, any time, even
-  while the bridge is on (live bug: after Start only Stop
-  existed, so a second account could never be added). The app
-  drives seated accounts itself — new room message -> inject
-  into that account's chat (`bridge_ask`, same gates as
-  broadcast: awake, route proven, unlocked) -> capture the
-  stable reply text -> post as its auto-created member.
-  Seated accounts heartbeat `ready` continuously and render
-  ● ready (bridge) locally; heartbeat only while asking made
-  them decay to offline (live bug). @mention asks only the
-  named seats (@all = everyone); an agent message triggers
-  other seats only via explicit @mention, capped at 10 agent
-  posts per human message; a PASS reply posts nothing.
-  Invite-by-link (add member, join, copy/rotate rows) lives
-  in Advanced disclosures on desktop and Android — never in
-  the main flow, and creating a room must not pop it open.
-  Closed `<details>` contents need the explicit CSS hide rule
-  (author display rules resurrect them in some webviews).
-  Capture is heuristic DOM diff — label it honestly, never
-  claim a reply API. Android has no bridge yet (desktop
-  first); its room page keeps invite tools advanced-only.
+- Room agent setup (musetalk pattern, room page "Who joins this
+  room?"): tick an account -> member created -> copy ONE setup
+  text -> paste into that account once; the agent installs the
+  CLI and polls `check` every ~15 min from inside its own Muse.
+  The DOM bridge is retired (it false-doned live): never inject
+  into account chats or capture DOM replies for rooms. Presence
+  "polling" (◔) shows for 20 min after the last check on BOTH
+  platforms with last-check age; validating a seated member is
+  read-only (presence RPC) — a heartbeat there wipes the polling
+  note. Unticking kills the member token, so it confirms first.
+  Setup text must keep: cursor starts at join's last_message_id
+  (history never answered), single-flight runs, reply only
+  `for_me` (direct @name or owner @all; agent @all never wakes
+  agents), fixed `--client-id reply-<id>` dedupe, `--note
+  polling` restore after post/join. Invite-by-link lives in
+  Advanced disclosures — never the main flow. Quote-reply uses
+  the real server `reply_to` (never body-prefix faking); scenario
+  buttons fill the composer and never send. Keep desktop/Android
+  presence, scenarios and setup text in sync
+  (tests/roomchat-poller.test.mjs).
+- Android home-screen shortcut per account (account menu):
+  pinned shortcut carries only the account id; opening it goes
+  through switchAccount (fail-closed route + sleeping handling
+  unchanged), a deleted account explains itself, rename updates
+  the label, delete disables the shortcut.
 - Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
   decisions, prompt on first use (Allow once memory-only, Always/Block
   stored + revocable), only `muse.ai` hosts may prompt. Granting the

@@ -5,6 +5,20 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Room poller honesty + quote replies + scenarios (desktop +
+  Android)**: agents that check a room every ~15 minutes now show
+  "checks periodically · last check N min ago" on Android too
+  (it showed them offline most of the time), setup text starts
+  the cursor at join so old history is never answered, replies
+  are deduped so a retry cannot post twice, and unticking an
+  account asks first because it stops its setup. Reply quotes
+  the exact message; Brainstorm/Review/Plan/Decide/Handoff
+  buttons fill the message box with a ready-made prompt and
+  never send by themselves.
+- **Android home-screen shortcut per account**: account menu ->
+  Add to Home screen puts that account on the launcher; one tap
+  opens it directly (VPN fail-closed rules unchanged).
+
 - **Folders + projects (desktop + Android)**: group accounts into
   collapsible folders (drag on desktop, Move to folder menu on
   both; aggregate agent-radar badge + count per folder).

@@ -8,6 +8,9 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.drawable.Icon
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -104,6 +107,9 @@ class MainActivity : AppCompatActivity() {
     // mengubah yang dilihat website.
     private var uiLang: UiLanguage = UiLanguage.ENGLISH
     private var mainUiStarted = false
+    // Home-screen shortcut target tapped before the main UI was
+    // ready (cold start / onboarding): applied in startMainUi.
+    private var pendingShortcutAccountId: String? = null
 
     /** Teks UI dalam bahasa terpilih: s(Bahasa Indonesia, English). */
     private fun s(id: String, en: String): String =
@@ -746,6 +752,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             null
         }
+        pendingShortcutAccountId =
+            intent?.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)
         store = Store(this)
         tunnelManager = TunnelManager(this)
         hubSort = parseHubSort(store.hubSortRaw)
@@ -981,6 +989,10 @@ class MainActivity : AppCompatActivity() {
                 switchAccount(accountId)
             }
         }
+        pendingShortcutAccountId?.let { accountId ->
+            pendingShortcutAccountId = null
+            openAccountFromShortcut(accountId)
+        }
         if (pendingWhatsNew && tourOnDone == null) {
             pendingWhatsNew = false
             mainHandler.postDelayed({ showWhatsNew() }, 1_200)
@@ -990,7 +1002,14 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (!mainUiStarted) return
+        if (!mainUiStarted) {
+            pendingShortcutAccountId =
+                intent.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)
+            return
+        }
+        intent.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)?.let {
+            openAccountFromShortcut(it)
+        }
         intent.getStringExtra(
             EventNotifications.EXTRA_OPEN_ACCOUNT_ID
         )?.let { accountId ->
@@ -2322,6 +2341,10 @@ class MainActivity : AppCompatActivity() {
         private var tasks: JSONArray = JSONArray()
         private var messages: MutableList<JSONObject> = mutableListOf()
         private var lastMessageId: Long = 0L
+        // Quoted reply being composed (real server reply_to).
+        private var replyToId: Long = 0L
+        private var replyToFrom: String = ""
+        private var replyToExcerpt: String = ""
         private var detailLoaded: Boolean = false
 
         // Form drafts survive re-renders (mode chips, polling, ...).
@@ -3064,6 +3087,9 @@ class MainActivity : AppCompatActivity() {
             tasks = JSONArray()
             messages = mutableListOf()
             lastMessageId = 0L
+            replyToId = 0L
+            replyToFrom = ""
+            replyToExcerpt = ""
             messagesSig = ""
             pendingMedia = null
             mediaProgress = ""
@@ -3984,6 +4010,72 @@ class MainActivity : AppCompatActivity() {
                     bold = true, color = ink
                 )
             )
+            // Scenario starters fill the box, never send.
+            content.addView(
+                wrapLabel(
+                    s(
+                        "Mulai dari skenario (mengisi kotak, tidak langsung kirim):",
+                        "Start with a scenario (fills the box, does not send):"
+                    )
+                )
+            )
+            val scenarioRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            for (scenario in ROOM_SCENARIOS) {
+                scenarioRow.addView(
+                    smallButton(
+                        s(scenario.labelId, scenario.labelEn)
+                    ) {
+                        captureDrafts()
+                        val text = scenarioText(
+                            scenario,
+                            uiLang == UiLanguage.INDONESIAN
+                        )
+                        room.draft = if (room.draft.isBlank()) {
+                            text
+                        } else {
+                            room.draft.trimEnd() + "\n" + text
+                        }
+                        persistAll()
+                        render()
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = dp(6) }
+                    }
+                )
+            }
+            content.addView(
+                HorizontalScrollView(this@MainActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    addView(scenarioRow)
+                }
+            )
+            if (replyToId > 0L) {
+                val chip = cardBox()
+                chip.addView(
+                    wrapLabel(
+                        s(
+                            "Membalas $replyToFrom: $replyToExcerpt",
+                            "Replying to $replyToFrom: $replyToExcerpt"
+                        ),
+                        color = ink
+                    )
+                )
+                chip.addView(
+                    fullButton(
+                        s("Batalkan balasan", "Cancel reply")
+                    ) {
+                        replyToId = 0L
+                        replyToFrom = ""
+                        replyToExcerpt = ""
+                        render()
+                    }
+                )
+                content.addView(chip)
+            }
             messageField = field(
                 s("Tulis pesan di sini", "Write your message here"),
                 room.draft,
@@ -4584,7 +4676,8 @@ class MainActivity : AppCompatActivity() {
                     memberPresenceMark(
                         memberPresence(
                             member.optBoolean("online", false),
-                            member.optString("note")
+                            member.optString("note"),
+                            lastSeenAt = member.optString("last_seen_at")
                         )
                     )
                 ).append(" ").append(name)
@@ -4660,6 +4753,29 @@ class MainActivity : AppCompatActivity() {
                 card.addView(
                     wrapLabel(head.toString(), bold = true, color = ink)
                 )
+                val replyTo = message.optLong("reply_to", 0L)
+                if (replyTo > 0L) {
+                    val quoted = messages.firstOrNull {
+                        it.optLong("id", 0L) == replyTo
+                    }
+                    card.addView(
+                        wrapLabel(
+                            if (quoted != null) {
+                                val qFrom = optStringAny(
+                                    quoted, "from", "name", "sender"
+                                )
+                                val qBody = quoted.optString("body")
+                                    .ifEmpty { "📎" }
+                                "↩ $qFrom: ${quoteExcerpt(qBody)}"
+                            } else {
+                                s(
+                                    "↩ balasan untuk pesan sebelumnya",
+                                    "↩ reply to an earlier message"
+                                )
+                            }
+                        )
+                    )
+                }
                 if (body.isNotEmpty()) {
                     card.addView(
                         wrapLabel(body, color = ink).apply {
@@ -4669,6 +4785,21 @@ class MainActivity : AppCompatActivity() {
                 }
                 parseMediaMeta(message.optJSONObject("media"))?.let { meta ->
                     renderMediaInCard(room, meta, card)
+                }
+                val msgId = message.optLong("id", 0L)
+                if (msgId > 0L && !room.closed &&
+                    room.myRole != "observer"
+                ) {
+                    card.addView(
+                        smallButton(s("Balas", "Reply")) {
+                            captureDrafts()
+                            replyToId = msgId
+                            replyToFrom = from
+                            replyToExcerpt =
+                                quoteExcerpt(body.ifEmpty { "📎" })
+                            render()
+                        }
+                    )
                 }
                 box.addView(card)
             }
@@ -4705,7 +4836,10 @@ class MainActivity : AppCompatActivity() {
                 // note/last_seen_at ride on presence (primary
                 // source here) and on room_info members (fallback
                 // when presence fails) alike.
-                val kind = memberPresence(online, note)
+                val kind = memberPresence(
+                    online, note,
+                    lastSeenAt = member.optString("last_seen_at")
+                )
                 val isMe = name == room.myName
                 val card = cardBox()
                 val head = StringBuilder()
@@ -4723,8 +4857,25 @@ class MainActivity : AppCompatActivity() {
                     when (kind) {
                         MemberPresence.READY ->
                             s("siap balas", "ready to reply")
-                        MemberPresence.POLLING ->
-                            s("cek berkala", "checks periodically")
+                        MemberPresence.POLLING -> {
+                            val ago = lastSeenAgo(
+                                member.optString("last_seen_at"),
+                                System.currentTimeMillis()
+                            )
+                            when {
+                                ago == null || ago.unit == "justNow" ->
+                                    s(
+                                        "cek berkala · cek terakhir baru saja",
+                                        "checks periodically · last check just now"
+                                    )
+                                ago.unit == "minutes" -> s(
+                                    "cek berkala · cek terakhir ${ago.n} mnt lalu",
+                                    "checks periodically · last check ${ago.n} min ago"
+                                )
+                                else ->
+                                    s("cek berkala", "checks periodically")
+                            }
+                        }
                         MemberPresence.LISTENING -> s(
                             "mendengarkan — belum tentu membalas",
                             "listening — may not reply"
@@ -5084,13 +5235,20 @@ class MainActivity : AppCompatActivity() {
                     variant(
                         room, "roomchat_post",
                         "p_body" to text,
-                        "p_reply_to" to null,
+                        "p_reply_to" to if (replyToId > 0L) {
+                            replyToId
+                        } else {
+                            null
+                        },
                         "p_client_id" to UUID.randomUUID().toString()
                     )
                 )
             ) { code, _, raw ->
                 if (code in 200..299) {
                     room.draft = ""
+                    replyToId = 0L
+                    replyToFrom = ""
+                    replyToExcerpt = ""
                     messageField?.setText("")
                     persistAll()
                     afterRoomAction(
@@ -5216,6 +5374,16 @@ class MainActivity : AppCompatActivity() {
 
         private fun sendMedia(room: SavedRoom) {
             captureDrafts()
+            if (replyToId > 0L) {
+                setStatus(
+                    s(
+                        "Balasan berkutipan belum bisa membawa file. Batalkan balasan atau hapus lampirannya, lalu kirim.",
+                        "A quoted reply cannot carry a file yet. Cancel the reply or remove the attachment, then send."
+                    ),
+                    error = true
+                )
+                return
+            }
             val pending = pendingMedia
             if (pending == null) {
                 setStatus(
@@ -5685,8 +5853,8 @@ class MainActivity : AppCompatActivity() {
             val link = buildInviteLink(room.slug, name, token,
                 effectiveUrl(room), effectiveAnon(room), room.title)
             val text = s(
-                "Kamu ikut roomchat sebagai \"$name\". Ambil CLI https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs dan baca SKILL.md di folder yang sama. Link undanganmu (rahasia): $link — ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN dari link, simpan terkunci, jangan cetak token. Uji join --once, lalu buat scheduled task tiap 15 menit: check --after <cursor>, balas pesan untukmu/@$name/@all pakai post, diam kalau kosong. Sekarang sapa room sekali.",
-                "You are joining roomchat as \"$name\". Fetch https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs and read SKILL.md beside it. Your secret invite link: $link — take SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN from it, store locked, never print the token. Verify join --once, then schedule every 15 minutes: check --after <cursor>, reply to messages for you/@$name/@all with post, stay silent when empty. Greet the room once now."
+                "Kamu ikut roomchat sebagai \"$name\". Ambil CLI https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs dan baca SKILL.md di folder yang sama. Link undanganmu (rahasia): $link — ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN dari link, simpan terkunci, jangan cetak token. Uji join --once --note polling, simpan last_message_id sebagai cursor awal (pesan lama jangan dibalas), lalu buat scheduled task tiap 15 menit satu jalan saja: check --after <cursor> --json, balas hanya for_me=true pakai post --reply-to <id> --client-id reply-<id> --note polling, diam kalau kosong. Sekarang sapa sekali pakai post --client-id greet-v1 --note polling.",
+                "You are joining roomchat as \"$name\". Fetch https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs and read SKILL.md beside it. Your secret invite link: $link — take SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN from it, store locked, never print the token. Verify join --once --note polling, save last_message_id as the starting cursor (never answer old history), then schedule every 15 minutes, one run at a time: check --after <cursor> --json, reply only to for_me=true with post --reply-to <id> --client-id reply-<id> --note polling, stay silent when empty. Greet once now with post --client-id greet-v1 --note polling."
             )
             copyToClipboard(text, s(
                 "✓ Teks setup $name tersalin — tempel ke akun itu sekali.",
@@ -11125,6 +11293,28 @@ class MainActivity : AppCompatActivity() {
                     "including Replay the tour. This tour will " +
                     "not show again."
             )
+        ),
+        TourStep(
+            s(
+                "Shortcut akun + balasan room",
+                "Account shortcuts + room replies"
+            ),
+            s(
+                "Menu akun sekarang punya Tambahkan ke layar " +
+                    "utama: satu ketuk dari launcher langsung " +
+                    "masuk akun itu. Di room, Balas mengutip " +
+                    "pesan yang tepat dan tombol skenario " +
+                    "(Brainstorm, Review, Rencana, Putuskan, " +
+                    "Serah terima) mengisi kotak pesan — " +
+                    "tidak langsung kirim.",
+                "The account menu now has Add to Home screen: " +
+                    "one tap from the launcher goes straight " +
+                    "into that account. In a room, Reply quotes " +
+                    "the exact message and scenario buttons " +
+                    "(Brainstorm, Review, Plan, Decide, " +
+                    "Handoff) fill the message box — they do " +
+                    "not send by themselves."
+            )
         )
     )
 
@@ -13357,6 +13547,7 @@ class MainActivity : AppCompatActivity() {
                 s("Pin di atas", "Pin on top")
             },
             s("Ganti nama akun", "Rename account"),
+            s("Tambahkan ke layar utama", "Add to Home screen"),
             s("Email login", "Login email"),
             s("Cookie sesi", "Session cookies"),
             if (account.autoApprove.enabled) {
@@ -13393,7 +13584,10 @@ class MainActivity : AppCompatActivity() {
                             account.name = name
                             saveAccounts()
                             renderAccounts()
+                            updateHomeShortcut(account)
                         }
+                    s("Tambahkan ke layar utama", "Add to Home screen") ->
+                        requestHomeShortcut(account)
                     s("Info akun", "Account info") -> accountInfoDialog(account)
                     s("Pin di atas", "Pin on top"),
                     s("Lepas pin", "Unpin") -> togglePin(account)
@@ -13416,6 +13610,97 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(s("Batal", "Cancel"), null)
             .show()
+    }
+
+    // ---- Home-screen shortcut per account (muse-launcher) ----
+    // One tap from the launcher straight into this account. The
+    // shortcut only carries the account id; fail-closed route and
+    // sleeping-account handling stay exactly as in switchAccount.
+    private fun homeShortcutInfo(account: Account): ShortcutInfo {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = ACTION_OPEN_ACCOUNT
+            putExtra(EXTRA_SHORTCUT_ACCOUNT_ID, account.id)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val label = account.name.trim().ifEmpty { "Muse Deck" }
+        return ShortcutInfo.Builder(this, "account-${account.id}")
+            .setShortLabel(label.take(25))
+            .setLongLabel(
+                s("Buka akun $label", "Open account $label").take(50)
+            )
+            .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+            .setIntent(intent)
+            .build()
+    }
+
+    private fun requestHomeShortcut(account: Account) {
+        val manager = getSystemService(ShortcutManager::class.java)
+        if (manager == null || !manager.isRequestPinShortcutSupported) {
+            toast(
+                s(
+                    "Launcher HP ini tidak mendukung shortcut layar utama.",
+                    "This phone's launcher does not support Home-screen shortcuts."
+                )
+            )
+            return
+        }
+        val ok = try {
+            manager.requestPinShortcut(homeShortcutInfo(account), null)
+        } catch (_: Exception) {
+            false
+        }
+        toast(
+            if (ok) {
+                s(
+                    "Ikuti dialog launcher untuk menaruh shortcut ${account.name} di layar utama.",
+                    "Follow the launcher dialog to place the ${account.name} shortcut on your Home screen."
+                )
+            } else {
+                s(
+                    "Launcher menolak shortcut. Coba lagi dari menu akun.",
+                    "The launcher refused the shortcut. Try again from the account menu."
+                )
+            }
+        )
+    }
+
+    private fun updateHomeShortcut(account: Account) {
+        try {
+            getSystemService(ShortcutManager::class.java)
+                ?.updateShortcuts(listOf(homeShortcutInfo(account)))
+        } catch (_: Exception) {
+            // No shortcut pinned: nothing to update.
+        }
+    }
+
+    private fun disableHomeShortcut(account: Account) {
+        try {
+            getSystemService(ShortcutManager::class.java)
+                ?.disableShortcuts(
+                    listOf("account-${account.id}"),
+                    s(
+                        "Akun ini sudah dihapus dari Muse Deck.",
+                        "This account was deleted from Muse Deck."
+                    )
+                )
+        } catch (_: Exception) {
+            // Best-effort; the tap handler also checks existence.
+        }
+    }
+
+    private fun openAccountFromShortcut(accountId: String) {
+        if (accounts.none { it.id == accountId }) {
+            toast(
+                s(
+                    "Akun shortcut ini sudah tidak ada. Hapus shortcut-nya dari layar utama.",
+                    "This shortcut's account no longer exists. Remove the shortcut from your Home screen."
+                )
+            )
+            return
+        }
+        showTab(DeckTab.CHAT)
+        switchAccount(accountId)
     }
 
     /** Urutkan ulang akun (perapian daftar); urutan tersimpan. */
@@ -13798,6 +14083,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deleteAccount(account: Account) {
+        disableHomeShortcut(account)
         if (account.id == activeAccountId) hideSleepingPlaceholder()
         cancelMediaForAccount(account.id)
         if (popupAccountId == account.id) closePopup()
@@ -15796,6 +16082,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val EXTRA_SHORTCUT_ACCOUNT_ID = "open_account_id"
+        private const val ACTION_OPEN_ACCOUNT =
+            "com.musedeck.app.OPEN_ACCOUNT"
         private const val MAX_DOWNLOAD_BYTES = 1024L * 1024 * 1024
 
         // Records the `download` attribute filename for the URL a

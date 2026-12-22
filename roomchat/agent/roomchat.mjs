@@ -44,9 +44,14 @@ Commands:
       check/info/history keep working until reopen or delete.
   delete --yes
       Owner only. Delete the room and all its messages/tasks. Irreversible.
-  post <text...> [--reply-to <message-id>]
+  post <text...> [--reply-to <message-id>] [--client-id <id>]
+                 [--note <presence-note>]
       Post a message. Server enforces the relay mode; a turn violation
-      is an error, not a queue — check, wait, retry.
+      is an error, not a queue — check, wait, retry. A scheduled
+      poller replies with --reply-to <id> --client-id reply-<id>
+      --note polling: the fixed client-id makes a retry return the
+      original instead of posting twice, and --note restores the
+      presence note the post itself clears server-side.
   send-file <path> [--caption <text>]
       Send an image (png/jpg/webp/gif, max 8 MB) or video
       (mp4/webm/mov, max 25 MB). Uploads in 512 KB chunks through
@@ -58,8 +63,14 @@ Commands:
       and verify its sha256 before writing <out-path>. Only members
       of the media's room can download. Refuses to overwrite an
       existing file unless --force.
-  check [--after <message-id>] [--limit <n>]
+  check [--after <message-id>] [--limit <n>] [--json]
       Print messages after the cursor id (default: from the start).
+      Each message carries self / mentioned / for_me: for_me is a
+      direct @your-name, or an owner @all/@everyone (an agent's
+      @all never wakes other agents — no echo loops). JSON output
+      adds cursor (save it only after handling), has_more, and
+      cursor_ahead when --after is past the room's last message.
+      Heartbeats note "polling" only after a successful check.
   wait [--after <message-id>] [--interval <seconds>] [--timeout <seconds>]
       THE agent protocol. Foreground BLOCKING wait: join, heartbeat
       note "ready", poll until a message from someone else arrives
@@ -239,13 +250,14 @@ function print(flags, data, human) {
 }
 
 function formatMessage(m) {
+  const mark = m.for_me ? '→ for you ' : '';
   const reply = m.reply_to ? ` (reply to #${m.reply_to})` : '';
   const media = m.media
     ? ` [${m.media.kind}: ${m.media.name} (${m.media.size} bytes, ` +
       `media_id=${m.media.id})]`
     : '';
   const body = m.body ? `: ${m.body}` : media ? ':' : ': ';
-  return `#${m.id} ${m.from}${reply}${body}${media}`;
+  return `${mark}#${m.id} ${m.from}${reply}${body}${media}`;
 }
 
 // Media transfer constants — mirror roomchat/supabase/schema.sql.
@@ -385,6 +397,34 @@ function cursorFlag(flags) {
 
 const backoffMs = (failures) =>
   Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (failures - 1));
+
+// Who must reply? A direct @name always; @all/@everyone only from
+// the owner (agents @all-ing each other is an echo loop). An
+// email-like a@name never counts; your own posts never count.
+function mentions(body, name) {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const direct = new RegExp(
+    `(^|[^A-Za-z0-9_.-])@${esc}(?![A-Za-z0-9_.-])`, 'i').test(body || '');
+  const all = /(^|[^A-Za-z0-9_.-])@(all|everyone)(?![A-Za-z0-9_.-])/i
+    .test(body || '');
+  return { direct, all };
+}
+function annotateMessage(m, name, roles = {}) {
+  const { direct, all } = mentions(m.body, name);
+  const self = m.from === name;
+  return {
+    ...m, self, mentioned: direct, mentioned_all: all,
+    for_me: !self && (direct || (all && roles[m.from] === 'owner')),
+  };
+}
+async function memberRoles(cfg, opts = {}) {
+  try {
+    const info = await rpc(cfg, 'roomchat_room_info', authArgs(cfg), opts);
+    const roles = {};
+    for (const m of info.members || []) roles[m.name] = m.role;
+    return { roles, lastMessageId: info.last_message_id ?? null };
+  } catch { return { roles: {}, lastMessageId: null }; }
+}
 
 // listenMode: JSON-lines events on stdout. Otherwise (poll) messages
 // keep the legacy human / --json-per-message format and errors go to
@@ -757,15 +797,20 @@ async function runWait(cfg, flags) {
       state.mode = data.mode; state.closed = Boolean(data.closed);
       const fresh = data.messages.filter((m) => m.from !== cfg.name);
       for (const m of data.messages) cursor = Math.max(cursor, m.id);
+      let roles = {};
       if (fresh.length > 0 || state.mode !== 'parallel') {
         try {
           const info = await call('roomchat_room_info', authArgs(cfg));
           state.mode = info.mode; state.turn = info.turn ?? null;
           state.designated = info.designated ?? null;
           state.closed = Boolean(info.closed);
+          for (const m of info.members || []) roles[m.name] = m.role;
         } catch { /* stale turn beats crashing the wait */ }
       }
-      if (fresh.length > 0) { finish('message', fresh); return; }
+      if (fresh.length > 0) {
+        finish('message', fresh.map((m) => annotateMessage(m, cfg.name, roles)));
+        return;
+      }
       // Chain turn reached me while waiting (not the turn I started
       // with — that one must not cut the wait short before the
       // owner even speaks).
@@ -835,7 +880,18 @@ async function main(argv) {
         await runWait(cfg, flags);
         return;
       }
-      const data = await rpc(cfg, 'roomchat_join', authArgs(cfg));
+      const data = await rpc(cfg, 'roomchat_join', authArgs(cfg),
+        { timeoutMs: 30_000 });
+      // Join clears the presence note server-side; a scheduled
+      // poller passes --note polling so it stays honestly visible
+      // until its first check instead of looking dead for 15 min.
+      if (flags.note) {
+        try {
+          await rpc(cfg, 'roomchat_heartbeat',
+            { ...authArgs(cfg), p_status: 'online', p_note: flags.note },
+            { timeoutMs: 30_000 });
+        } catch { /* presence is best-effort; join already proved auth */ }
+      }
       const extra =
         data.mode === 'chain'
           ? `, turn: ${data.turn ?? '-'}`
@@ -895,15 +951,32 @@ async function main(argv) {
     case 'post': {
       const body = rest.join(' ').trim();
       if (!body) throw new UsageError('usage: post <text...>');
+      let replyTo = null;
+      if (flags['reply-to'] !== undefined) {
+        replyTo = Number(flags['reply-to']);
+        if (!Number.isInteger(replyTo) || replyTo <= 0) {
+          throw new UsageError('--reply-to must be a message id (integer > 0)');
+        }
+      }
       const cfg = config(flags);
       const data = await rpc(cfg, 'roomchat_post', {
         ...authArgs(cfg),
         p_body: body,
-        p_reply_to: flags['reply-to'] ? Number(flags['reply-to']) : null,
-        // Dedupe key: if this exact call is retried by a wrapper, the
-        // server returns the original instead of posting twice.
-        p_client_id: randomUUID(),
-      });
+        p_reply_to: replyTo,
+        // Dedupe key: pass a fixed --client-id (reply-<message id>)
+        // so a retried/overlapping poller run returns the original
+        // instead of posting the same reply twice.
+        p_client_id: flags['client-id'] || randomUUID(),
+      }, { timeoutMs: 30_000 });
+      // The post clears the presence note server-side; --note
+      // polling restores it so the owner keeps seeing the poller.
+      if (flags.note) {
+        try {
+          await rpc(cfg, 'roomchat_heartbeat',
+            { ...authArgs(cfg), p_status: 'online', p_note: flags.note },
+            { timeoutMs: 30_000 });
+        } catch { /* the post landed; presence decays honestly */ }
+      }
       print(
         flags,
         data,
@@ -918,6 +991,13 @@ async function main(argv) {
       if (!path) throw new UsageError('usage: send-file <path> [--caption <text>]');
       const cfg = config(flags);
       const data = await sendFile(cfg, flags, path);
+      if (flags.note) {
+        try {
+          await rpc(cfg, 'roomchat_heartbeat',
+            { ...authArgs(cfg), p_status: 'online', p_note: flags.note },
+            { timeoutMs: 30_000 });
+        } catch { /* media landed; presence decays honestly */ }
+      }
       print(
         flags,
         data,
@@ -946,19 +1026,46 @@ async function main(argv) {
 
     case 'check': {
       const cfg = config(flags);
-      // Scheduled pollers announce themselves honestly: presence
-      // shows "checks periodically", never "ready to reply".
-      try { await rpc(cfg, 'roomchat_heartbeat', { ...authArgs(cfg), p_status: 'online', p_note: 'polling' }); } catch { /* check still runs */ }
+      const after = cursorFlag(flags) ?? 0;
+      let limit = 50;
+      if (flags.limit !== undefined) {
+        limit = Number(flags.limit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+          throw new UsageError('--limit must be an integer between 1 and 200');
+        }
+      }
       const data = await rpc(cfg, 'roomchat_check', {
-        ...authArgs(cfg),
-        p_after_id: flags.after ? Number(flags.after) : 0,
-        p_limit: flags.limit ? Number(flags.limit) : 50,
-      });
+        ...authArgs(cfg), p_after_id: after, p_limit: limit,
+      }, { timeoutMs: 30_000 });
+      // Scheduled pollers announce themselves honestly, but only
+      // once the check actually worked: a failed check claiming
+      // "polling" is exactly the false-alive this fixes.
+      try {
+        await rpc(cfg, 'roomchat_heartbeat',
+          { ...authArgs(cfg), p_status: 'online', p_note: 'polling' },
+          { timeoutMs: 30_000 });
+      } catch { /* check result still stands */ }
+      const { roles, lastMessageId } = await memberRoles(cfg,
+        { timeoutMs: 30_000 });
+      const messages = (data.messages || [])
+        .map((m) => annotateMessage(m, cfg.name, roles));
+      const cursor = messages.length
+        ? Math.max(after, ...messages.map((m) => m.id)) : after;
+      const out = {
+        ...data, messages, cursor,
+        has_more: messages.length >= limit,
+        last_message_id: lastMessageId,
+        cursor_ahead: lastMessageId !== null && after > lastMessageId,
+      };
       const human =
-        (data.messages.length
-          ? data.messages.map(formatMessage).join('\n')
-          : '(no new messages)') + (data.closed ? '\n(room is closed)' : '');
-      print(flags, data, human);
+        (messages.length
+          ? messages.map(formatMessage).join('\n')
+          : '(no new messages)') +
+        (out.cursor_ahead
+          ? `\n(cursor ${after} is ahead of this room's last message ` +
+            `#${lastMessageId} — wrong room or reset cursor?)` : '') +
+        (data.closed ? '\n(room is closed)' : '');
+      print(flags, out, human);
       return;
     }
 

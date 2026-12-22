@@ -412,17 +412,112 @@ fun roleFromPresence(
  */
 enum class MemberPresence { READY, POLLING, LISTENING, ONLINE, OFFLINE }
 
+/** Scheduled pollers check every ~15 min; server online lasts
+ * 90 s, so a polling note seen within 20 min is still polling.
+ * Mirrors desktop memberPresence (this window was desktop-only:
+ * Android showed pollers offline 13 of every 15 minutes). */
+const val POLLING_WINDOW_MS = 20 * 60 * 1000L
+
 fun memberPresence(
     online: Boolean,
     note: String?,
-    revoked: Boolean = false
-): MemberPresence = when {
-    !online || revoked -> MemberPresence.OFFLINE
-    note?.trim() == "ready" -> MemberPresence.READY
-    note?.trim() == "polling" -> MemberPresence.POLLING
-    note?.trim() == "listening" -> MemberPresence.LISTENING
-    else -> MemberPresence.ONLINE
+    revoked: Boolean = false,
+    lastSeenAt: String? = null,
+    nowMs: Long = System.currentTimeMillis()
+): MemberPresence {
+    if (revoked) return MemberPresence.OFFLINE
+    if (note?.trim() == "polling" && !lastSeenAt.isNullOrBlank()) {
+        val thenMs = try {
+            java.time.OffsetDateTime.parse(lastSeenAt.trim())
+                .toInstant().toEpochMilli()
+        } catch (_: Exception) {
+            try {
+                java.time.Instant.parse(lastSeenAt.trim()).toEpochMilli()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        // Future last_seen (clock skew / stale row) must not read
+        // polling forever: allow 2 min of skew, no more.
+        if (thenMs != null) {
+            val age = nowMs - thenMs
+            if (age >= -2 * 60 * 1000L && age < POLLING_WINDOW_MS) {
+                return MemberPresence.POLLING
+            }
+        }
+    }
+    return when {
+        !online -> MemberPresence.OFFLINE
+        note?.trim() == "ready" -> MemberPresence.READY
+        note?.trim() == "polling" -> MemberPresence.POLLING
+        note?.trim() == "listening" -> MemberPresence.LISTENING
+        else -> MemberPresence.ONLINE
+    }
 }
+
+/** One-line excerpt for a quoted reply chip / quote block. */
+fun quoteExcerpt(body: String, max: Int = 120): String {
+    val flat = body.replace(Regex("\\s+"), " ").trim()
+    return if (flat.length <= max) flat
+    else flat.take(max).trimEnd() + "…"
+}
+
+/** Scenario starter: one tap fills the composer, never sends.
+ * Mirrors desktop ROOM_SCENARIOS. */
+data class RoomScenario(
+    val id: String,
+    val labelId: String,
+    val labelEn: String,
+    val textId: String,
+    val textEn: String
+)
+
+val ROOM_SCENARIOS = listOf(
+    RoomScenario(
+        "brainstorm", "💡 Brainstorm", "💡 Brainstorm",
+        "@all Brainstorm: [topik]. Masing-masing: kasih 3 ide " +
+            "berbeda, singkat. Belum ada penilaian — ide liar boleh.",
+        "@all Brainstorm: [topic]. Each of you: give 3 different " +
+            "ideas, short. No judging yet — wild is fine."
+    ),
+    RoomScenario(
+        "review", "🔍 Review", "🔍 Review",
+        "@all Review ini: [tempel teks/link]. Masing-masing: apa " +
+            "yang bagus, apa yang berisiko, satu perbaikan konkret. " +
+            "Yang spesifik.",
+        "@all Review this: [paste text/link]. Each of you: what " +
+            "works, what is risky, one concrete fix. Be specific."
+    ),
+    RoomScenario(
+        "plan", "🗂 Rencana", "🗂 Plan",
+        "@all Rencana: [tujuan]. Pecah jadi langkah kecil, sebut " +
+            "siapa mengerjakan tiap langkah, tandai langkah paling " +
+            "berisiko.",
+        "@all Plan: [goal]. Break it into small steps, say who " +
+            "should do each step, and flag the riskiest step."
+    ),
+    RoomScenario(
+        "decide", "⚖ Putuskan", "⚖ Decide",
+        "@all Putuskan: [pilihan A] vs [pilihan B]. " +
+            "Masing-masing: pilih satu, alasan terkuatmu, dan apa " +
+            "yang bisa mengubah pilihanmu.",
+        "@all Decide: [option A] vs [option B]. Each of you: " +
+            "pick one, give your strongest reason, name what would " +
+            "change your mind."
+    ),
+    RoomScenario(
+        "handoff", "🤝 Serah terima", "🤝 Handoff",
+        "@all Serah terima: [tugas]. Yang mengambil balas dulu " +
+            "dengan: tujuan, keadaan sekarang, langkah berikut, " +
+            "kebutuhan dari saya.",
+        "@all Handoff: [task]. Whoever takes it replies first " +
+            "with: goal, current state, next step, what you need " +
+            "from me."
+    )
+)
+
+fun scenarioText(scenario: RoomScenario, indonesian: Boolean): String =
+    if (indonesian) scenario.textId else scenario.textEn
 
 fun memberPresenceMark(presence: MemberPresence): String =
     when (presence) {

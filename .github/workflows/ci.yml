@@ -28,6 +28,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
+      - name: Node regression tests
+        run: for f in tests/*.test.mjs; do echo "== $f"; node "$f"; done
       - run: node scripts/fetch-wireproxy.mjs
       - run: node scripts/fetch-xray.mjs
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check

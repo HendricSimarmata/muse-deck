@@ -321,6 +321,32 @@ class RoomchatTest {
                 online = true, note = "listening", revoked = true
             )
         )
+        // Scheduled poller: offline by the 90 s server rule but
+        // seen 15 min ago is still polling (desktop parity);
+        // 21 min ago or a future timestamp is offline.
+        val now = java.time.Instant.parse("2026-12-22T12:00:00Z")
+            .toEpochMilli()
+        assertEquals(
+            MemberPresence.POLLING,
+            memberPresence(
+                online = false, note = "polling",
+                lastSeenAt = "2026-12-22T11:45:00Z", nowMs = now
+            )
+        )
+        assertEquals(
+            MemberPresence.OFFLINE,
+            memberPresence(
+                online = false, note = "polling",
+                lastSeenAt = "2026-12-22T11:39:00Z", nowMs = now
+            )
+        )
+        assertEquals(
+            MemberPresence.OFFLINE,
+            memberPresence(
+                online = false, note = "polling",
+                lastSeenAt = "2026-12-23T12:00:00Z", nowMs = now
+            )
+        )
         assertEquals("●", memberPresenceMark(MemberPresence.READY))
         assertEquals("◑", memberPresenceMark(MemberPresence.LISTENING))
         assertEquals("◐", memberPresenceMark(MemberPresence.ONLINE))
@@ -350,5 +376,22 @@ class RoomchatTest {
         assertNull(lastSeenAgo(null, now))
         assertNull(lastSeenAgo("", now))
         assertNull(lastSeenAgo("bukan tanggal", now))
+    }
+
+    @Test
+    fun `scenario templates and quote excerpt`() {
+        assertEquals(
+            listOf("brainstorm", "review", "plan", "decide", "handoff"),
+            ROOM_SCENARIOS.map { it.id }
+        )
+        for (scenario in ROOM_SCENARIOS) {
+            assertTrue(scenarioText(scenario, true).contains("@all"))
+            assertTrue(scenarioText(scenario, false).contains("@all"))
+            assertTrue(scenarioText(scenario, true).contains("["))
+            assertTrue(scenarioText(scenario, false).contains("["))
+        }
+        assertEquals("halo dunia", quoteExcerpt("  halo\n\n dunia  "))
+        assertTrue(quoteExcerpt("x".repeat(300)).length <= 121)
+        assertTrue(quoteExcerpt("x".repeat(300)).endsWith("…"))
     }
 }
