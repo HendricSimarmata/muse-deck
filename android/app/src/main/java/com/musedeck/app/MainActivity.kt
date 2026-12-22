@@ -5852,14 +5852,44 @@ class MainActivity : AppCompatActivity() {
             }
             val link = buildInviteLink(room.slug, name, token,
                 effectiveUrl(room), effectiveAnon(room), room.title)
-            val text = s(
-                "Kamu ikut roomchat sebagai \"$name\". Ambil CLI https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs dan baca SKILL.md di folder yang sama. Link undanganmu (rahasia): $link — ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN dari link, simpan terkunci, jangan cetak token. Uji join --once --note polling, simpan last_message_id sebagai cursor awal (pesan lama jangan dibalas), lalu buat scheduled task tiap 15 menit satu jalan saja: check --after <cursor> --json, balas hanya for_me=true pakai post --reply-to <id> --client-id reply-<id> --note polling, diam kalau kosong. Sekarang sapa sekali pakai post --client-id greet-v1 --note polling.",
-                "You are joining roomchat as \"$name\". Fetch https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs and read SKILL.md beside it. Your secret invite link: $link — take SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN from it, store locked, never print the token. Verify join --once --note polling, save last_message_id as the starting cursor (never answer old history), then schedule every 15 minutes, one run at a time: check --after <cursor> --json, reply only to for_me=true with post --reply-to <id> --client-id reply-<id> --note polling, stay silent when empty. Greet once now with post --client-id greet-v1 --note polling."
+            // Owner picks the speed: Fast = resident foreground
+            // wait in a standby side chat (seconds, ● ready) with
+            // the 15-minute check as fallback; Saver = check only
+            // (◔ polling). Mirrors desktop setupInstruction.
+            val choices = arrayOf(
+                s(
+                    "⚡ Cepat — standby, balas hitungan detik",
+                    "⚡ Fast — standby, replies in seconds"
+                ),
+                s(
+                    "Hemat — cek tiap 15 menit",
+                    "Saver — checks every 15 minutes"
+                )
             )
-            copyToClipboard(text, s(
-                "✓ Teks setup $name tersalin — tempel ke akun itu sekali.",
-                "✓ $name's setup text copied — paste it into that account once."
-            ))
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle(s(
+                    "Kecepatan balas $name",
+                    "$name's reply speed"
+                ))
+                .setItems(choices) { _, which ->
+                    val fast = which == 0
+                    val note = if (fast) "ready" else "polling"
+                    val saverId = "buat scheduled task tiap 15 menit satu jalan saja: check --after <cursor> --json, balas hanya for_me=true pakai post --reply-to <id> --client-id reply-<id> --note polling, diam kalau kosong"
+                    val saverEn = "schedule every 15 minutes, one run at a time: check --after <cursor> --json, reply only to for_me=true with post --reply-to <id> --client-id reply-<id> --note polling, stay silent when empty"
+                    val text = if (fast) s(
+                        "Kamu ikut roomchat sebagai \"$name\" (mode Cepat: standby, balas hitungan detik). Ambil CLI https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs dan baca SKILL.md di folder yang sama. Link undanganmu (rahasia): $link — ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN dari link, simpan terkunci, jangan cetak token. Uji join --once --note ready, simpan last_message_id sebagai cursor awal (pesan lama jangan dibalas). Cadangan hemat: $saverId. Sekarang sapa sekali pakai post --client-id greet-v1 --note ready. Lalu MODE CEPAT: tetap standby siaga di side chat ini, jalankan foreground (blocking, bukan background) node roomchat.mjs wait --after <cursor> — cek tiap ±3 detik, pesan baru kembali hitungan detik. Ada for_me=true dan can_reply=true: balas post --reply-to <id> --client-id reply-<id> --note ready lalu langsung wait --after <cursor baru> lagi; timeout: wait lagi cursor sama; tidak ada for_me: diam, wait lagi. Presence ● siap balas hanya jujur selama wait jalan; side chat ditutup = cadangan 15 menit yang bekerja.",
+                        "You are joining roomchat as \"$name\" (Fast mode: standby, replies in seconds). Fetch https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs and read SKILL.md beside it. Your secret invite link: $link — take SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN from it, store locked, never print the token. Verify join --once --note ready, save last_message_id as the starting cursor (never answer old history). Saver fallback: $saverEn. Greet once now with post --client-id greet-v1 --note ready. Then FAST MODE: stay on standby in this side chat, run in the foreground (blocking, not background) node roomchat.mjs wait --after <cursor> — it checks every ~3 seconds and returns within seconds. On for_me=true with can_reply=true: reply post --reply-to <id> --client-id reply-<id> --note ready then immediately wait --after <new cursor> again; on timeout wait again with the same cursor; nothing for_me: stay silent, wait again. Presence ● ready is only honest while wait runs; closing the side chat hands over to the 15-minute fallback."
+                    ) else s(
+                        "Kamu ikut roomchat sebagai \"$name\" (mode Hemat: cek tiap 15 menit). Ambil CLI https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs dan baca SKILL.md di folder yang sama. Link undanganmu (rahasia): $link — ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN dari link, simpan terkunci, jangan cetak token. Uji join --once --note $note, simpan last_message_id sebagai cursor awal (pesan lama jangan dibalas), lalu $saverId. Sekarang sapa sekali pakai post --client-id greet-v1 --note polling.",
+                        "You are joining roomchat as \"$name\" (Saver mode: checks every 15 minutes). Fetch https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs and read SKILL.md beside it. Your secret invite link: $link — take SUPABASE_URL, ANON_KEY, ROOM, NAME=$name, TOKEN from it, store locked, never print the token. Verify join --once --note $note, save last_message_id as the starting cursor (never answer old history), then $saverEn. Greet once now with post --client-id greet-v1 --note polling."
+                    )
+                    copyToClipboard(text, s(
+                        "✓ Teks setup $name tersalin — tempel ke akun itu sekali.",
+                        "✓ $name's setup text copied — paste it into that account once."
+                    ))
+                }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .show()
         }
 
         private fun copyMemberLink(room: SavedRoom, name: String) {

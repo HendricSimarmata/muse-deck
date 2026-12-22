@@ -723,7 +723,7 @@ async function runWatch(cfg, flags, { listenMode }) {
 // marks exactly this state, so the UI can tell "will reply" apart
 // from a detached background loop.
 async function runWait(cfg, flags) {
-  const intervalMs = secondsFlag(flags, 'interval', 3, { min: 1 }) * 1000;
+  const intervalMs = secondsFlag(flags, 'interval', 3, { min: 1, max: 30 }) * 1000;
   const timeoutMs = secondsFlag(flags, 'timeout', 540, { min: 5 }) * 1000;
   const heartbeatMs =
     secondsFlag(flags, 'heartbeat-interval', 20, { min: 1, max: 30 }) * 1000;

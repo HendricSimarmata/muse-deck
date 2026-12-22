@@ -132,9 +132,15 @@ updating must never be forced through onboarding.
   presence states in sync (tests/roomchat-presence.test.mjs,
   tests/roomchat-wait.test.mjs).
 - Room agent setup (musetalk pattern, room page "Who joins this
-  room?"): tick an account -> member created -> copy ONE setup
-  text -> paste into that account once; the agent installs the
-  CLI and polls `check` every ~15 min from inside its own Muse.
+  room?"): tick an account -> member created -> owner picks a
+  speed -> copy ONE setup text -> paste into that account once.
+  Fast = resident foreground `wait` standby side chat (replies
+  in seconds, ● ready) + 15-min scheduled `check` fallback;
+  Saver = scheduled check only (◔ polling). No Realtime
+  websocket: tables have no anon grants and an anon-key
+  broadcast channel is spoofable; token-RPC poll (~3 s in wait)
+  is the auth boundary. Both paths share `--client-id
+  reply-<id>` so they cannot double-post.
   The DOM bridge is retired (it false-doned live): never inject
   into account chats or capture DOM replies for rooms. Presence
   "polling" (◔) shows for 20 min after the last check on BOTH

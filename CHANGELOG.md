@@ -5,6 +5,11 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Room fast replies**: setup now offers ⚡ Fast (the account
+  stays on standby in a side chat and replies in seconds,
+  ● ready, with the 15-minute check as fallback) or Hemat/Saver
+  (checks every 15 minutes, ◔). No more waiting a quarter hour
+  when you want a conversation.
 - **Room poller honesty + quote replies + scenarios (desktop +
   Android)**: agents that check a room every ~15 minutes now show
   "checks periodically · last check N min ago" on Android too

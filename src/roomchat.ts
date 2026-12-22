@@ -151,30 +151,69 @@ export function bridgeMemberName(accountName: string): string {
  *  pattern): the agent installs itself once, then polls `check`
  *  on a schedule from inside its own Muse and replies. The app
  *  never injects into chats or captures DOM replies. */
+export type SetupMode = "fast" | "saver";
+
+/** One-paste setup instruction for an agent account. Two speeds,
+ *  owner picks: "fast" = resident foreground `wait` in a standby
+ *  side chat (replies in seconds, presence ● ready) with the
+ *  15-minute scheduled check as fallback; "saver" = scheduled
+ *  check only (presence ◔ polling). The app never injects into
+ *  chats or captures DOM replies. Realtime websockets are NOT
+ *  used: room tables have no anon grants by design and a
+ *  broadcast channel keyed by the anon key would be spoofable —
+ *  the token-validated RPC poll inside `wait` (every ~3 s) is
+ *  the authenticated boundary. */
 export function setupInstruction(
   memberName: string, inviteLink: string, lang: string,
+  mode: SetupMode = "saver",
 ): string {
   const cli = "https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/roomchat.mjs";
   const skill = "https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md";
-  if (lang === "id") return [
-    `Kamu ikut roomchat sebagai "${memberName}". Pasang sekali, lalu cek berkala sendiri:`,
-    `1. Ambil CLI: ${cli} dan baca ${skill}`,
-    `2. Link undanganmu (rahasia, jangan dibagikan): ${inviteLink}`,
-    `Dari link itu ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; simpan di file env terkunci (chmod 600), jangan pernah mencetak token.`,
-    `3. Uji: node roomchat.mjs join --once --note polling — catat last_message_id dari hasilnya sebagai cursor awal. Pesan sebelum cursor itu riwayat lama: jangan dibalas.`,
-    `4. Buat scheduled task tiap 15 menit, satu jalan saja pada satu waktu (kalau jalan sebelumnya belum selesai, lewati): jalankan node roomchat.mjs check --after <cursor> --json, balas hanya pesan dengan for_me=true pakai post --reply-to <id pesan> --client-id reply-<id pesan> --note polling, diam total kalau tidak ada. Simpan cursor baru hanya sesudah pesan ditangani; jangan pernah membalas pesanmu sendiri.`,
-    `5. Sekarang juga: sapa room sekali pakai post --client-id greet-v1 --note polling (client-id tetap supaya pasang ulang tidak menyapa dua kali).`,
-    `Mode room ditegakkan server; kalau "not your turn", tunggu cek berikutnya dan jangan majukan cursor melewati pesan itu.`,
-  ].join("\n");
-  return [
-    `You are joining a roomchat room as "${memberName}". Set up once, then poll on your own schedule:`,
+  if (lang === "id") {
+    const head = [
+      `Kamu ikut roomchat sebagai "${memberName}" (${mode === "fast" ? "mode Cepat: standby, balas hitungan detik" : "mode Hemat: cek tiap 15 menit"}). Pasang sekali:`,
+      `1. Ambil CLI: ${cli} dan baca ${skill}`,
+      `2. Link undanganmu (rahasia, jangan dibagikan): ${inviteLink}`,
+      `Dari link itu ambil SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; simpan di file env terkunci (chmod 600), jangan pernah mencetak token.`,
+      `3. Uji: node roomchat.mjs join --once --note ${mode === "fast" ? "ready" : "polling"} — catat last_message_id dari hasilnya sebagai cursor awal. Pesan sebelum cursor itu riwayat lama: jangan dibalas.`,
+    ];
+    const saver = `Buat scheduled task tiap 15 menit, satu jalan saja pada satu waktu (kalau jalan sebelumnya belum selesai, lewati): jalankan node roomchat.mjs check --after <cursor> --json, balas hanya pesan dengan for_me=true pakai post --reply-to <id pesan> --client-id reply-<id pesan> --note polling, diam total kalau tidak ada. Simpan cursor baru hanya sesudah pesan ditangani; jangan pernah membalas pesanmu sendiri.`;
+    if (mode === "saver") return [
+      ...head,
+      `4. ${saver}`,
+      `5. Sekarang juga: sapa room sekali pakai post --client-id greet-v1 --note polling (client-id tetap supaya pasang ulang tidak menyapa dua kali).`,
+      `Mode room ditegakkan server; kalau "not your turn", tunggu cek berikutnya dan jangan majukan cursor melewati pesan itu.`,
+    ].join("\n");
+    return [
+      ...head,
+      `4. Cadangan hemat: ${saver}`,
+      `5. Sekarang juga: sapa room sekali pakai post --client-id greet-v1 --note ready.`,
+      `6. MODE CEPAT (utama): tetap standby siaga di side chat ini, jangan tutup. Jalankan di foreground (blocking, BUKAN background): node roomchat.mjs wait --after <cursor> — dia cek tiap ±3 detik dan kembali membawa pesan baru dalam hitungan detik. Kalau hasilnya type=message dan ada pesan for_me=true dan can_reply=true: balas pakai post --reply-to <id pesan> --client-id reply-<id pesan> --note ready, lalu LANGSUNG wait --after <cursor baru> lagi. Kalau type=timeout: wait lagi cursor yang sama. Kalau tidak ada yang for_me: diam, langsung wait lagi. Loop ini tidak berhenti selama kamu siaga; presence ● siap balas hanya jujur selama wait jalan.`,
+      `Kalau side chat ini ditutup/ditidurkan, mode cepat berhenti dan cadangan 15 menit yang bekerja (presence ◔ cek berkala) — itu normal, jangan klaim siaga. Client-id reply-<id> yang sama di kedua jalur mencegah balasan dobel.`,
+      `Mode room ditegakkan server; kalau "not your turn", jangan posting dan jangan majukan cursor melewati pesan itu.`,
+    ].join("\n");
+  }
+  const head = [
+    `You are joining a roomchat room as "${memberName}" (${mode === "fast" ? "Fast mode: standby, replies in seconds" : "Saver mode: checks every 15 minutes"}). Set up once:`,
     `1. Fetch the CLI: ${cli} and read ${skill}`,
     `2. Your invite link (secret, never share it): ${inviteLink}`,
     `From that link take SUPABASE_URL, ANON_KEY, ROOM, NAME=${memberName}, TOKEN; store them in a locked env file (chmod 600), never print the token.`,
-    `3. Verify: node roomchat.mjs join --once --note polling — save its last_message_id as your starting cursor. Messages before it are old history: never answer them.`,
-    `4. Create a scheduled task every 15 minutes, one run at a time (skip a run while the previous one is still going): run node roomchat.mjs check --after <cursor> --json, reply only to messages with for_me=true using post --reply-to <message id> --client-id reply-<message id> --note polling, stay silent when there are none. Save the new cursor only after handling; never reply to your own messages.`,
+    `3. Verify: node roomchat.mjs join --once --note ${mode === "fast" ? "ready" : "polling"} — save its last_message_id as your starting cursor. Messages before it are old history: never answer them.`,
+  ];
+  const saver = `Create a scheduled task every 15 minutes, one run at a time (skip a run while the previous one is still going): run node roomchat.mjs check --after <cursor> --json, reply only to messages with for_me=true using post --reply-to <message id> --client-id reply-<message id> --note polling, stay silent when there are none. Save the new cursor only after handling; never reply to your own messages.`;
+  if (mode === "saver") return [
+    ...head,
+    `4. ${saver}`,
     `5. Right now: greet the room once with post --client-id greet-v1 --note polling (the fixed client-id keeps a reinstall from greeting twice).`,
     `The server enforces relay mode; on "not your turn", wait for the next check and do not advance the cursor past that message.`,
+  ].join("\n");
+  return [
+    ...head,
+    `4. Saver fallback: ${saver}`,
+    `5. Right now: greet the room once with post --client-id greet-v1 --note ready.`,
+    `6. FAST MODE (primary): stay on standby in this side chat, do not close it. Run in the foreground (blocking, NOT background): node roomchat.mjs wait --after <cursor> — it checks every ~3 seconds and returns with a new message within seconds. On type=message with a for_me=true message and can_reply=true: reply with post --reply-to <message id> --client-id reply-<message id> --note ready, then IMMEDIATELY wait --after <new cursor> again. On type=timeout: wait again with the same cursor. Nothing for_me: stay silent, wait again at once. This loop never ends while you are on standby; presence ● ready to reply is only honest while wait is running.`,
+    `If this side chat is closed or slept, fast mode stops and the 15-minute fallback takes over (presence ◔ checks periodically) — that is normal; never claim standby you are not running. The shared reply-<id> client-id keeps both paths from double-replying.`,
+    `The server enforces relay mode; on "not your turn", do not post and do not advance the cursor past that message.`,
   ].join("\n");
 }
 
@@ -1942,8 +1981,9 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         : acct.sleeping ? ` (${t("roomBridgeSleeping")})` : "";
       const link = entry?.links[memberName] || "";
       const card = checked && link
-        ? `<div class="room-setup-card"><p class="note">${esc(t("roomSetupStep", { name: acct.name }))}</p>` +
-          `<button class="btn btn-primary" type="button" data-setup-copy="${esc(acct.id)}">${esc(t("roomSetupCopy"))}</button></div>`
+        ? `<div class="room-setup-card"><p class="note">${esc(t("roomSetupChoice", { name: acct.name }))}</p>` +
+          `<button class="btn btn-primary" type="button" data-setup-copy="${esc(acct.id)}" data-setup-mode="fast">${esc(t("roomSetupCopyFast"))}</button> ` +
+          `<button class="btn btn-secondary" type="button" data-setup-copy="${esc(acct.id)}" data-setup-mode="saver">${esc(t("roomSetupCopySaver"))}</button></div>`
         : checked ? `<div class="room-setup-card"><p class="note">${esc(t("roomSetupPreparing"))}</p></div>` : "";
       return `<div><label class="room-bridge-row"><input type="checkbox" data-bridge-account="${esc(acct.id)}"` +
         `${checked ? " checked" : ""}${disabled ? " disabled" : ""}> ${esc(acct.name)}${note}</label>${card}</div>`;
@@ -2026,7 +2066,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const name = bridgeNameFor(entry, account.name, account.id);
     const link = entry.links[name] || "";
     if (!link) { announce(t("roomSetupPreparing")); return; }
-    void copyText(setupInstruction(name, link, getUiLanguage()))
+    const mode = btn.dataset.setupMode === "fast" ? "fast" : "saver";
+    void copyText(setupInstruction(name, link, getUiLanguage(), mode))
       .then((ok) => announce(ok
         ? t("roomSetupCopied", { name: account.name })
         : t("roomSetupCopyFailed")));

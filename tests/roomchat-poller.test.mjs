@@ -70,6 +70,25 @@ assert.match(room.setupInstruction("Alpha", "l", "en"), /one run at a time|singl
 assert.match(room.setupInstruction("Alpha", "l", "id"), /satu jalan|satu per satu/i);
 ok("setup text: cursor origin, dedupe client-id, note restore, single-flight");
 
+// Fast mode: resident foreground wait (seconds) + scheduled
+// fallback; saver mode stays the 15-minute poll. Owner picks.
+for (const lang of ["en", "id"]) {
+  const fast = room.setupInstruction("Alpha", "musedeck://room?token=x", lang, "fast");
+  assert.match(fast, /wait --after/);
+  assert.match(fast, /last_message_id/);
+  assert.match(fast, /--client-id reply-/);
+  assert.match(fast, /check --after/); // scheduled fallback kept
+}
+assert.match(room.setupInstruction("Alpha", "l", "en", "fast"),
+  /foreground|standby/i);
+assert.match(room.setupInstruction("Alpha", "l", "id", "fast"),
+  /foreground|standby|siaga/i);
+assert.match(room.setupInstruction("Alpha", "l", "en", "saver"),
+  /every 15 minutes/);
+assert.doesNotMatch(room.setupInstruction("Alpha", "l", "en", "saver"),
+  /wait --after/);
+ok("setup choice: fast resident wait + fallback vs saver 15-min poll");
+
 // Scenario templates + quote excerpt (desktop/Android twins).
 assert.deepEqual(room.ROOM_SCENARIOS.map((s) => s.id),
   ["brainstorm", "review", "plan", "decide", "handoff"]);
@@ -233,6 +252,23 @@ const j = await run(["join", "--once", "--note", "polling"]);
 assert.equal(j.code, 0, j.err);
 assert.equal(state.notes.alpha, "polling");
 ok("join --once --note polling keeps honest presence");
+
+// Latency E2E: resident wait (default interval) wakes in seconds,
+// not on the 15-minute schedule, with for_me annotation.
+state.messages = state.messages.filter((m) => m.id <= 14);
+const waitStart = Date.now();
+const waiting = run(["wait", "--after", "14", "--timeout", "30"]);
+await new Promise((r) => setTimeout(r, 400));
+state.messages.push({ id: 15, from: "dre", body: "@Alpha cepat", reply_to: null });
+const waited = await waiting;
+const elapsed = Date.now() - waitStart;
+assert.equal(waited.code, 0, waited.err);
+const waitedJ = JSON.parse(waited.out);
+assert.equal(waitedJ.type, "message");
+assert.equal(waitedJ.messages[0].for_me, true);
+assert.ok(elapsed < 6000, `wait latency ${elapsed}ms must be seconds`);
+console.log(`  wait latency: ${elapsed}ms`);
+ok("resident wait latency is seconds, for_me annotated");
 
 server.close();
 console.log(`\nALL ${passed} CHECKS PASSED`);
