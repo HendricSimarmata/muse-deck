@@ -71,7 +71,6 @@ class AutoApproveTest {
     }
 
     @Test
-    @Test
     fun smartAutoApprovesLowRiskOnly() {
         val smart = AutoApproveConfig(enabled = true, smart = true, warned = true)
         assertEquals(
