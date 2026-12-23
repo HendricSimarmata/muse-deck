@@ -2333,12 +2333,16 @@ function usageLine(account: Account, full = false): string {
     else parts.push(t("usageWeeklyShort", { pct: left }));
   }
   if (typeof bonus === "number") {
-    // Short row form rounds big balances to whole B ("+32B"):
+    // Short row form floors big balances to whole B ("+31B"):
     // "100% · +31.5B" ellipsizes in the ~71px main column when
     // the A–Z rail is up, clipping the number it exists to
-    // show. The full title keeps the exact tenth.
+    // show. The full title keeps the tenth, also floored —
+    // the row must never claim more bonus than is left
+    // (1999M is "+1B" / "1.9B", never "2B" / "2.0B").
     const amount = bonus >= 1000
-      ? `${(bonus / 1000).toFixed(full && bonus % 1000 ? 1 : 0)}B`
+      ? full && bonus % 1000
+        ? `${(Math.floor(bonus / 100) / 10).toFixed(1)}B`
+        : `${Math.floor(bonus / 1000)}B`
       : `${bonus}M`;
     // "+250M" next to the weekly percent: "Bonus 250M" still
     // clipped in the row; the full label is in the title.

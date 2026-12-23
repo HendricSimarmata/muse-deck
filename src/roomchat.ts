@@ -907,15 +907,29 @@ function friendly(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** Per-kind RPC deadline. Poll/presence/etc. stay short: a hung
+ *  fetch (VPN route flap, WebView2 stall) used to wedge pollBusy
+ *  forever — the stream silently stopped and new attachments
+ *  never appeared until an app restart. A media chunk is 512 KiB
+ *  (~700 KB base64 on the wire), so 15 s demanded ~370 kbps
+ *  sustained and aborted healthy slow transfers mid-chunk; a
+ *  download then restarted from chunk 0. Finish assembles and
+ *  hashes up to 25 MB server-side, so it gets more than a poll
+ *  but less than a chunk transfer. */
+export function rpcTimeoutMs(fn: string): number {
+  if (fn === "roomchat_media_chunk" ||
+      fn === "roomchat_media_get_chunk") return 120_000;
+  if (fn === "roomchat_media_finish") return 60_000;
+  return 15_000;
+}
+
 async function rpc(store: RoomStore, fn: string, body: Record<string, unknown>) {
   let res: Response;
-  // Hard timeout: a hung fetch (VPN route flap, WebView2 stall)
-  // used to wedge pollBusy forever — the stream silently stopped
-  // and new attachments never appeared until an app restart.
+  let text: string;
   const ctrl = typeof AbortController !== "undefined"
     ? new AbortController() : null;
   const timer = ctrl
-    ? setTimeout(() => ctrl.abort(), 15000) : undefined;
+    ? setTimeout(() => ctrl.abort(), rpcTimeoutMs(fn)) : undefined;
   try {
     res = await fetch(`${store.url.replace(/\/$/, "")}/rest/v1/rpc/${fn}`, {
       method: "POST",
@@ -923,12 +937,16 @@ async function rpc(store: RoomStore, fn: string, body: Record<string, unknown>) 
       body: JSON.stringify(body),
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
+    // The body read stays inside the timer: headers can arrive
+    // and the body then stall (route flap mid-chunk), and a
+    // deadline that only covered fetch() left that read — and
+    // pollBusy/upload with it — hanging forever.
+    text = await res.text();
   } catch (e) {
     throw new RpcError(0, t("roomNetFail", { error: String(e instanceof Error ? e.message : e) }));
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
-  const text = await res.text();
   if (!res.ok) {
     let detail = text;
     try { detail = (JSON.parse(text) as { message?: string }).message || text; } catch { /* keep raw */ }
@@ -2181,17 +2199,81 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   // modal, so an inert #app can never trap it) -------------------
   let popupGen = 0;
   let popupMediaId = "";
+  let popupOpener: HTMLElement | null = null;
   function closeMediaPopup() {
     popupGen += 1;
     popupMediaId = "";
+    const wasOpen = !!document.getElementById("room-media-popup");
     document.getElementById("room-media-popup")?.remove();
     document.removeEventListener?.("keydown", popupKeys, true);
+    // Hand focus back to the card that opened the popup, like
+    // the room modal does; without this it fell to <body> and
+    // keyboard users lost their place in the stream. Only when
+    // a popup was actually open and the opener survived (a room
+    // switch re-renders the stream and removes it).
+    const opener = popupOpener;
+    popupOpener = null;
+    if (wasOpen && opener?.isConnected) opener.focus();
+  }
+  /** Tab-focusable descendants of the popup, in DOM order.
+   *  Walked by hand instead of a selector list so hidden
+   *  ancestors (the retry button until a load fails) and
+   *  disabled buttons (download while it runs) drop out. */
+  function popupFocusables(root: HTMLElement): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    const walk = (el: HTMLElement) => {
+      for (const child of [...el.children] as HTMLElement[]) {
+        if (child.classList.contains("hidden") ||
+            child.hasAttribute("hidden")) continue;
+        const tag = child.tagName;
+        const focusable = !(child as HTMLButtonElement).disabled &&
+          child.tabIndex !== -1 &&
+          (tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" ||
+           tag === "TEXTAREA" ||
+           (tag === "A" && child.hasAttribute("href")) ||
+           ((tag === "VIDEO" || tag === "AUDIO") &&
+             (child as HTMLMediaElement).controls) ||
+           child.tabIndex >= 0);
+        if (focusable) out.push(child);
+        walk(child);
+      }
+    };
+    walk(root);
+    return out;
   }
   function popupKeys(e: KeyboardEvent) {
-    if (e.key === "Escape") { e.preventDefault(); closeMediaPopup(); }
+    if (e.key === "Escape") { e.preventDefault(); closeMediaPopup(); return; }
+    if (e.key !== "Tab") return;
+    // aria-modal promises the background is unreachable, but Tab
+    // used to walk straight out into the stream behind the
+    // backdrop. Wrap at both ends; if focus is already outside
+    // (download button disabled under it, click on backdrop),
+    // pull it back in instead of letting it roam.
+    const popup = document.getElementById("room-media-popup");
+    if (!popup) return;
+    const focusables = popupFocusables(popup);
+    if (!focusables.length) { e.preventDefault(); return; }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || !focusables.includes(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
   }
   function openMediaPopup(entry: RoomEntry, media: RoomMedia) {
+    // Capture the opener before closing any previous popup:
+    // closeMediaPopup restores focus to *its* opener, which
+    // would overwrite the element the user just activated.
+    const opener = document.activeElement as HTMLElement | null;
     closeMediaPopup();
+    popupOpener = opener && opener !== document.body ? opener : null;
     const gen = ++popupGen;
     popupMediaId = media.id;
     const display = media.name || t("roomMediaUnnamed");

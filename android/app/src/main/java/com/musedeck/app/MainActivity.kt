@@ -6567,120 +6567,218 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             mediaPicking = true
-            setStatus(
-                s(
-                    "Membaca ${uris.size} file…",
-                    "Reading ${uris.size} file(s)…"
+            // pendingMediaList is UI-thread confined: every
+            // other read/write (render, remove, clear, send)
+            // happens on the UI thread. Snapshot it here so
+            // the background reader never touches the live
+            // list while the UI mutates it (torn size/names,
+            // ConcurrentModificationException). The caps are
+            // re-checked against the live list on the UI
+            // thread before anything is added, so a stale
+            // snapshot cannot push past the limits either.
+            val existing = pendingMediaList.toList()
+            try {
+                setStatus(
+                    s(
+                        "Membaca ${uris.size} file…",
+                        "Reading ${uris.size} file(s)…"
+                    )
                 )
-            )
-            Thread {
-                val picked = mutableListOf<PendingMedia>()
-                val failures = mutableListOf<String>()
-                // Bulk guard: attachments live in memory until
-                // sent, so cap count + total bytes and name
-                // every refusal instead of OOM-crashing.
-                var totalBytes = pendingMediaList.sumOf {
-                    it.bytes.size.toLong()
-                }
-                for ((index, uri) in uris.withIndex()) {
-                    if (pendingMediaList.size + picked.size >= 10) {
-                        failures.add(
-                            s(
-                                "✗ Batas 10 lampiran sekali kirim tercapai; file sisanya tidak ditambah. Kirim dulu, lalu lampirkan lagi.",
-                                "✗ The 10-attachment limit per send was reached; the remaining files were not added. Send first, then attach again."
-                            )
-                        )
-                        break
-                    }
-                    val (media, failure) = readPendingMedia(uri, index)
-                    if (media != null) {
-                        if (totalBytes + media.bytes.size >
-                            75L * 1024 * 1024
-                        ) {
-                            failures.add(
-                                s(
-                                    "✗ ${media.name}: total lampiran akan lebih dari 75 MB; kirim yang sudah terlampir dulu.",
-                                    "✗ ${media.name}: attachments would total over 75 MB; send the attached ones first."
+                Thread {
+                    val picked = mutableListOf<PendingMedia>()
+                    val failures = mutableListOf<String>()
+                    try {
+                        // Bulk guard: attachments live in memory
+                        // until sent, so cap count + total bytes
+                        // and name every refusal instead of
+                        // OOM-crashing.
+                        var totalBytes = existing.sumOf {
+                            it.bytes.size.toLong()
+                        }
+                        for ((index, uri) in uris.withIndex()) {
+                            if (existing.size + picked.size >= 10) {
+                                failures.add(
+                                    s(
+                                        "✗ Batas 10 lampiran sekali kirim tercapai; file sisanya tidak ditambah. Kirim dulu, lalu lampirkan lagi.",
+                                        "✗ The 10-attachment limit per send was reached; the remaining files were not added. Send first, then attach again."
+                                    )
                                 )
-                            )
-                        } else {
-                            totalBytes += media.bytes.size
-                            // Same name twice in one bulk pick
-                            // is indistinguishable in the list
-                            // and in the room: number the copy.
-                            val taken = (
-                                pendingMediaList.map { it.name } +
-                                    picked.map { it.name }
-                                ).toSet()
-                            val uniqueName = uniqueDownloadName(
-                                media.name
-                            ) { it in taken }
-                            picked.add(
-                                if (uniqueName == media.name) {
-                                    media
+                                break
+                            }
+                            val (media, failure) =
+                                readPendingMedia(uri, index)
+                            if (media != null) {
+                                if (totalBytes + media.bytes.size >
+                                    75L * 1024 * 1024
+                                ) {
+                                    failures.add(
+                                        s(
+                                            "✗ ${media.name}: total lampiran akan lebih dari 75 MB; kirim yang sudah terlampir dulu.",
+                                            "✗ ${media.name}: attachments would total over 75 MB; send the attached ones first."
+                                        )
+                                    )
                                 } else {
-                                    PendingMedia(
-                                        media.uri, uniqueName,
-                                        media.kind, media.mime,
-                                        media.bytes, media.clientId
+                                    totalBytes += media.bytes.size
+                                    // Same name twice in one bulk
+                                    // pick is indistinguishable in
+                                    // the list and in the room:
+                                    // number the copy.
+                                    val taken = (
+                                        existing.map { it.name } +
+                                            picked.map { it.name }
+                                        ).toSet()
+                                    val uniqueName =
+                                        uniqueDownloadName(
+                                            media.name
+                                        ) { it in taken }
+                                    picked.add(
+                                        if (uniqueName == media.name) {
+                                            media
+                                        } else {
+                                            PendingMedia(
+                                                media.uri, uniqueName,
+                                                media.kind, media.mime,
+                                                media.bytes,
+                                                media.clientId
+                                            )
+                                        }
                                     )
                                 }
-                            )
+                            }
+                            if (failure != null) {
+                                failures.add(failure)
+                            }
                         }
-                    }
-                    if (failure != null) failures.add(failure)
-                }
-                runOnUiThread {
-                    mediaPicking = false
-                    if (openSlug != room.slug || overlay == null) {
-                        // Picked files must never vanish
-                        // silently because the user switched
-                        // rooms while they were being read.
-                        if (picked.isNotEmpty()) {
-                            toast(
-                                s(
-                                    "✗ ${picked.size} lampiran tidak jadi ditambah karena room berganti: " +
-                                        picked.joinToString(", ") {
-                                            it.name
-                                        } + ". Lampirkan lagi di room tujuan.",
-                                    "✗ ${picked.size} attachment(s) were not added because the room changed: " +
-                                        picked.joinToString(", ") {
-                                            it.name
-                                        } + ". Attach them again in the target room."
-                                )
-                            )
-                        }
-                        return@runOnUiThread
-                    }
-                    pendingMediaList.addAll(picked)
-                    val parts = mutableListOf<String>()
-                    if (picked.isNotEmpty()) {
-                        parts.add(
+                    } catch (e: Exception) {
+                        // One unexpected failure must not wedge
+                        // mediaPicking=true forever (every later
+                        // pick refused) or drop files already
+                        // read: name it, keep the good ones, and
+                        // let finally clear the flag.
+                        failures.add(
                             s(
-                                "✓ ${picked.size} lampiran siap: " +
-                                    picked.joinToString(", ") {
-                                        "${it.name} (${formatMediaBytes(it.bytes.size.toLong())})"
-                                    } + ". Tulis caption di kotak " +
-                                    "pesan (boleh kosong), lalu " +
-                                    "ketuk Kirim lampiran.",
-                                "✓ ${picked.size} attachment(s) " +
-                                    "ready: " +
-                                    picked.joinToString(", ") {
-                                        "${it.name} (${formatMediaBytes(it.bytes.size.toLong())})"
-                                    } + ". Write a caption in the " +
-                                    "message box (optional), then " +
-                                    "tap Send attachments."
+                                "✗ Sebagian lampiran gagal dibaca (${e.message ?: "gagal"}). Coba lampirkan lagi file yang belum masuk.",
+                                "✗ Some attachments could not be read (${e.message ?: "failed"}). Attach the missing files again."
                             )
                         )
+                    } finally {
+                        runOnUiThread {
+                            mediaPicking = false
+                            if (openSlug != room.slug ||
+                                overlay == null
+                            ) {
+                                // Picked files must never vanish
+                                // silently because the user
+                                // switched rooms while they were
+                                // being read.
+                                if (picked.isNotEmpty()) {
+                                    toast(
+                                        s(
+                                            "✗ ${picked.size} lampiran tidak jadi ditambah karena room berganti: " +
+                                                picked.joinToString(
+                                                    ", "
+                                                ) { it.name } +
+                                                ". Lampirkan lagi di room tujuan.",
+                                            "✗ ${picked.size} attachment(s) were not added because the room changed: " +
+                                                picked.joinToString(
+                                                    ", "
+                                                ) { it.name } +
+                                                ". Attach them again in the target room."
+                                        )
+                                    )
+                                } else if (failures.isNotEmpty()) {
+                                    toast(
+                                        failures.joinToString("\n")
+                                    )
+                                }
+                                return@runOnUiThread
+                            }
+                            // The live list may have changed
+                            // while reading (remove/clear/send):
+                            // re-check the caps against it here,
+                            // on the UI thread, naming every
+                            // refusal instead of exceeding them.
+                            val accepted =
+                                mutableListOf<PendingMedia>()
+                            var currentBytes =
+                                pendingMediaList.sumOf {
+                                    it.bytes.size.toLong()
+                                }
+                            for (media in picked) {
+                                when {
+                                    pendingMediaList.size +
+                                        accepted.size >= 10 ->
+                                        failures.add(
+                                            s(
+                                                "✗ ${media.name}: batas 10 lampiran sekali kirim tercapai; kirim dulu, lalu lampirkan lagi.",
+                                                "✗ ${media.name}: the 10-attachment limit per send was reached; send first, then attach again."
+                                            )
+                                        )
+                                    currentBytes +
+                                        media.bytes.size >
+                                        75L * 1024 * 1024 ->
+                                        failures.add(
+                                            s(
+                                                "✗ ${media.name}: total lampiran akan lebih dari 75 MB; kirim yang sudah terlampir dulu.",
+                                                "✗ ${media.name}: attachments would total over 75 MB; send the attached ones first."
+                                            )
+                                        )
+                                    else -> {
+                                        accepted.add(media)
+                                        currentBytes +=
+                                            media.bytes.size
+                                    }
+                                }
+                            }
+                            pendingMediaList.addAll(accepted)
+                            val parts = mutableListOf<String>()
+                            if (accepted.isNotEmpty()) {
+                                parts.add(
+                                    s(
+                                        "✓ ${accepted.size} lampiran siap: " +
+                                            accepted.joinToString(
+                                                ", "
+                                            ) {
+                                                "${it.name} (${formatMediaBytes(it.bytes.size.toLong())})"
+                                            } +
+                                            ". Tulis caption di kotak " +
+                                            "pesan (boleh kosong), lalu " +
+                                            "ketuk Kirim lampiran.",
+                                        "✓ ${accepted.size} attachment(s) " +
+                                            "ready: " +
+                                            accepted.joinToString(
+                                                ", "
+                                            ) {
+                                                "${it.name} (${formatMediaBytes(it.bytes.size.toLong())})"
+                                            } +
+                                            ". Write a caption in the " +
+                                            "message box (optional), then " +
+                                            "tap Send attachments."
+                                    )
+                                )
+                            }
+                            parts.addAll(failures)
+                            setStatus(
+                                parts.joinToString("\n"),
+                                error = failures.isNotEmpty()
+                            )
+                            if (accepted.isNotEmpty()) render()
+                        }
                     }
-                    parts.addAll(failures)
-                    setStatus(
-                        parts.joinToString("\n"),
-                        error = failures.isNotEmpty()
-                    )
-                    if (picked.isNotEmpty()) render()
-                }
-            }.start()
+                }.start()
+            } catch (e: Exception) {
+                // Status/thread-start failure before the reader
+                // owns the flag: clear it here or no attachment
+                // could ever be picked again in this room.
+                mediaPicking = false
+                announce(
+                    s(
+                        "✗ Lampiran gagal dibaca (${e.message ?: "gagal"}). Coba lampirkan lagi.",
+                        "✗ Attachments could not be read (${e.message ?: "failed"}). Attach them again."
+                    ),
+                    error = true
+                )
+            }
         }
 
         /** Upload one attachment; returns failure text or null. */
@@ -7013,6 +7111,21 @@ class MainActivity : AppCompatActivity() {
             fun resetLabel() {
                 button.text = s("▶ Putar $name", "▶ Play $name")
             }
+            // After any error the player sits in MediaPlayer's
+            // Error state, where start()/isPlaying throw
+            // IllegalStateException forever: release it and drop
+            // the reference so the next tap builds a fresh
+            // player instead of re-announcing the same failure
+            // on a dead one.
+            fun resetPlayer() {
+                try {
+                    player?.release()
+                } catch (_: Exception) {
+                    // Already released.
+                }
+                player = null
+                resetLabel()
+            }
             button = fullButton("") {
                 try {
                     val current = player
@@ -7025,7 +7138,13 @@ class MainActivity : AppCompatActivity() {
                         return@fullButton
                     }
                     if (current == null) {
-                        player = android.media.MediaPlayer().apply {
+                        // Assign before prepare(): if prepare()
+                        // throws, the catch below must be able to
+                        // release this instance instead of leaking
+                        // a half-initialised player.
+                        val created = android.media.MediaPlayer()
+                        player = created
+                        created.apply {
                             if (file != null) {
                                 setDataSource(file.absolutePath)
                             } else if (uri != null) {
@@ -7037,6 +7156,7 @@ class MainActivity : AppCompatActivity() {
                                 resetLabel()
                             }
                             setOnErrorListener { _, _, _ ->
+                                resetPlayer()
                                 announce(
                                     s(
                                         "✗ $name tidak bisa diputar di HP ini. Buka di aplikasi lain atau simpan filenya.",
@@ -7044,7 +7164,6 @@ class MainActivity : AppCompatActivity() {
                                     ),
                                     error = true
                                 )
-                                resetLabel()
                                 true
                             }
                             prepare()
@@ -7053,6 +7172,7 @@ class MainActivity : AppCompatActivity() {
                     player?.start()
                     button.text = s("⏸ Jeda $name", "⏸ Pause $name")
                 } catch (e: Exception) {
+                    resetPlayer()
                     announce(
                         s(
                             "✗ $name tidak bisa diputar di HP ini (${e.message ?: "format tidak didukung"}). Buka di aplikasi lain atau simpan filenya.",
@@ -7060,7 +7180,6 @@ class MainActivity : AppCompatActivity() {
                         ),
                         error = true
                     )
-                    resetLabel()
                 }
             }
             resetLabel()
@@ -7070,12 +7189,7 @@ class MainActivity : AppCompatActivity() {
                         Unit
 
                     override fun onViewDetachedFromWindow(v: View) {
-                        try {
-                            player?.release()
-                        } catch (_: Exception) {
-                            // Already released.
-                        }
-                        player = null
+                        resetPlayer()
                     }
                 }
             )

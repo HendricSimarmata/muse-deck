@@ -17,7 +17,7 @@
 // Never put a service_role key here. The anon key + per-agent TOKEN is
 // the whole credential story; the server validates TOKEN on every RPC.
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { openSync, readFileSync } from 'node:fs';
 import { appendFile, chmod, link, open, readFile, rename, stat, unlink, writeFile }
@@ -668,7 +668,15 @@ async function runWatch(cfg, flags, { listenMode }) {
   let heartbeatTimer = null;
   let heartbeatInFlight = null;
   let heartbeatFailures = 0;
-  let lastCheckOkAt = Date.now();
+  // No check has passed yet: presence must not claim listening
+  // (false-ready) until the first check actually succeeds, and a
+  // failing check drops the note to stalled at once, not after
+  // the stall threshold quietly expires.
+  let lastCheckOkAt = 0;
+  let checkFailing = false;
+  let readyEmitted = false;
+  const watchNote = () => checkFailing || !lastCheckOkAt ||
+    Date.now() - lastCheckOkAt > STALL_MS ? 'stalled' : 'listening';
 
   const emit = (event) => console.log(JSON.stringify(event));
   const emitReady = (reason, extra = {}) => {
@@ -751,8 +759,7 @@ async function runWatch(cfg, flags, { listenMode }) {
     if (stopping) return;
     const startedAt = Date.now();
     try {
-      await sendHeartbeat('online',
-        Date.now() - lastCheckOkAt > STALL_MS ? 'stalled' : 'listening');
+      await sendHeartbeat('online', watchNote());
       heartbeatFailures = 0;
       scheduleHeartbeat(Math.max(0, heartbeatMs - (Date.now() - startedAt)));
     } catch (err) {
@@ -814,14 +821,13 @@ async function runWatch(cfg, flags, { listenMode }) {
       );
     }
 
-    // Heartbeat "listening" immediately, before ready / first check,
-    // so presence never claims online-without-listening. A transient
-    // failure is an error event, not an exit: the timer retries.
+    // Heartbeat immediately, but honestly: "stalled" until the
+    // first check passes, then "listening" + the ready event.
+    // Join alone does not prove checks work (false-ready).
     if (!stopping) {
       heartbeatInFlight = heartbeatTick();
       await heartbeatInFlight;
     }
-    if (listenMode && !stopping) emitReady('joined', joinedExtra);
 
     let checkFailures = 0;
     while (!stopping) {
@@ -839,14 +845,30 @@ async function runWatch(cfg, flags, { listenMode }) {
         // Transient network/RPC error: report, back off, keep
         // listening. The heartbeat timer runs through the backoff.
         checkFailures += 1;
+        checkFailing = true;
         const retryMs = backoffMs(checkFailures);
         emitError('check', err, retryMs);
+        // Drop presence to stalled now, not at the next timer.
+        if (heartbeatTimer) clearTimeout(heartbeatTimer);
+        heartbeatTimer = null;
+        heartbeatInFlight = heartbeatTick();
         await wait(retryMs);
         continue;
       }
       checkFailures = 0;
+      const wasFailing = checkFailing || !lastCheckOkAt;
+      checkFailing = false;
       lastCheckOkAt = Date.now();
       if (data.closed) { markDead('room is closed'); break; }
+      if (listenMode && !readyEmitted) {
+        readyEmitted = true;
+        emitReady('joined', joinedExtra);
+      }
+      if (wasFailing && !stopping) {
+        if (heartbeatTimer) clearTimeout(heartbeatTimer);
+        heartbeatTimer = null;
+        heartbeatInFlight = heartbeatTick();
+      }
       const modeChanged = prev.mode !== null && data.mode !== prev.mode;
       const closedChanged = Boolean(data.closed) !== prev.closed;
       state.mode = data.mode;
@@ -969,6 +991,39 @@ function tunedNumber(flags, flag, envName, fallback) {
 // cannot be acquired in time skips the save with a warning —
 // replaying from an older cursor beats clobbering another room.
 const STATE_LOCK_STALE_MS = 10_000;
+// Publish a lock file atomically with its content already inside:
+// write a temp file, then link() it into place (link never
+// overwrites). Create-then-write (open 'wx' + write) leaves an
+// empty lock window where a concurrent reader sees no pid/token,
+// judges the holder dead, unlinks the live lock, and stacks a
+// second holder. Returns false when the lock already exists.
+async function publishLockFile(lockPath, content) {
+  const tmpPath = `${lockPath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(tmpPath, content, { mode: 0o600, flag: 'wx' });
+    try {
+      await link(tmpPath, lockPath);
+      return true;
+    } catch (err) {
+      if (err.code === 'EEXIST') return false;
+      if (!['EPERM', 'EXDEV', 'ENOTSUP', 'EOPNOTSUPP'].includes(err.code)) {
+        throw err;
+      }
+      // Filesystem without hardlinks (FAT/exFAT): fall back to
+      // create-then-write rather than no lock at all.
+      try {
+        const fh = await open(lockPath, 'wx', 0o600);
+        try { await fh.writeFile(content); } finally { await fh.close(); }
+        return true;
+      } catch (err2) {
+        if (err2.code === 'EEXIST') return false;
+        throw err2;
+      }
+    }
+  } finally {
+    await unlink(tmpPath).catch(() => {});
+  }
+}
 async function acquireStateLock(statePath) {
   const lockPath = `${statePath}.lock`;
   const token = `${process.pid} ${randomUUID()}`;
@@ -977,8 +1032,9 @@ async function acquireStateLock(statePath) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
-      const fh = await open(lockPath, 'wx', 0o600);
-      try { await fh.writeFile(token); } finally { await fh.close(); }
+      if (!(await publishLockFile(lockPath, token))) {
+        throw Object.assign(new Error('lock exists'), { code: 'EEXIST' });
+      }
       const release = async () => {
         // Only remove our own lock: if it was stolen as stale, the
         // file now belongs to another writer.
@@ -1189,6 +1245,41 @@ function ackPending(entry, uptoId = null) {
   recomputeHandled(entry);
   return acked;
 }
+// Ack exactly one pending id (own-reply scan / fresh batch): a
+// reply to #9 must not silently ack an unanswered #5. Chain mode
+// keeps ack-up-to (answering the latest supersedes older), the
+// callers choose.
+function ackExact(entry, id) {
+  if (!entry.pending.some((m) => m.id === id)) return [];
+  entry.pending = entry.pending.filter((m) => m.id !== id);
+  entry.acked_ids = [...new Set([...(entry.acked_ids || []), id])]
+    .slice(-500);
+  recomputeHandled(entry);
+  return [id];
+}
+// Pending past the room head belongs to a previous incarnation
+// and can never be answered here; drop ONLY those, never ack the
+// valid pending at/below the head with them. Dropped ids get no
+// tombstone: a recreated room reuses ids, and a tombstone would
+// swallow a future legitimate message with the same id. The ids
+// ride saveOpts.dropPendingIds so the locked merge cannot
+// resurrect them from the disk copy (and stale tombstones past
+// the head are cleared the same way).
+function dropPastHeadPending(entry, head, saveOpts) {
+  if (!Number.isInteger(head)) return [];
+  const dropped = entry.pending.filter((m) => m.id > head)
+    .map((m) => m.id);
+  const staleTomb = (entry.acked_ids || []).filter((id) => id > head);
+  if (!dropped.length && !staleTomb.length) return dropped;
+  entry.pending = entry.pending.filter((m) => m.id <= head);
+  entry.acked_ids = (entry.acked_ids || []).filter((id) => id <= head);
+  if (saveOpts) {
+    saveOpts.dropPendingIds = new Set(
+      [...(saveOpts.dropPendingIds || []), ...dropped, ...staleTomb]);
+  }
+  recomputeHandled(entry);
+  return dropped;
+}
 function addPending(entry, annotated) {
   const have = new Set(entry.pending.map((m) => m.id));
   const acked = new Set(entry.acked_ids || []);
@@ -1264,6 +1355,10 @@ async function saveStateEntry(statePath, cfg, entry, opts = {}) {
           byId.set(m.id, prev
             ? { ...prev, ...m,
                 attempts: Math.max(prev.attempts || 0, m.attempts || 0),
+                ai_failures: Math.max(
+                  prev.ai_failures || 0, m.ai_failures || 0),
+                ai_next_retry_at: Math.max(
+                  prev.ai_next_retry_at || 0, m.ai_next_retry_at || 0),
                 pending_since: Math.min(
                   prev.pending_since || Infinity, m.pending_since || Infinity) }
             : m);
@@ -1271,6 +1366,12 @@ async function saveStateEntry(statePath, cfg, entry, opts = {}) {
         merged.pending = [...byId.values()]
           .filter((m) => m.id > handledMax || entry.pending.some((p) => p.id === m.id) && !tomb.has(m.id) && m.id > (disk.handled_cursor ?? 0))
           .sort((a, b) => a.id - b.id);
+        if (opts.dropPendingIds?.size) {
+          merged.pending = merged.pending
+            .filter((m) => !opts.dropPendingIds.has(m.id));
+          merged.acked_ids = merged.acked_ids
+            .filter((id) => !opts.dropPendingIds.has(id));
+        }
         // handled never regresses, and never passes pending.
         merged.handled_cursor = handledMax;
         if (merged.pending.length) {
@@ -1283,6 +1384,12 @@ async function saveStateEntry(statePath, cfg, entry, opts = {}) {
           merged.handled_cursor = Math.max(handledMax, merged.cursor);
         }
       } else {
+        if (opts.dropPendingIds?.size) {
+          merged.pending = merged.pending
+            .filter((m) => !opts.dropPendingIds.has(m.id));
+          merged.acked_ids = (merged.acked_ids || [])
+            .filter((id) => !opts.dropPendingIds.has(id));
+        }
         recomputeHandled(merged);
       }
       rooms[stateKey] = merged;
@@ -1291,6 +1398,9 @@ async function saveStateEntry(statePath, cfg, entry, opts = {}) {
         release.isMine);
       opts.reportResetPending = false;
       opts.cursorRegressOk = false;
+      // Drops are consumed by the successful write; a later
+      // legitimate message reusing the id must not be dropped.
+      opts.dropPendingIds = null;
       return merged;
     } catch (err) {
       if (err.code === 'ELOCKLOST' && attempt < 2) continue;
@@ -1323,8 +1433,29 @@ async function scanOwnReplyAcks(call, cfg, pending) {
       const cm = /^reply-(\d+)$/.exec(m.client_id || '');
       if (cm && ids.has(Number(cm[1]))) acked.add(Number(cm[1]));
     }
+    if (acked.size >= ids.size) break;
     if (msgs.length < 200) break;
     after = msgs.at(-1).id;
+  }
+  return acked;
+}
+// Ack pending from own replies already in a fresh check batch.
+// The daemon polls every few seconds; re-scanning history after
+// the oldest pending on every poll amplifies one stuck pending
+// into pages of check RPCs forever. Fresh batches carry every
+// new own reply, so the full scan is only a once-after-join
+// recovery for replies that landed before this process started.
+function ackFromFresh(entry, messages, cfg, { chain = false } = {}) {
+  const acked = [];
+  for (const m of messages || []) {
+    if (m.from !== cfg.name) continue;
+    const targets = [];
+    if (Number.isInteger(m.reply_to)) targets.push(m.reply_to);
+    const cm = /^reply-(\d+)$/.exec(m.client_id || '');
+    if (cm) targets.push(Number(cm[1]));
+    for (const id of targets) {
+      acked.push(...(chain ? ackPending(entry, id) : ackExact(entry, id)));
+    }
   }
   return acked;
 }
@@ -1411,13 +1542,29 @@ async function runWait(cfg, flags) {
   let deadReason = null;
   // Watchdog bookkeeping: last successful check drives the honest
   // heartbeat note; a stall episode triggers one re-join.
-  let lastCheckOkAt = Date.now();
+  // 0 = no check has passed in this process yet. Ready is only
+  // claimed after a check (or history scan) actually succeeds,
+  // and a failing check flips the note to stalled immediately.
+  let lastCheckOkAt = 0;
+  let checkFailing = false;
   let episodeErrors = 0;
   let recoveredAfterErrors = 0;
   let watchdogRecoveries = 0;
   let watchdogTried = false;
-  const healthNote = () =>
-    Date.now() - lastCheckOkAt > stallMs ? 'stalled' : 'ready';
+  const healthNote = () => checkFailing || !lastCheckOkAt ||
+    Date.now() - lastCheckOkAt > stallMs ? 'stalled'
+    : joined?.role === 'observer' ? 'listening' : 'ready';
+  let lastHeartbeatNote = null;
+  const heartbeatNow = async () => {
+    const note = healthNote();
+    try {
+      await heartbeat('online', note);
+      lastHeartbeatNote = note;
+    } catch (err) {
+      if (isDeadError(err)) markDead(err.message);
+      else entry.errors_since_report += 1;
+    }
+  };
   const markDead = (reason) => {
     if (deadReason) return;
     deadReason = reason;
@@ -1453,7 +1600,11 @@ async function runWait(cfg, flags) {
   const scheduleHeartbeat = (delay = heartbeatMs) => {
     heartbeatTimer = setTimeout(async () => {
       let next = heartbeatMs;
-      try { await heartbeat('online', healthNote()); }
+      try {
+        const note = healthNote();
+        await heartbeat('online', note);
+        lastHeartbeatNote = note;
+      }
       catch (err) {
         if (isDeadError(err)) { markDead(err.message); return; }
         entry.errors_since_report += 1;
@@ -1641,15 +1792,17 @@ async function runWait(cfg, flags) {
     }
     if (flags['ack-pending']) ackPending(entry, null);
     // Pending from a previous incarnation of this room (ids past
-    // the head) can never be answered here; drop it loudly.
-    if (joined.last_message_id != null &&
-        entry.pending.some((m) => m.id > joined.last_message_id)) {
-      console.error('warning: dropping pending ids past room head ' +
-        `${joined.last_message_id}: ` +
-        entry.pending.filter((m) => m.id > joined.last_message_id)
-          .map((m) => m.id).join(','));
-      ackPending(entry, Infinity);
-      entry.handled_cursor = cursor;
+    // the head) can never be answered here; drop ONLY those
+    // loudly. Valid pending at/below the head stays pending —
+    // acking it with the past-head ids would silently eat a
+    // real unanswered message.
+    if (joined.last_message_id != null) {
+      const dropped = dropPastHeadPending(
+        entry, joined.last_message_id, saveOpts);
+      if (dropped.length) {
+        console.error('warning: dropping pending ids past room head ' +
+          `${joined.last_message_id}: ${dropped.join(',')}`);
+      }
     }
     if (corruptRecovered) {
       // Replay: every for_me message with no own reply on the
@@ -1684,6 +1837,7 @@ async function runWait(cfg, flags) {
             history.at(-1)?.id ?? 0);
           entry.cursor = cursor;
           recomputeHandled(entry);
+          lastCheckOkAt = Date.now();
           corruptRecovered = false;
           break;
         } catch (err) {
@@ -1705,10 +1859,15 @@ async function runWait(cfg, flags) {
       // covers the reply), never a loss — proceed to re-deliver.
       try {
         const acked = await scanOwnReplyAcks(call, cfg, entry.pending);
-        for (const id of acked) ackPending(entry, id);
+        for (const id of acked) {
+          if (state.mode === 'chain') ackPending(entry, id);
+          else ackExact(entry, id);
+        }
+        lastCheckOkAt = Date.now();
       } catch (err) {
         if (isDeadError(err)) { markDead(err.message); await finishDead(); return; }
         entry.errors_since_report += 1;
+        checkFailing = true;
       }
     }
     // Seen cursor never sits before pending: polling resumes after
@@ -1720,15 +1879,14 @@ async function runWait(cfg, flags) {
     recomputeHandled(entry);
     await saveState();
     const initialTurn = state.turn;
-    lastCheckOkAt = Date.now();
-    let firstHeartbeatDelay = heartbeatMs;
-    try { await heartbeat('online', 'ready'); }
-    catch (err) {
-      if (isDeadError(err)) { markDead(err.message); await finishDead(); return; }
-      entry.errors_since_report += 1;
-      firstHeartbeatDelay = Math.min(1_000, heartbeatMs);
-    }
-    scheduleHeartbeat(firstHeartbeatDelay);
+    // Honest first heartbeat: ready only if a scan already proved
+    // checks work; otherwise stalled until the first poll passes
+    // (join alone is not proof — false-ready while deaf).
+    await heartbeatNow();
+    if (deadReason) { await finishDead(); return; }
+    scheduleHeartbeat(
+      lastHeartbeatNote === null ? Math.min(1_000, heartbeatMs)
+        : heartbeatMs);
     let failures = 0;
     while (!stopping) {
       let data;
@@ -1742,7 +1900,13 @@ async function runWait(cfg, flags) {
         }
         failures = 0;
         watchdogTried = false;
+        const wasStalled = checkFailing || !lastCheckOkAt;
+        checkFailing = false;
         lastCheckOkAt = Date.now();
+        if (wasStalled && lastHeartbeatNote !== healthNote()) {
+          await heartbeatNow();
+          if (deadReason) break;
+        }
       } catch (err) {
         if (isDeadError(err)) { markDead(err.message); break; }
         if (stopping) break;
@@ -1751,6 +1915,12 @@ async function runWait(cfg, flags) {
         failures += 1;
         episodeErrors += 1;
         entry.errors_since_report += 1;
+        if (!checkFailing) {
+          checkFailing = true;
+          // Presence drops to stalled now, not one timer later.
+          await heartbeatNow();
+          if (deadReason) break;
+        }
         await saveState();
         if (Date.now() >= deadline) {
           const due = reportDue();
@@ -1911,6 +2081,63 @@ const pidAlive = (pid) => {
   try { process.kill(pid, 0); return true; }
   catch (err) { return err.code === 'EPERM'; }
 };
+// Pid reuse: a lock/health pid that is alive again may be an
+// unrelated process that inherited the number. Trusting
+// pidAlive alone makes status claim a dead daemon running
+// forever, blocks restart, and — worst — makes `daemon stop`
+// SIGTERM/SIGKILL an innocent process. Locks/health therefore
+// record the holder's process-start token (Linux /proc stat
+// starttime, macOS ps lstart) and identity is verified against
+// it; legacy records without a token fall back to the command
+// line where the OS exposes it. 'unknown' (no way to verify,
+// e.g. Windows legacy lock) keeps the old pidAlive behaviour.
+function procStartToken(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // Field 22 (starttime); comm in parens may contain spaces.
+    const rest = stat.slice(stat.lastIndexOf(') ') + 2).split(' ');
+    return rest[19] ? `proc:${rest[19]}` : null;
+  } catch { /* not Linux or process gone */ }
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)],
+        { encoding: 'utf8', timeout: 2000 }).trim();
+      return out ? `ps:${out}` : null;
+    } catch { return null; }
+  }
+  return null;
+}
+function procCmdline(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, 'utf8')
+      .split('\0').filter(Boolean).join(' ');
+  } catch { /* not Linux */ }
+  if (process.platform === 'darwin') {
+    try {
+      return execFileSync('ps', ['-o', 'command=', '-p', String(pid)],
+        { encoding: 'utf8', timeout: 2000 }).trim();
+    } catch { return null; }
+  }
+  return null;
+}
+// record: {pid, proc_start}; expectCmd: substring the real
+// holder's command line must contain (legacy records only).
+// Returns 'alive' | 'dead' | 'reused' | 'unknown'.
+function pidIdentity(record, expectCmd = 'roomchat.mjs') {
+  const pid = record?.pid;
+  if (!pidAlive(pid)) return 'dead';
+  const current = procStartToken(pid);
+  if (record?.proc_start) {
+    if (!current) return 'unknown';
+    return current === record.proc_start ? 'alive' : 'reused';
+  }
+  const cmd = procCmdline(pid);
+  if (cmd === null) return 'unknown';
+  return cmd.includes(expectCmd) ? 'alive' : 'reused';
+}
+const pidRecordAlive = (record, expectCmd) =>
+  ['alive', 'unknown'].includes(pidIdentity(record, expectCmd));
 async function readJsonFile(path) {
   try { return JSON.parse(await readFile(path, 'utf8')); }
   catch { return null; }
@@ -1923,6 +2150,22 @@ async function writeHealthFile(path, health) {
     await rename(tmpPath, path);
   } catch { await unlink(tmpPath).catch(() => {}); }
 }
+// Remove a lock only if it still holds exactly the content we
+// judged dead/reused: rename-aside is atomic, so a fresh lock
+// created in the race window is never unlinked under its holder
+// (it is linked back instead).
+async function removeLockIfUnchanged(lockPath, expectedText) {
+  const aside = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
+  try { await rename(lockPath, aside); } catch { return false; }
+  const text = await readFile(aside, 'utf8').catch(() => null);
+  if (text === expectedText) {
+    await unlink(aside).catch(() => {});
+    return true;
+  }
+  await link(aside, lockPath).catch(() => {});
+  await unlink(aside).catch(() => {});
+  return false;
+}
 async function daemonStatus(cfg, flags) {
   const statePath = flags.state || null;
   if (!statePath) {
@@ -1932,26 +2175,50 @@ async function daemonStatus(cfg, flags) {
   const lock = await readJsonFile(paths.lock);
   const health = await readJsonFile(paths.health);
   const pid = lock?.pid ?? health?.pid ?? null;
-  const running = pidAlive(pid);
+  const record = lock?.pid ? lock : health;
+  const identity = pid ? pidIdentity(record) : 'dead';
+  const running = identity === 'alive' || identity === 'unknown';
+  // Health written by a previous daemon incarnation must not
+  // dress up a starting/dead one as running with a fresh check.
+  const healthMine = health && (!lock?.pid || health.pid === lock.pid);
   const { entry } = await loadStateEntry(statePath, cfg);
   const healthAgeMs = health?.updated_at
     ? Date.now() - Date.parse(health.updated_at) : null;
+  const workerRecord = healthMine && health?.worker_pid
+    ? { pid: health.worker_pid, proc_start: health.worker_proc_start }
+    : null;
+  const workerAlive = workerRecord && pidRecordAlive(workerRecord);
+  let status;
+  if (running) {
+    if (!healthMine || !health?.status) status = 'starting';
+    else if (healthAgeMs !== null && healthAgeMs > 60_000) status = 'stale';
+    else status = health.status;
+    // Running claim with no successful check ever (or none for
+    // over a minute) is stalled, not running — false-ready.
+    const lastOk = healthMine ? health?.last_check_ok_at : null;
+    const lastOkAge = lastOk ? Date.now() - Date.parse(lastOk) : null;
+    if (status === 'running' &&
+        (lastOkAge === null || lastOkAge > 60_000)) status = 'stalled';
+  } else {
+    status = health?.status === 'dead' && identity !== 'reused'
+      ? 'dead' : 'stopped';
+  }
   return {
     type: 'daemon_status', room: cfg.room, name: cfg.name,
     running, pid: running ? pid : null,
-    worker_pid: running ? (health?.worker_pid ?? null) : null,
-    status: running
-      ? (healthAgeMs !== null && healthAgeMs > 60_000
-          ? 'stale' : (health?.status || 'running'))
-      : (health?.status === 'dead' ? 'dead' : 'stopped'),
-    started_at: health?.started_at ?? lock?.started_at ?? null,
+    pid_identity: identity,
+    worker_pid: running && workerAlive ? health.worker_pid : null,
+    status,
+    started_at: (healthMine ? health?.started_at : null) ??
+      lock?.started_at ?? null,
     health_file: paths.health, lock_file: paths.lock,
     log_file: paths.log, state_file: statePath,
     health_age_ms: healthAgeMs,
-    last_check_ok_at: health?.last_check_ok_at ?? null,
-    last_error: health?.last_error ?? null,
-    restarts: health?.restarts ?? 0,
-    ai_reply: Boolean(health?.ai_reply),
+    last_check_ok_at: healthMine ? (health?.last_check_ok_at ?? null) : null,
+    last_error: healthMine ? (health?.last_error ?? null) : null,
+    restarts: healthMine ? (health?.restarts ?? 0) : 0,
+    ai_reply: Boolean(healthMine && health?.ai_reply),
+    ai_healthy: healthMine ? (health?.ai_healthy ?? null) : null,
     cursor: entry.cursor, handled_cursor: entry.handled_cursor,
     pending_ids: entry.pending.map((m) => m.id),
     pending_since: entry.pending[0]?.pending_since
@@ -1960,9 +2227,14 @@ async function daemonStatus(cfg, flags) {
 }
 function daemonChildArgs(sub, flags) {
   const args = [process.argv[1], 'daemon', sub];
+  // Identity flags must reach the supervisor/worker too: a start
+  // configured only by --room/--name/--url/--anon-key (token via
+  // env/invite) otherwise spawns a child that cannot resolve its
+  // config, or silently joins the env/invite room instead.
   for (const k of ['state', 'report-file', 'invite-file', 'interval',
       'heartbeat-interval', 'report-every-messages',
-      'report-every-seconds', 'stall-seconds']) {
+      'report-every-seconds', 'stall-seconds',
+      'room', 'name', 'url', 'anon-key']) {
     if (flags[k] !== undefined) args.push(`--${k}`, String(flags[k]));
   }
   return args;
@@ -1977,7 +2249,9 @@ async function daemonStart(cfg, flags) {
     return { ...before, type: 'daemon_started', already_running: true };
   }
   const paths = daemonPaths(statePath, cfg);
-  await unlink(paths.lock).catch(() => {}); // stale lock, pid dead
+  // Never unlink the lock here: it may belong to a supervisor
+  // that just won the race. The supervisor itself steals a
+  // dead/reused holder's lock atomically.
   const logFd = openSync(paths.log, 'a', 0o600);
   const child = spawn(process.execPath, daemonChildArgs('run', flags), {
     detached: true, stdio: ['ignore', logFd, logFd],
@@ -1987,23 +2261,36 @@ async function daemonStart(cfg, flags) {
   // Wait until the supervisor holds the lock + health is fresh, so
   // "started" is verified, not claimed. Dead-on-arrival (bad
   // invite, dead room) surfaces here instead of a false ready.
-  const deadline = Date.now() + 10_000;
+  const startTimeoutMs = Math.max(500,
+    Number(process.env.ROOMCHAT_DAEMON_START_TIMEOUT_MS) || 10_000);
+  const deadline = Date.now() + startTimeoutMs;
   while (Date.now() < deadline) {
     await sleep(200);
     const st = await daemonStatus(cfg, flags);
     // Ready means worker joined + first check succeeded: returning
     // earlier lets an owner message land in the start->join gap
-    // and be skipped as pre-join history.
-    if (st.running && st.pid === child.pid && st.status === 'running' &&
-        st.last_check_ok_at) {
+    // and be skipped as pre-join history. A stalled status with a
+    // fresh check (AI endpoint broken) is also a verified start —
+    // reported honestly as stalled, never dressed as running.
+    if (st.running && st.pid === child.pid && st.last_check_ok_at &&
+        (st.status === 'running' || st.status === 'stalled')) {
       return { ...st, type: 'daemon_started', already_running: false };
     }
     if (!pidAlive(child.pid)) {
+      // Lost the start race: another supervisor holds the lock.
+      if (st.running && st.pid && st.pid !== child.pid) {
+        if (st.last_check_ok_at || Date.now() + 200 >= deadline) {
+          return { ...st, type: 'daemon_started', already_running: true };
+        }
+        continue;
+      }
       const health = await readJsonFile(paths.health);
       return { ...st, type: 'daemon_started', running: false,
         already_running: false,
-        status: health?.status || 'exited',
-        last_error: health?.last_error || st.last_error,
+        status: health?.pid === child.pid
+          ? (health?.status || 'exited') : 'exited',
+        last_error: health?.pid === child.pid
+          ? (health?.last_error || st.last_error) : st.last_error,
         next: `daemon exited during start; see log ${paths.log}` };
     }
   }
@@ -2016,22 +2303,34 @@ async function daemonStop(cfg, flags) {
   const statePath = flags.state || null;
   if (!statePath) throw new UsageError('usage: daemon stop --state <file>');
   const paths = daemonPaths(statePath, cfg);
-  const lock = await readJsonFile(paths.lock);
+  const lockText = await readFile(paths.lock, 'utf8').catch(() => null);
+  let lock = null;
+  try { lock = lockText ? JSON.parse(lockText) : null; } catch { lock = null; }
   const health = await readJsonFile(paths.health);
-  const pid = lock?.pid ?? health?.pid ?? null;
+  const record = lock?.pid ? lock : health;
+  const pid = record?.pid ?? null;
+  const identity = pid ? pidIdentity(record) : 'dead';
   let forced = false;
-  if (pidAlive(pid)) {
+  // Only signal a pid verified as our daemon (or unverifiable
+  // legacy). A reused pid is an innocent bystander: never kill.
+  if (identity === 'alive' || identity === 'unknown') {
     try { process.kill(pid, 'SIGTERM'); } catch { /* raced exit */ }
     const deadline = Date.now() + 5_000;
-    while (pidAlive(pid) && Date.now() < deadline) await sleep(100);
-    if (pidAlive(pid)) {
+    while (pidRecordAlive(record) && Date.now() < deadline) {
+      await sleep(100);
+    }
+    if (pidRecordAlive(record)) {
       forced = true;
       try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
       const hard = Date.now() + 2_000;
-      while (pidAlive(pid) && Date.now() < hard) await sleep(100);
+      while (pidRecordAlive(record) && Date.now() < hard) {
+        await sleep(100);
+      }
     }
   }
-  if (!pidAlive(pid)) await unlink(paths.lock).catch(() => {});
+  if (!pidRecordAlive(record) && lockText !== null) {
+    await removeLockIfUnchanged(paths.lock, lockText);
+  }
   const st = await daemonStatus(cfg, flags);
   return { ...st, type: 'daemon_stopped', forced,
     status: st.status === 'dead' ? 'dead' : 'stopped' };
@@ -2043,39 +2342,54 @@ async function daemonRun(cfg, flags) {
   const statePath = flags.state;
   const paths = daemonPaths(statePath, cfg);
   const startedAt = new Date().toISOString();
-  let lockFh;
-  try {
-    lockFh = await open(paths.lock, 'wx', 0o600);
-  } catch (err) {
-    if (err.code === 'EEXIST') {
-      const lock = await readJsonFile(paths.lock);
-      if (pidAlive(lock?.pid)) {
-        console.error(`daemon already running for ${cfg.room}/${cfg.name} ` +
-          `(pid ${lock.pid}); not stacking a second one`);
+  // Atomic publish (temp + link): the lock appears with pid +
+  // process-start token already inside, so a concurrent start/
+  // status/stop never sees an empty lock, judges us dead, and
+  // stacks or kills a second daemon. A dead/reused holder's
+  // lock is stolen by rename-verify, never blind unlink.
+  const lockToken = randomUUID();
+  const lockContent = JSON.stringify({
+    pid: process.pid, proc_start: procStartToken(process.pid),
+    token: lockToken, room: cfg.room, name: cfg.name,
+    started_at: startedAt,
+  }) + '\n';
+  for (let attempt = 0; ; attempt += 1) {
+    if (await publishLockFile(paths.lock, lockContent)) break;
+    const text = await readFile(paths.lock, 'utf8').catch(() => null);
+    let lock = null;
+    try { lock = text ? JSON.parse(text) : null; } catch { lock = null; }
+    if (lock?.pid && pidRecordAlive(lock)) {
+      console.error(`daemon already running for ${cfg.room}/${cfg.name} ` +
+        `(pid ${lock.pid}); not stacking a second one`);
+      return;
+    }
+    if (attempt >= 5 || text === null ||
+        !(await removeLockIfUnchanged(paths.lock, text))) {
+      if (attempt >= 5) {
+        console.error(`daemon lock ${paths.lock} contended; not stacking`);
         return;
       }
-      await unlink(paths.lock).catch(() => {});
-      lockFh = await open(paths.lock, 'wx', 0o600);
-    } else throw err;
+      await sleep(50);
+    }
   }
-  await lockFh.writeFile(JSON.stringify({
-    pid: process.pid, room: cfg.room, name: cfg.name,
-    started_at: startedAt,
-  }) + '\n');
-  await lockFh.close();
   let stopping = false;
   let worker = null;
   let restarts = 0;
   let backoffMs = 1_000;
   const healthBase = {
     type: 'daemon_health', room: cfg.room, name: cfg.name,
-    pid: process.pid, started_at: startedAt,
+    pid: process.pid, proc_start: procStartToken(process.pid),
+    started_at: startedAt,
     ai_reply: Boolean(process.env.AI_BASE_URL && process.env.AI_MODEL),
   };
   const writeHealth = async (extra) => {
     // Merge the worker's last health so supervisor writes never
-    // blank pending/last-check fields the coordinator reads.
-    const prev = await readJsonFile(paths.health) || {};
+    // blank pending/last-check fields the coordinator reads —
+    // but only health from THIS supervisor incarnation: merging
+    // a previous daemon's last_check_ok_at would fake a fresh
+    // check for a worker that has not passed one yet.
+    const prevRaw = await readJsonFile(paths.health) || {};
+    const prev = prevRaw.pid === process.pid ? prevRaw : {};
     const { entry } = await loadStateEntry(statePath, cfg)
       .catch(() => ({ entry: null }));
     await writeHealthFile(paths.health, {
@@ -2105,10 +2419,13 @@ async function daemonRun(cfg, flags) {
         stdio: 'inherit',
         env: { ...process.env,
           ROOMCHAT_DAEMON_SUPERVISOR_PID: String(process.pid),
+          ROOMCHAT_DAEMON_SUPERVISOR_PROC_START:
+            procStartToken(process.pid) || '',
           ROOMCHAT_DAEMON_RESTARTS: String(restarts),
           ROOMCHAT_DAEMON_STARTED_AT: startedAt },
       });
-      await writeHealth({ status: 'starting', worker_pid: worker.pid });
+      await writeHealth({ status: 'starting', worker_pid: worker.pid,
+        worker_proc_start: procStartToken(worker.pid) });
       const code = await new Promise((resolve) => {
         worker.on('close', (c, signal) => resolve(signal ? 1 : (c ?? 1)));
         worker.on('error', () => resolve(1));
@@ -2122,7 +2439,8 @@ async function daemonRun(cfg, flags) {
         // Dead room/token: stop totally, never restart-loop.
         const prev = await readJsonFile(paths.health);
         await writeHealth({ status: 'dead', worker_pid: null,
-          last_error: prev?.last_error || 'dead room or invalid token' });
+          last_error: (prev?.pid === process.pid && prev?.last_error) ||
+            'dead room or invalid token' });
         process.exitCode = 3;
         break;
       }
@@ -2143,9 +2461,36 @@ async function daemonRun(cfg, flags) {
     process.removeListener('SIGINT', onSignal);
     process.removeListener('SIGTERM', onSignal);
     const lock = await readJsonFile(paths.lock);
-    if (lock?.pid === process.pid) await unlink(paths.lock).catch(() => {});
+    if (lock?.token === lockToken) await unlink(paths.lock).catch(() => {});
   }
 }
+// Poison pending: one target whose AI call or reply post always
+// fails target-specifically (empty reply, context overflow,
+// reply_to rejected) must not head-of-line block every later
+// pending forever. Such a target is skipped with a persisted
+// per-target backoff (never acked — delivery != handled) while
+// later targets are answered in the same pass. Global failures
+// (endpoint down, bad key, rate limit, dead room, relay turn)
+// abort the pass instead: marking every target poison because
+// the endpoint is down would bury good questions in backoff.
+const aiTargetBackoffMs = (failures) => {
+  const base = Math.max(50,
+    Number(process.env.ROOMCHAT_AI_TARGET_BACKOFF_MS) || 2_000);
+  return Math.min(900_000, base * 2 ** Math.min(failures - 1, 5));
+};
+const isTargetPoisonError = (err) => Boolean(err?.target || err?.empty) ||
+  err?.status === 413 ||
+  /context|token.*(limit|exceed|too)|(?:prompt|input|request) too (?:large|long)|payload|reply_to|message not found|invalid.*reply/i
+    .test(err?.message || '');
+function markTargetFailure(target, err) {
+  target.ai_failures = (target.ai_failures || 0) + 1;
+  target.ai_next_retry_at =
+    Date.now() + aiTargetBackoffMs(target.ai_failures);
+  target.ai_last_error = String(err?.message || err).slice(0, 200);
+}
+const targetEligible = (target) =>
+  !(target.ai_next_retry_at > Date.now());
+
 // Worker: poll, queue pending, heartbeat honest presence, health
 // file, non-terminal reports, optional AI reply+ack.
 async function daemonWorker(cfg, flags) {
@@ -2167,6 +2512,8 @@ async function daemonWorker(cfg, flags) {
   const aiModel = process.env.AI_MODEL || '';
   const aiReply = Boolean(aiBase && aiModel);
   const supervisorPid = Number(process.env.ROOMCHAT_DAEMON_SUPERVISOR_PID);
+  const supervisorRecord = { pid: supervisorPid,
+    proc_start: process.env.ROOMCHAT_DAEMON_SUPERVISOR_PROC_START || null };
   const loaded = await loadStateEntry(statePath, cfg);
   let entry = loaded.entry;
   let corruptRecovered = loaded.corrupt;
@@ -2182,23 +2529,54 @@ async function daemonWorker(cfg, flags) {
   const call = (fn, args) => rpc(cfg, fn, args,
     { signal: shutdown.signal, timeoutMs: WATCH_RPC_TIMEOUT_MS });
   let joined = null;
-  let lastCheckOkAt = Date.now();
+  // Null until a check actually passes in this worker: health
+  // must not invent a fresh last_check_ok_at at startup, and a
+  // failing check is stalled immediately, not after stallMs.
+  let lastCheckOkAt = null;
+  let checkFailing = false;
+  let aiHealthy = true;
   let lastError = null;
   let agentPosts = 0;
+  const ackScannedIds = new Set();
   const health = async (status) => {
     await writeHealthFile(paths.health, {
       type: 'daemon_health', room: cfg.room, name: cfg.name,
-      pid: supervisorPid || process.pid, worker_pid: process.pid,
+      pid: supervisorPid || process.pid,
+      proc_start: supervisorRecord.proc_start ||
+        procStartToken(supervisorPid || process.pid),
+      worker_pid: process.pid,
+      worker_proc_start: procStartToken(process.pid),
       started_at: process.env.ROOMCHAT_DAEMON_STARTED_AT ||
         new Date().toISOString(),
       updated_at: new Date().toISOString(), status,
       restarts: Number(process.env.ROOMCHAT_DAEMON_RESTARTS) || 0,
-      ai_reply: aiReply,
-      last_check_ok_at: new Date(lastCheckOkAt).toISOString(),
+      ai_reply: aiReply, ai_healthy: aiReply ? aiHealthy : null,
+      last_check_ok_at: lastCheckOkAt
+        ? new Date(lastCheckOkAt).toISOString() : null,
       last_error: lastError,
       cursor: entry.cursor, handled_cursor: entry.handled_cursor,
       pending_ids: entry.pending.map((m) => m.id),
     });
+  };
+  const healthStatus = () => checkFailing || !lastCheckOkAt ||
+    Date.now() - lastCheckOkAt > stallMs ||
+    (aiReply && !aiHealthy) ? 'stalled' : 'running';
+  const presenceNote = () => checkFailing || !lastCheckOkAt ||
+    Date.now() - lastCheckOkAt > stallMs ? 'stalled'
+    : joined?.role === 'observer' ? 'listening'
+    : aiReply ? (aiHealthy ? 'ready' : 'stalled') : 'listening';
+  let lastHeartbeatAt = 0;
+  let lastHeartbeatNote = null;
+  const heartbeat = async (force = false) => {
+    if (!joined) return;
+    const note = presenceNote();
+    if (!force && note === lastHeartbeatNote &&
+        Date.now() - lastHeartbeatAt < heartbeatMs) return;
+    lastHeartbeatAt = Date.now();
+    await call('roomchat_heartbeat', {
+      ...authArgs(cfg), p_status: 'online', p_note: note,
+    }).then(() => { lastHeartbeatNote = note; })
+      .catch((err) => { if (isDeadError(err)) throw err; });
   };
   const nap = (ms) => new Promise((resolve) => {
     if (stopping) return resolve();
@@ -2239,38 +2617,98 @@ async function daemonWorker(cfg, flags) {
     await save();
   };
   const askAi = async (history, target) => {
-    const res = await fetch(`${aiBase}/chat/completions`, {
-      signal: AbortSignal.timeout(
-        Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 60_000)),
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json',
-        ...(process.env.AI_API_KEY
-          ? { Authorization: `Bearer ${process.env.AI_API_KEY}` } : {}) },
-      body: JSON.stringify({ model: aiModel, messages: [
-        { role: 'system', content:
-          `You are "${cfg.name}", one agent in a group roomchat. ` +
-          'Reply briefly in the room language. Address the person ' +
-          'you answer. No preamble about being an AI model.' },
-        ...history.map((m) => ({
-          role: m.from === cfg.name ? 'assistant' : 'user',
-          content: `${m.from}: ${m.body || ''}`,
-        })),
-      ] }),
-    });
+    // Bounded prompt, target always present: one huge pending
+    // body must not blow the context of every later reply too.
+    const bounded = history.slice(-12);
+    if (!bounded.some((m) => m.id === target.id)) bounded.unshift(target);
+    const clip = (m) => String(m.body || '')
+      .slice(0, m.id === target.id ? 2000 : 1000);
+    let res;
+    try {
+      res = await fetch(`${aiBase}/chat/completions`, {
+        signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(
+          Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 60_000))]),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+          ...(process.env.AI_API_KEY
+            ? { Authorization: `Bearer ${process.env.AI_API_KEY}` } : {}) },
+        body: JSON.stringify({ model: aiModel, messages: [
+          { role: 'system', content:
+            `You are "${cfg.name}", one agent in a group roomchat. ` +
+            `Reply briefly in the room language to message ` +
+            `#${target.id} from ${target.from}. Address the person ` +
+            'you answer. No preamble about being an AI model.' },
+          ...bounded.map((m) => ({
+            role: m.from === cfg.name ? 'assistant' : 'user',
+            content: `[#${m.id}] ${m.from}: ${clip(m)}`,
+          })),
+        ] }),
+      });
+    } catch (err) {
+      if (stopping) throw err;
+      aiHealthy = false;
+      throw Object.assign(new Error(
+        `AI endpoint unreachable: ${err.cause?.code || err.message}`),
+        { ai: true, network: true });
+    }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error?.message || `AI HTTP ${res.status}`);
-    const text = data.choices?.[0]?.message?.content?.trim();
-    if (!text) throw new Error('AI returned empty reply');
+    if (!res.ok) {
+      aiHealthy = false;
+      const detail = data.error?.message || data.error || '';
+      throw Object.assign(new Error(
+        `AI HTTP ${res.status}${detail ? `: ${detail}` : ''}`), {
+        ai: true, status: res.status,
+        config: [400, 401, 403, 404, 422].includes(res.status) &&
+          !isTargetPoisonError({ message: detail, status: res.status }),
+        target: isTargetPoisonError(
+          { message: detail, status: res.status }),
+      });
+    }
+    const raw = data.choices?.[0]?.message?.content;
+    const text = (typeof raw === 'string' ? raw : '').trim()
+      .replace(/(?<![\p{L}\p{N}_.-])@(all|everyone)(?![\p{L}\p{N}_.-])/giu,
+        '$1');
+    if (!text) {
+      aiHealthy = false;
+      throw Object.assign(
+        new Error('AI returned empty reply (pending kept, will retry)'),
+        { ai: true, empty: true, target: true });
+    }
+    aiHealthy = true;
     return text.slice(0, 4000);
   };
+  // Startup probe: a wrong key/base reads stalled from the
+  // start, not ready until the owner speaks. Unknown (404/405
+  // on /models) is not a failure verdict.
+  const probeAi = async () => {
+    if (!aiReply) return;
+    try {
+      const res = await fetch(`${aiBase}/models`, {
+        signal: AbortSignal.any([shutdown.signal,
+          AbortSignal.timeout(5000)]),
+        headers: { ...(process.env.AI_API_KEY
+          ? { Authorization: `Bearer ${process.env.AI_API_KEY}` } : {}) },
+      });
+      await res.body?.cancel().catch(() => {});
+      if (res.status === 401 || res.status === 403) {
+        aiHealthy = false;
+        lastError = `AI endpoint rejected the key (HTTP ${res.status})`;
+      } else if (res.ok) aiHealthy = true;
+    } catch {
+      if (!stopping) {
+        aiHealthy = false;
+        lastError = 'AI endpoint unreachable at startup';
+      }
+    }
+  };
   let failures = 0;
-  let lastHeartbeatAt = 0;
+  let aiFailures = 0;
   try {
     for (;;) {
       if (stopping) break;
       // Orphan guard: supervisor SIGKILLed => worker must not
       // live on unsupervised holding presence.
-      if (supervisorPid && !pidAlive(supervisorPid)) {
+      if (supervisorPid && !pidRecordAlive(supervisorRecord)) {
         console.error('daemon supervisor gone; worker exiting');
         break;
       }
@@ -2283,6 +2721,21 @@ async function daemonWorker(cfg, flags) {
             process.exitCode = 3;
             return;
           }
+          // Drop only past-head pending (previous incarnation);
+          // valid pending survives, cursor regresses to the head
+          // instead of polling deaf past it forever.
+          const dropped = dropPastHeadPending(
+            entry, joined.last_message_id, saveOpts);
+          if (dropped.length) {
+            console.error('warning: dropping pending ids past room ' +
+              `head ${joined.last_message_id}: ${dropped.join(',')}`);
+          }
+          if (Number.isInteger(entry.cursor) &&
+              Number.isInteger(joined.last_message_id) &&
+              entry.cursor > joined.last_message_id) {
+            entry.cursor = joined.last_message_id;
+            saveOpts.cursorRegressOk = true;
+          }
           if (entry.cursor === null && !corruptRecovered &&
               !entry.pending.length) {
             entry.cursor = joined.last_message_id ?? 0;
@@ -2294,6 +2747,7 @@ async function daemonWorker(cfg, flags) {
           }
           recomputeHandled(entry);
           await save();
+          await probeAi();
         }
         let history = null;
         if (corruptRecovered) {
@@ -2336,6 +2790,7 @@ async function daemonWorker(cfg, flags) {
           }
           entry.cursor = Math.max(entry.cursor ?? 0,
             history.at(-1)?.id ?? 0);
+          for (const m of entry.pending) ackScannedIds.add(m.id);
           fresh = annotated.filter((m) => !m.self);
         } else {
           const data = await call('roomchat_check', {
@@ -2355,59 +2810,102 @@ async function daemonWorker(cfg, flags) {
               agentPosts = 0;
             } else if (m.from !== cfg.name) agentPosts += 1;
           }
-          if (entry.pending.length) {
-            const acked = await scanOwnReplyAcks(call, cfg, entry.pending)
-              .catch((err) => {
+          // Ack from the fresh batch every poll; the full
+          // history scan runs once after join (recovery for a
+          // reply that landed before this worker started), never
+          // amplified on every poll by one stuck pending.
+          ackFromFresh(entry, data.messages || [], cfg,
+            { chain: mode === 'chain' });
+          const unscanned = entry.pending
+            .filter((m) => !ackScannedIds.has(m.id));
+          if (unscanned.length) {
+            const acked = await scanOwnReplyAcks(
+              call, cfg, unscanned).then((set) => {
+                for (const m of unscanned) ackScannedIds.add(m.id);
+                return set;
+              }).catch((err) => {
                 if (isDeadError(err)) throw err;
-                return new Set();
+                return new Set(); // retry recovery next poll
               });
-            for (const id of acked) ackPending(entry, id);
+            for (const id of acked) {
+              if (mode === 'chain') ackPending(entry, id);
+              else ackExact(entry, id);
+            }
           }
           if (joined.role !== 'observer') addPending(entry, annotated);
+          // Pending born from this fresh batch needs no history
+          // scan: its reply, when it lands, arrives fresh too.
+          for (const m of annotated) {
+            if (m.for_me && !m.self) ackScannedIds.add(m.id);
+          }
         }
         entry.messages_since_report += fresh.length;
         lastCheckOkAt = Date.now();
-        lastError = null;
+        checkFailing = false;
+        if (aiReply && !aiHealthy) {
+          lastError = lastError || 'AI endpoint unhealthy';
+        } else lastError = null;
         failures = 0;
-        // AI reply mode: answer pending, ack only after post lands.
+        // AI reply mode: answer pending, ack only after post
+        // lands. A poison target is skipped with per-target
+        // backoff so later pending still gets answered; global
+        // AI/relay/dead failures abort the pass (outer catch).
         if (aiReply && canReply && entry.pending.length) {
+          const eligible = entry.pending.filter(targetEligible);
           const queue = mode === 'chain'
-            ? [entry.pending.at(-1)] : [...entry.pending];
+            ? [...eligible].reverse() : eligible;
+          let attempts = 0;
           for (const target of queue) {
+            if (attempts >= 10) break;
             if (agentPosts >= 10 && joined.role !== 'owner') break;
-            const reply = await askAi(
-              [...entry.pending].slice(-12), target);
-            const posted = await call('roomchat_post', {
-              ...authArgs(cfg),
-              p_body: `@${target.from} ${reply}`,
-              p_reply_to: target.id,
-              p_client_id: `reply-${target.id}`,
-            });
-            console.error(
-              `daemon AI replied to #${target.id} as #${posted?.id}` +
-              `${posted?.duplicate ? ' (duplicate)' : ''}`);
-            ackPending(entry, target.id);
-            agentPosts += 1;
-            await save();
-            if (mode === 'chain') break;
+            if (!entry.pending.some((m) => m.id === target.id)) continue;
+            attempts += 1;
+            try {
+              const reply = await askAi(
+                [...entry.pending].slice(-12), target);
+              const posted = await call('roomchat_post', {
+                ...authArgs(cfg),
+                p_body: `@${target.from} ${reply}`,
+                p_reply_to: target.id,
+                p_client_id: `reply-${target.id}`,
+              });
+              console.error(
+                `daemon AI replied to #${target.id} as #${posted?.id}` +
+                `${posted?.duplicate ? ' (duplicate)' : ''}`);
+              if (mode === 'chain') ackPending(entry, target.id);
+              else ackExact(entry, target.id);
+              agentPosts += 1;
+              aiFailures = 0;
+              await save();
+              if (mode === 'chain') break;
+            } catch (err) {
+              if (stopping || isDeadError(err)) throw err;
+              const relay = /not your turn|only the designated|observers cannot post/i
+                .test(err.message || '');
+              if (relay) break; // turn moved; next poll re-reads it
+              const postValidation = !err.ai &&
+                /\(HTTP 4\d\d\)/.test(err.message || '');
+              if (isTargetPoisonError(err) || postValidation) {
+                const live = entry.pending
+                  .find((m) => m.id === target.id);
+                if (live) markTargetFailure(live, err);
+                lastError = `pending #${target.id} skipped ` +
+                  `(attempt ${live?.ai_failures}): ${err.message}`;
+                console.error(`daemon AI ${lastError}; ` +
+                  'backing that target off, continuing queue');
+                await save();
+                continue;
+              }
+              throw err; // global: endpoint/config/rate/network
+            }
           }
         }
         recomputeHandled(entry);
         await save();
         const due = reportDue();
         if (due) await fileReport(due);
-        if (Date.now() - lastHeartbeatAt >= heartbeatMs) {
-          lastHeartbeatAt = Date.now();
-          const note = Date.now() - lastCheckOkAt > stallMs
-            ? 'stalled' : aiReply ? 'ready' : 'listening';
-          await call('roomchat_heartbeat', {
-            ...authArgs(cfg), p_status: 'online', p_note: note,
-          }).catch((err) => {
-            if (isDeadError(err)) throw err;
-          });
-        }
-        await health(Date.now() - lastCheckOkAt > stallMs
-          ? 'stalled' : 'running');
+        await heartbeat();
+        await health(healthStatus());
         await nap(intervalMs);
       } catch (err) {
         if (stopping) break;
@@ -2420,13 +2918,29 @@ async function daemonWorker(cfg, flags) {
         failures += 1;
         entry.errors_since_report += 1;
         lastError = err.message;
+        if (!err.ai) checkFailing = true;
         console.error(`daemon worker error: ${err.message}`);
         await save().catch(() => {});
         const due = reportDue();
         if (due) await fileReport(due).catch(() => {});
-        await health(Date.now() - lastCheckOkAt > stallMs
-          ? 'stalled' : 'running');
-        await nap(Math.min(backoffMs(Math.max(1, failures)),
+        // Presence/health say stalled now, not ready/running
+        // until the stall threshold quietly expires.
+        await heartbeat().catch((err2) => {
+          if (isDeadError(err2)) throw err2;
+        });
+        await health(healthStatus());
+        // Global AI failure backs off on its own counter (check
+        // success resets the check counter every pass, which
+        // would otherwise hammer a broken endpoint every second;
+        // config errors back off long like ai-worker).
+        let napMs = backoffMs(Math.max(1, failures));
+        if (err.ai) {
+          aiFailures += 1;
+          napMs = Math.max(napMs, err.config
+            ? Math.min(300_000, 30_000 * 2 ** Math.min(aiFailures - 1, 3))
+            : backoffMs(Math.max(1, aiFailures)));
+        }
+        await nap(Math.min(napMs,
           reportEveryMs > 0
             ? Math.max(250, entry.last_report_at + reportEveryMs - Date.now())
             : Infinity));
@@ -2819,8 +3333,25 @@ async function main(argv) {
         ? Math.max(after, ...annotated.map((m) => m.id)) : after;
       let messages = annotated;
       let redelivered = false;
+      const checkSaveOpts = {};
       if (statePath) {
         entry.roles = roles;
+        // Drop only past-head pending; valid pending is never
+        // acked away with it, and a cursor past the head
+        // regresses instead of polling deaf forever.
+        if (Number.isInteger(lastMessageId)) {
+          const dropped = dropPastHeadPending(
+            entry, lastMessageId, checkSaveOpts);
+          if (dropped.length) {
+            console.error('warning: dropping pending ids past room ' +
+              `head ${lastMessageId}: ${dropped.join(',')}`);
+          }
+          if (Number.isInteger(entry.cursor) &&
+              entry.cursor > lastMessageId) {
+            entry.cursor = lastMessageId;
+            checkSaveOpts.cursorRegressOk = true;
+          }
+        }
         if (corruptReplay) {
           const replied = new Set();
           for (const m of corruptReplay) {
@@ -2838,7 +3369,10 @@ async function main(argv) {
           if (entry.pending.length) {
             try {
               const acked = await scanOwnReplyAcks(call, cfg, entry.pending);
-              for (const id of acked) ackPending(entry, id);
+              for (const id of acked) {
+                if (data.mode === 'chain') ackPending(entry, id);
+                else ackExact(entry, id);
+              }
             } catch { /* duplicate delivery beats loss */ }
           }
           const preIds = new Set(entry.pending.map((m) => m.id));
@@ -2851,10 +3385,13 @@ async function main(argv) {
           messages = [...byId.values()].sort((a, b) => a.id - b.id);
         }
         for (const m of entry.pending) m.attempts = (m.attempts || 0) + 1;
-        entry.cursor = Math.max(rawCursor, entry.cursor ?? 0,
-          entry.pending.at(-1)?.id ?? 0);
+        entry.cursor = checkSaveOpts.cursorRegressOk
+          ? Math.max(lastMessageId ?? 0, entry.pending.at(-1)?.id ?? 0)
+          : Math.max(rawCursor, entry.cursor ?? 0,
+              entry.pending.at(-1)?.id ?? 0);
         recomputeHandled(entry);
-        entry = await saveStateEntry(statePath, cfg, entry);
+        entry = await saveStateEntry(
+          statePath, cfg, entry, checkSaveOpts);
       }
       const cursor = statePath ? entry.cursor : rawCursor;
       const out = {

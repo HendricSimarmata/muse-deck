@@ -36,9 +36,9 @@
 // `daemon start` with the same AI_* env (Mayo bot-mode pattern);
 // this worker's own loop already backs off and reports "stalled"
 // instead of claiming ready while deaf.
-import { chmodSync, closeSync, linkSync, mkdirSync,
-  openSync, readFileSync, renameSync, statSync, unlinkSync,
-  writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, readFileSync,
+  renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -236,19 +236,31 @@ async function rpc(fn, args, { timeoutMs = rpcTimeoutMs, signal } = {}) {
   }
   return r.data;
 }
-const heartbeat = (note) =>
-  rpc("roomchat_heartbeat", { p_status: "online", p_note: note })
-    .catch(() => {});
-// Honest presence: "ready" only while checks pass and the AI
-// endpoint is not known-broken; a failing loop says "stalled".
-let lastPassOkAt = Date.now();
+let lastHeartbeatNote = null;
+const heartbeat = async (note) => {
+  try {
+    await rpc("roomchat_heartbeat", { p_status: "online", p_note: note });
+    lastHeartbeatNote = note;
+  } catch { /* presence decays honestly */ }
+};
+// Honest presence: "ready" only after a pass has actually
+// succeeded in this process and the AI endpoint is not
+// known-broken. Before the first pass, and immediately when a
+// pass starts failing (not one stall-threshold later), the
+// note is "stalled" — never false-ready while deaf.
+let lastPassOkAt = 0;
+let passFailing = false;
 let myRole = "agent";
 let aiHealthy = true;
 const stallMs = Math.max(100,
   (Number(process.env.ROOMCHAT_STALL_SECONDS) || 60) * 1000);
 const healthNote = () =>
-  !aiHealthy || myRole === "observer" ||
+  !aiHealthy || myRole === "observer" || passFailing || !lastPassOkAt ||
   Date.now() - lastPassOkAt > stallMs ? "stalled" : "ready";
+const heartbeatIfChanged = async () => {
+  const note = once ? "polling" : healthNote();
+  if (note !== lastHeartbeatNote) await heartbeat(note);
+};
 
 // --- state: pending-unreplied, cursor, cap ---------------------------
 // Per-room entry in one shared file, same shape as roomchat.mjs
@@ -318,6 +330,101 @@ function ackPending(uptoId) {
   recomputeHandled();
   return acked;
 }
+// Publish a lock atomically with content inside (temp + link,
+// link never overwrites). Create-then-write leaves an empty
+// lock window where a concurrent reader sees no pid/token,
+// judges the holder dead, unlinks the live lock, and stacks a
+// second holder. Returns false when the lock already exists.
+function publishLockSync(lockPath, content) {
+  const tmpPath = `${lockPath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    writeFileSync(tmpPath, content, { mode: 0o600, flag: "wx" });
+    try { linkSync(tmpPath, lockPath); return true; }
+    catch (e) {
+      if (e.code === "EEXIST") return false;
+      if (!["EPERM", "EXDEV", "ENOTSUP", "EOPNOTSUPP"].includes(e.code)) {
+        throw e;
+      }
+      // No hardlinks (FAT/exFAT): create-then-write beats no lock.
+      try {
+        writeFileSync(lockPath, content, { mode: 0o600, flag: "wx" });
+        return true;
+      } catch (e2) {
+        if (e2.code === "EEXIST") return false;
+        throw e2;
+      }
+    }
+  } finally {
+    try { unlinkSync(tmpPath); } catch {}
+  }
+}
+// Pid reuse: an alive lock pid may be an unrelated process that
+// inherited the number; trusting it blocks the real worker
+// forever. Locks record the holder's process-start token
+// (Linux /proc starttime, macOS ps lstart); legacy records
+// fall back to the command line where exposed.
+function procStartToken(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const rest = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+    return rest[19] ? `proc:${rest[19]}` : null;
+  } catch { /* not Linux or gone */ }
+  if (process.platform === "darwin") {
+    try {
+      const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)],
+        { encoding: "utf8", timeout: 2000 }).trim();
+      return out ? `ps:${out}` : null;
+    } catch { return null; }
+  }
+  return null;
+}
+function procCmdline(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, "utf8")
+      .split("\0").filter(Boolean).join(" ");
+  } catch { /* not Linux */ }
+  if (process.platform === "darwin") {
+    try {
+      return execFileSync("ps", ["-o", "command=", "-p", String(pid)],
+        { encoding: "utf8", timeout: 2000 }).trim();
+    } catch { return null; }
+  }
+  return null;
+}
+// Returns "alive" | "dead" | "reused" | "unknown".
+function pidIdentity(record) {
+  const pid = record?.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return "dead";
+  let alive = false;
+  try { process.kill(pid, 0); alive = true; }
+  catch (e) { alive = e.code === "EPERM"; }
+  if (!alive) return "dead";
+  const current = procStartToken(pid);
+  if (record?.proc_start) {
+    if (!current) return "unknown";
+    return current === record.proc_start ? "alive" : "reused";
+  }
+  const cmd = procCmdline(pid);
+  if (cmd === null) return "unknown";
+  return cmd.includes("ai-worker.mjs") ? "alive" : "reused";
+}
+// Remove a lock only if it still holds the exact content judged
+// dead/reused (rename-aside; a fresh lock is linked back).
+function removeLockIfUnchangedSync(lockPath, expectedText) {
+  const aside = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
+  try { renameSync(lockPath, aside); } catch { return false; }
+  let text = null;
+  try { text = readFileSync(aside, "utf8"); } catch {}
+  if (text === expectedText) {
+    try { unlinkSync(aside); } catch {}
+    return true;
+  }
+  try { linkSync(aside, lockPath); } catch {}
+  try { unlinkSync(aside); } catch {}
+  return false;
+}
+let dropPendingIds = null;
 function saveState(attempt = 0) {
   if (!statePath) return;
   try { mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 }); }
@@ -332,8 +439,10 @@ function saveState(attempt = 0) {
   try {
     for (;;) {
       try {
-        const fd = openSync(lockPath, "wx", 0o600);
-        try { writeFileSync(fd, token); } finally { closeSync(fd); }
+        if (!publishLockSync(lockPath, token)) {
+          throw Object.assign(new Error("lock exists"),
+            { code: "EEXIST" });
+        }
         locked = true;
         break;
       } catch (e) { if (e.code !== "EEXIST") throw e; }
@@ -393,11 +502,19 @@ function saveState(attempt = 0) {
       const prev = byId.get(m.id);
       byId.set(m.id, prev ? { ...prev, ...m,
         attempts: Math.max(prev.attempts || 0, m.attempts || 0),
+        ai_failures: Math.max(prev.ai_failures || 0, m.ai_failures || 0),
+        ai_next_retry_at: Math.max(
+          prev.ai_next_retry_at || 0, m.ai_next_retry_at || 0),
         pending_since: Math.min(prev.pending_since || Infinity,
           m.pending_since || Infinity) } : m);
     }
-    const mergedPending = [...byId.values()]
+    let mergedPending = [...byId.values()]
       .sort((a, b) => a.id - b.id).slice(-MAX_PENDING);
+    if (dropPendingIds?.size) {
+      mergedPending = mergedPending
+        .filter((m) => !dropPendingIds.has(m.id));
+      for (const id of dropPendingIds) tomb.delete(id);
+    }
     const mergedCursor = Math.max(
       Number.isInteger(disk.cursor) ? disk.cursor : 0, cursor ?? 0);
     let mergedHandled = Math.max(
@@ -441,6 +558,7 @@ function saveState(attempt = 0) {
     cursor = mergedCursor;
     handledCursor = mergedHandled;
     pending = mergedPending;
+    dropPendingIds = null; // consumed; id reuse must not re-drop
     ackedIds = entry.acked_ids;
     if (capFromDisk) {
       agentPosts = entry.agentPosts;
@@ -467,6 +585,7 @@ function saveState(attempt = 0) {
 // dedupe saves the post, not the tokens). Lock lives next to the
 // state file; a dead holder's lock is stolen.
 let workerLockPath = "";
+let workerLockToken = "";
 function acquireWorkerLock() {
   if (!statePath) return true;
   try { mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 }); }
@@ -474,26 +593,27 @@ function acquireWorkerLock() {
   const hash = createHash("sha256").update(stateKey).digest("hex")
     .slice(0, 12);
   workerLockPath = `${statePath}.worker-${hash}.lock`;
-  for (let i = 0; i < 3; i++) {
+  workerLockToken = randomUUID();
+  const content = JSON.stringify({
+    pid: process.pid, proc_start: procStartToken(process.pid),
+    token: workerLockToken, room: cfg.room, name: cfg.name,
+    started_at: new Date().toISOString(),
+  }) + "\n";
+  for (let i = 0; i < 5; i++) {
     try {
-      const fd = openSync(workerLockPath, "wx", 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify(
-          { pid: process.pid, room: cfg.room, name: cfg.name }) + "\n");
-      } finally { closeSync(fd); }
-      return true;
-    } catch (e) { if (e.code !== "EEXIST") return true; }
+      if (publishLockSync(workerLockPath, content)) return true;
+    } catch { return true; /* lock fs broken; state merge still guards */ }
+    let text = null;
+    try { text = readFileSync(workerLockPath, "utf8"); } catch {}
+    if (text === null) continue; // vanished; retry publish
     let holder = null;
-    try { holder = JSON.parse(readFileSync(workerLockPath, "utf8")); }
-    catch {}
-    const pid = holder?.pid;
-    let alive = false;
-    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
-      try { process.kill(pid, 0); alive = true; }
-      catch (e) { alive = e.code === "EPERM"; }
-    }
-    if (alive) return false;
-    try { unlinkSync(workerLockPath); } catch {}
+    try { holder = JSON.parse(text); } catch { holder = null; }
+    const identity = holder?.pid && holder.pid !== process.pid
+      ? pidIdentity(holder) : "dead";
+    if (identity === "alive" || identity === "unknown") return false;
+    // Dead or pid-reused holder: steal by rename-verify, never
+    // blind unlink (a fresh lock in the race window survives).
+    removeLockIfUnchangedSync(workerLockPath, text);
   }
   return false;
 }
@@ -501,7 +621,10 @@ function releaseWorkerLock() {
   if (!workerLockPath) return;
   try {
     const holder = JSON.parse(readFileSync(workerLockPath, "utf8"));
-    if (holder.pid === process.pid) unlinkSync(workerLockPath);
+    if (holder.token === workerLockToken ||
+        (!holder.token && holder.pid === process.pid)) {
+      unlinkSync(workerLockPath);
+    }
   } catch {}
   workerLockPath = "";
 }
@@ -609,8 +732,16 @@ async function askAi(target) {
       ai: true, status: r.status, retryAfterMs: retryAfterMs(r.headers),
       // 401/403 (bad key), 404/400/422 (bad model/base): retrying
       // every poll just hammers the gateway; back off long and
-      // say stalled. Pending is kept either way.
-      config: [400, 401, 403, 404, 422].includes(r.status),
+      // say stalled. Pending is kept either way. A context/size
+      // rejection is target-specific poison instead: skip that
+      // target with backoff, answer the rest of the queue.
+      target: r.status === 413 ||
+        /context|token.*(limit|exceed|too)|(?:prompt|input|request) too (?:large|long)|payload/i
+          .test(detail),
+      config: [400, 401, 403, 404, 422].includes(r.status) &&
+        !(r.status === 413 ||
+          /context|token.*(limit|exceed|too)|(?:prompt|input|request) too (?:large|long)|payload/i
+            .test(detail)),
     });
   }
   const text = cleanReply(extractText(r.data), target);
@@ -618,7 +749,7 @@ async function askAi(target) {
     aiHealthy = false;
     throw Object.assign(new Error(
       "AI returned an empty reply (pending kept, will retry)"),
-      { ai: true, empty: true });
+      { ai: true, empty: true, target: true });
   }
   aiHealthy = true;
   return text;
@@ -713,6 +844,27 @@ function ingest(msgs) {
   recomputeHandled();
 }
 
+// Poison pending: a target-specific AI/post failure (empty
+// reply, context overflow, reply_to rejected) skips that
+// target with a persisted per-target backoff — never acked —
+// while later pending is answered in the same pass. Global
+// failures (endpoint down, bad key, rate limit, dead, relay)
+// abort the pass so good targets are not buried in backoff.
+const aiTargetBackoffMs = (failures) => {
+  const base = Math.max(50,
+    Number(process.env.ROOMCHAT_AI_TARGET_BACKOFF_MS) || 2_000);
+  return Math.min(900_000, base * 2 ** Math.min(failures - 1, 5));
+};
+const isTargetPoisonError = (err) => Boolean(err?.target || err?.empty) ||
+  err?.status === 413 ||
+  /context|token.*(limit|exceed|too)|(?:prompt|input|request) too (?:large|long)|payload|reply_to|message not found|invalid.*reply/i
+    .test(err?.message || "");
+function markTargetFailure(target, err) {
+  target.ai_failures = (target.ai_failures || 0) + 1;
+  target.ai_next_retry_at =
+    Date.now() + aiTargetBackoffMs(target.ai_failures);
+  target.ai_last_error = redact(err?.message || err).slice(0, 200);
+}
 async function pass() {
   let info = lastInfo;
   try {
@@ -749,20 +901,44 @@ async function pass() {
       (mode === "single" && designated === cfg.name)));
   if (!pending.length) return { replied: 0 };
   if (!canReply) return { replied: 0, blocked: mode };
-  // Chain: one post per turn, answering the latest; acking up to
-  // it supersedes older pending. Parallel/single: answer each
-  // pending in order, bounded per pass.
+  // Chain: one post per turn, answering the latest eligible;
+  // acking up to it supersedes older pending. Parallel/single:
+  // answer each eligible pending in order, bounded per pass.
+  // Targets in per-target backoff (poison) are skipped, never
+  // head-of-line blocking the rest of the queue.
+  const eligible = pending.filter(
+    (m) => !(m.ai_next_retry_at > Date.now()));
   const queue = mode === "chain"
-    ? [pending.at(-1)] : pending.slice(0, MAX_REPLIES_PER_PASS);
+    ? [...eligible].reverse().slice(0, MAX_REPLIES_PER_PASS)
+    : eligible.slice(0, MAX_REPLIES_PER_PASS);
   let replied = 0;
   let postsThisPass = 0;
+  let skipped = 0;
   for (const target of queue) {
     if (myRole !== "owner" && agentPosts + postsThisPass >= CAP) {
       return { replied, blocked: "cap" };
     }
+    if (!pending.some((m) => m.id === target.id)) continue;
     const entry = pending.find((p) => p.id === target.id);
     if (entry) { entry.attempts = (entry.attempts || 0) + 1; saveState(); }
-    const reply = await askAi(target);
+    let reply;
+    try {
+      reply = await askAi(target);
+    } catch (e) {
+      if (e.stopping || e.dead || e.schema) throw e;
+      if (isTargetPoisonError(e) && !e.config) {
+        const live = pending.find((m) => m.id === target.id);
+        if (live) markTargetFailure(live, e);
+        skipped += 1;
+        console.error(`pending #${target.id} skipped ` +
+          `(attempt ${live?.ai_failures}): ${redact(e.message)}; ` +
+          "backing that target off, continuing queue");
+        saveState();
+        await heartbeatIfChanged();
+        continue;
+      }
+      throw e; // global: endpoint/config/rate/network
+    }
     let posted;
     try {
       posted = await rpc("roomchat_post", {
@@ -774,6 +950,20 @@ async function pass() {
       // Turn/designated moved under us: pending stays, next pass
       // re-reads room_info. Not an error worth backing off for.
       if (e.relay) return { replied, blocked: "relay" };
+      if (e.dead || e.schema || e.stopping || e.network) throw e;
+      // Post validation (reply_to gone, body rejected): poison
+      // target, skip with backoff instead of blocking the queue.
+      if (Number.isInteger(e.status) && e.status >= 400 &&
+          e.status < 500) {
+        const live = pending.find((m) => m.id === target.id);
+        if (live) markTargetFailure(live, e);
+        skipped += 1;
+        console.error(`pending #${target.id} post skipped ` +
+          `(attempt ${live?.ai_failures}): ${redact(e.message)}; ` +
+          "backing that target off, continuing queue");
+        saveState();
+        continue;
+      }
       throw e;
     }
     if (mode === "chain") ackPending(target.id);
@@ -785,7 +975,7 @@ async function pass() {
     await heartbeat(once ? "polling" : healthNote());
     if (mode === "chain") break;
   }
-  return { replied };
+  return { replied, skipped };
 }
 
 // --- startup ---------------------------------------------------------
@@ -907,8 +1097,14 @@ async function initState(joined) {
     await replayHistory();
     return;
   }
-  if (saved && Number.isInteger(saved.cursor) && saved.cursor <= head) {
-    cursor = saved.cursor;
+  if (saved && Number.isInteger(saved.cursor)) {
+    // Cursor past the head (room recreated / state from another
+    // incarnation): regress to the head and drop ONLY past-head
+    // pending. Valid pending at/below the head is preserved —
+    // discarding the whole saved entry would ack it silently.
+    // Dropped ids get no tombstone (ids get reused); they ride
+    // dropPendingIds so the save merge cannot resurrect them.
+    cursor = Math.min(saved.cursor, head);
     handledCursor = Number.isInteger(saved.handled_cursor)
       ? saved.handled_cursor : null;
     pending = (Array.isArray(saved.pending) ? saved.pending : [])
@@ -916,6 +1112,16 @@ async function initState(joined) {
     ackedIds = Array.isArray(saved.acked_ids)
       ? saved.acked_ids.filter((id) => Number.isInteger(id) && id > 0)
       : [];
+    const droppedPastHead = pending.filter((m) => m.id > head)
+      .map((m) => m.id);
+    const staleTomb = ackedIds.filter((id) => id > head);
+    if (droppedPastHead.length || staleTomb.length) {
+      console.error("warning: dropping pending ids past room head " +
+        `${head}: ${droppedPastHead.join(",")}`);
+      pending = pending.filter((m) => m.id <= head);
+      ackedIds = ackedIds.filter((id) => id <= head);
+      dropPendingIds = new Set([...droppedPastHead, ...staleTomb]);
+    }
     const tomb = new Set(ackedIds);
     pending = pending.filter((m) => !tomb.has(m.id));
     if (saved.roles && typeof saved.roles === "object") {
@@ -933,12 +1139,10 @@ async function initState(joined) {
     } else {
       await reconstructCap(cursor);
     }
+    if (countedThrough > head) await reconstructCap(head);
     recomputeHandled();
+    if (dropPendingIds?.size || saved.cursor > head) saveState();
     return;
-  }
-  if (saved && Number.isInteger(saved.cursor) && saved.cursor > head) {
-    console.error("warning: saved cursor is ahead of the room " +
-      "(room recreated?); starting fresh at the head");
   }
   if (once) {
     // Saver cron with no state: existing unanswered messages ARE
@@ -979,13 +1183,16 @@ try {
       try {
         await pass();
         failures = 0;
+        passFailing = false;
         lastError = "";
         sameError = 0;
+        await heartbeatIfChanged();
         await sleep(pollMs);
       } catch (e) {
         if (e.stopping || stopping) break;
         if (e.dead || e.schema) throw e;
         failures += 1;
+        passFailing = true;
         saveState();
         const msg = redact(e.message);
         sameError = msg === lastError ? sameError + 1 : 0;

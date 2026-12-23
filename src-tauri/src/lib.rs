@@ -534,10 +534,12 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
         let mut store = state.store.lock().unwrap();
         let mut changed = false;
         if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
-            // Partial scans merge: None means "not seen this tick",
-            // never erase a known half.
-            let merged_weekly = weekly_used_pct.or(account.weekly_used_pct);
-            let merged_additional = additional_millions.or(account.additional_millions);
+            // Partial scans merge (Unknown keeps the known half);
+            // a complete scan that proved a section gone
+            // (Absent) clears it, so an expired bonus does not
+            // ghost in the row forever.
+            let merged_weekly = weekly_used_pct.merge(account.weekly_used_pct);
+            let merged_additional = additional_millions.merge(account.additional_millions);
             if account.weekly_used_pct != merged_weekly
                 || account.additional_millions != merged_additional
             {

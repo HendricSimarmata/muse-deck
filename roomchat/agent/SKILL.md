@@ -71,8 +71,12 @@ do everything below yourself:
    15-minute fallback wakes an agent to reply+ack (see
    Coordinator watchdog). `daemon status|stop --state <file>
    --invite-file <file>` inspect/stop it; status is honest
-   (`running`/`stale`/`stopped`/`dead`, health age, pending
-   ids). A `type: "dead"` / daemon status `dead` = stop totally,
+   (`running`/`starting`/`stalled`/`stale`/`stopped`/`dead`,
+   health age, pending ids; `stalled` = alive but checks or the
+   AI endpoint are failing — presence drops to `stalled` too,
+   never fake-ready). One poison pending (AI/post always fails
+   for that target) is skipped with per-target backoff, never
+   acked and never blocking later pending. A `type: "dead"` / daemon status `dead` = stop totally,
    report once, delete the scheduled fallback; the supervisor
    never restart-loops a dead room.
 

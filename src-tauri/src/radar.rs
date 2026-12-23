@@ -43,6 +43,30 @@ pub enum AgentStatus {
     Unknown,
 }
 
+/// One half of a Usage scan. `Unknown` is a partial scan (that
+/// section was not parsed — still loading, wording changed, text
+/// truncated): it merges over the known value. `Absent` is a
+/// complete scan that proved the section is gone from the Usage
+/// screen: it clears the known value, so a bonus that expired or
+/// was removed does not ghost in the account row forever. The
+/// two must never collapse into one `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageHalf<T> {
+    Unknown,
+    Present(T),
+    Absent,
+}
+
+impl<T: Copy> UsageHalf<T> {
+    pub(crate) fn merge(self, prev: Option<T>) -> Option<T> {
+        match self {
+            UsageHalf::Unknown => prev,
+            UsageHalf::Present(value) => Some(value),
+            UsageHalf::Absent => None,
+        }
+    }
+}
+
 /// One whitelisted token from the page script. `WorkingQuiet` is
 /// the working heartbeat that saw no DOM change; it never moves
 /// the last-change clock, which is what lets stuck be derived.
@@ -50,10 +74,11 @@ pub enum AgentStatus {
 pub enum PageSignal {
     /// Usage screen values read off the page itself: weekly
     /// percent used and additional (referral/bonus) tokens left
-    /// in millions. Either may be absent; never invented.
+    /// in millions. Either half may be unknown or proven absent;
+    /// never invented.
     Usage {
-        weekly_used_pct: Option<u8>,
-        additional_millions: Option<u64>,
+        weekly_used_pct: UsageHalf<u8>,
+        additional_millions: UsageHalf<u64>,
     },
     Idle,
     Working,
@@ -72,17 +97,28 @@ pub fn is_signal(url: &Url) -> bool {
 pub fn parse_signal(url: &Url) -> Option<PageSignal> {
     let token = url.path().strip_prefix(SIGNAL_PREFIX)?;
     if let Some(rest) = token.strip_prefix("usage-") {
-        // usage-w<0..100|x>-a<millions|x>, exact shape only.
+        // usage-w<0..100|x|n>-a<millions|x|n>, exact shape only.
+        // x = unknown (partial scan, merge), n = proven absent
+        // from a complete scan (clear that half).
         let (w, a) = rest.split_once("-a")?;
         let weekly = match w.strip_prefix('w')? {
-            "x" => None,
-            v => Some(v.parse::<u8>().ok().filter(|n| *n <= 100)?),
+            "x" => UsageHalf::Unknown,
+            "n" => UsageHalf::Absent,
+            v => UsageHalf::Present(v.parse::<u8>().ok().filter(|n| *n <= 100)?),
         };
         let additional = match a {
-            "x" => None,
-            v => Some(v.parse::<u64>().ok().filter(|n| *n <= 1_000_000)?),
+            "x" => UsageHalf::Unknown,
+            "n" => UsageHalf::Absent,
+            v => UsageHalf::Present(v.parse::<u64>().ok().filter(|n| *n <= 1_000_000)?),
         };
-        if weekly.is_none() && additional.is_none() {
+        // No anchor: a scan that parsed neither half, or claims
+        // both sections gone, never proved it was the Usage
+        // screen at all — the page script only sends `n` beside
+        // a parsed other half.
+        if matches!(
+            (weekly, additional),
+            (UsageHalf::Unknown, UsageHalf::Unknown) | (UsageHalf::Absent, UsageHalf::Absent)
+        ) {
             return None;
         }
         return Some(PageSignal::Usage {
@@ -162,13 +198,16 @@ impl Tracker {
             additional_millions,
         } = signal
         {
-            // Merge, never erase: a scan that only parsed one
-            // half (the other section still loading, or its
-            // wording changed) must not wipe the half already
-            // known. `None` means "not seen in this scan", not
-            // "gone".
+            // Partial scans merge, proven-absent halves clear:
+            // `Unknown` (section not parsed this tick) must not
+            // wipe the half already known, but `Absent` (a
+            // complete scan proved the section is gone) must,
+            // or an expired bonus ghosts forever.
             let prev = self.usage(account_id);
-            let next = (weekly_used_pct.or(prev.0), additional_millions.or(prev.1));
+            let next = (
+                weekly_used_pct.merge(prev.0),
+                additional_millions.merge(prev.1),
+            );
             let changed = prev != next;
             self.usage.insert(account_id.to_string(), next);
             return changed;
@@ -383,11 +422,20 @@ pub fn init_script() -> &'static str {
 
   var lastUsage = null;
   var lastUsageSentAt = 0;
-  // Halves seen so far in this page session. A scan that parses
-  // only one section (the other still loading) sends the merged
-  // pair, so a partial read never erases the other half.
+  // Halves seen so far in this page session: a number, 'none'
+  // (a complete scan proved that section is gone), or null
+  // (never seen). A scan that parses only one section (the
+  // other still loading) sends the merged pair, so a partial
+  // read never erases the other half — but a proven-absent
+  // section clears it instead of ghosting forever.
   var seenWeekly = null;
   var seenAdditional = null;
+  // When each half was first proven absent in the current
+  // unbroken run of complete scans. Absence is only sent
+  // after it holds for 2s: a section that is merely still
+  // loading fills in within that window and cancels the proof
+  // instead of flickering the row to cleared and back.
+  var absentSince = [null, null];
 
   function parseAmount(raw, unit) {
     // "1,5B" (comma decimal) vs "1,000,000" / "1.000.000"
@@ -400,12 +448,19 @@ pub fn init_script() -> &'static str {
     var mult = (u === 'b' || u === 'miliar') ? 1000
       : (u === 'm' || u === 'juta') ? 1
       : (u === 'k' || u === 'ribu') ? 0.001 : 0.000001;
-    var value = Math.round(parseFloat(clean) * mult);
+    // Floor, never round: the row must not claim more bonus
+    // than the screen showed (999.6M is not 1B).
+    var value = Math.floor(parseFloat(clean) * mult);
     return value >= 0 && value <= 1000000 ? value : null;
   }
 
   // Parse one candidate text (a dialog, or the body). Returns
-  // [weeklyUsedPct, additionalMillions], either may be null.
+  // [weeklyUsedPct, additionalMillions, weeklyAbsent,
+  // additionalAbsent]. A half is absent only when this
+  // candidate is the complete, untruncated text (`bounded`),
+  // the other half parsed (proving this really is the Usage
+  // screen), and this half's section is nowhere in the text.
+  // A label with an unparsed amount is partial, never absent.
   // The real screen reads e.g. "Free plan / Weekly limit resets
   // on Oct 30 / 3% used / Additional tokens / Never expires /
   // 0% used (1B tokens left)"; Indonesian builds use mingguan /
@@ -413,8 +468,8 @@ pub fn init_script() -> &'static str {
   // the additional section has its own "% used", which a loose
   // weekly regex happily steals when the weekly number is
   // absent or further away than the search window.
-  function parseUsage(text) {
-    if (!text) return [null, null];
+  function parseUsage(text, bounded) {
+    if (!text) return [null, null, false, false];
     // Context gate: a chat merely mentioning "weekly limit …
     // 50% used … additional tokens" must not persist as usage.
     // The real screen always pairs its sections with a reset
@@ -426,7 +481,7 @@ pub fn init_script() -> &'static str {
         /(additional tokens|token tambahan|referral bonus|bonus referral)/i
           .test(text) &&
         /(resets|diatur ulang|expires|kedaluwarsa)/i.test(text));
-    if (!screenShape) return [null, null];
+    if (!screenShape) return [null, null, false, false];
     var weekly = null, additional = null;
     var addLabel = text.search(
       /(additional tokens|token tambahan|referral(?: bonus)?|bonus (?:tokens|token|referral))/i);
@@ -448,7 +503,9 @@ pub fn init_script() -> &'static str {
       var pct = used ? parseFloat(used[1].replace(',', '.'))
         : left ? 100 - parseFloat(left[1].replace(',', '.')) : null;
       if (pct !== null && pct >= 0 && pct <= 100) {
-        weekly = Math.round(pct);
+        // Ceil the used percent (= floor the remaining the row
+        // shows): 97.6% left must display 97, never 98.
+        weekly = Math.ceil(pct);
       }
     }
     if (addLabel >= 0) {
@@ -477,7 +534,12 @@ pub fn init_script() -> &'static str {
           /(?:sisa|tersisa)\s*([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
       if (bm) additional = parseAmount(bm[1], bm[2] || '');
     }
-    return [weekly, additional];
+    return [weekly, additional,
+      !!(bounded && weekly === null && weekAt < 0 &&
+        additional !== null),
+      !!(bounded && additional === null && addLabel < 0 &&
+        weekly !== null &&
+        !/(additional|tambahan|referral|bonus)/i.test(text))];
   }
 
   function usageCandidates() {
@@ -486,18 +548,21 @@ pub fn init_script() -> &'static str {
     // long transcript. Every dialog is a candidate (an invite
     // dialog mentioning referral must not shadow the real
     // Usage dialog), then the body head + tail.
+    // Each candidate carries whether it is the complete text:
+    // a truncated candidate can find a section but can never
+    // prove one is gone (it may sit in the cut-out middle).
     var out = [];
     var dialogs = document.querySelectorAll(
       '[role="dialog"], [role="alertdialog"]');
     for (var d = 0; d < dialogs.length && d < 20; d++) {
       var dt = dialogs[d].innerText || '';
-      if (dt) out.push(dt.slice(0, 20000));
+      if (dt) out.push([dt.slice(0, 20000), dt.length <= 20000]);
     }
     var text = (document.body && document.body.innerText) || '';
     if (text) {
       out.push(text.length > 40000
-        ? text.slice(0, 20000) + '\n' + text.slice(-20000)
-        : text);
+        ? [text.slice(0, 20000) + '\n' + text.slice(-20000), false]
+        : [text, true]);
     }
     return out;
   }
@@ -513,26 +578,58 @@ pub fn init_script() -> &'static str {
     // forever when an account opened or woke directly on the
     // Usage screen.
     var best = [null, null];
+    var absent = [false, false];
     var candidates = usageCandidates();
     for (var c = 0; c < candidates.length; c++) {
-      var parsed = parseUsage(candidates[c]);
-      if (parsed[0] !== null && parsed[1] !== null) { best = parsed; break; }
+      var parsed = parseUsage(candidates[c][0], candidates[c][1]);
+      if (parsed[0] !== null && parsed[1] !== null) {
+        best = [parsed[0], parsed[1]];
+        absent = [false, false];
+        break;
+      }
       if (best[0] === null && parsed[0] !== null) best[0] = parsed[0];
       if (best[1] === null && parsed[1] !== null) best[1] = parsed[1];
+      // A section found in any candidate beats an absence
+      // proof from another; the present check below enforces
+      // that, so proofs may simply accumulate here.
+      if (parsed[2]) absent[0] = true;
+      if (parsed[3]) absent[1] = true;
     }
     if (best[0] === null && best[1] === null) {
       // Usage screen closed (or never opened): forget the last
       // token so reopening Usage resends even the same values.
       // One lost signal must not mute the account for the
-      // whole page session.
+      // whole page session. An unconfirmed absence proof dies
+      // with the screen: it must be re-proven on reopen.
       lastUsage = null;
+      absentSince = [null, null];
       return false;
     }
-    if (best[0] !== null) seenWeekly = best[0];
-    if (best[1] !== null) seenAdditional = best[1];
-    var token = 'usage-w' + (seenWeekly === null ? 'x' : seenWeekly) +
-      '-a' + (seenAdditional === null ? 'x' : seenAdditional);
     var now = Date.now();
+    for (var i = 0; i < 2; i++) {
+      if (best[i] !== null) {
+        absent[i] = false;
+        absentSince[i] = null;
+      } else if (absent[i]) {
+        if (absentSince[i] === null) absentSince[i] = now;
+        // Not yet sustained: still a partial scan, merge.
+        if (now - absentSince[i] < 2000) absent[i] = false;
+      } else {
+        // Screen up but this half neither parsed nor proven
+        // absent (label present, amount loading, truncated):
+        // any earlier proof run is broken.
+        absentSince[i] = null;
+      }
+    }
+    if (best[0] !== null) seenWeekly = best[0];
+    else if (absent[0]) seenWeekly = 'none';
+    if (best[1] !== null) seenAdditional = best[1];
+    else if (absent[1]) seenAdditional = 'none';
+    var token = 'usage-w' +
+      (seenWeekly === null ? 'x' : seenWeekly === 'none' ? 'n' : seenWeekly) +
+      '-a' +
+      (seenAdditional === null ? 'x'
+        : seenAdditional === 'none' ? 'n' : seenAdditional);
     // Same values still on screen: resend at most every 30s,
     // in case the first signal was dropped on the floor (the
     // Rust side dedupes and only emits on a real change).
@@ -604,23 +701,42 @@ mod tests {
 
     #[test]
     fn usage_signal_is_strictly_shaped() {
+        use UsageHalf::{Absent, Present, Unknown};
         assert_eq!(
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w3-a1000")),
             Some(PageSignal::Usage {
-                weekly_used_pct: Some(3),
-                additional_millions: Some(1000)
+                weekly_used_pct: Present(3),
+                additional_millions: Present(1000)
             })
         );
         assert_eq!(
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wx-a250")),
             Some(PageSignal::Usage {
-                weekly_used_pct: None,
-                additional_millions: Some(250)
+                weekly_used_pct: Unknown,
+                additional_millions: Present(250)
+            })
+        );
+        // n = a complete scan proved that section is gone.
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w9-an")),
+            Some(PageSignal::Usage {
+                weekly_used_pct: Present(9),
+                additional_millions: Absent
+            })
+        );
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wn-a250")),
+            Some(PageSignal::Usage {
+                weekly_used_pct: Absent,
+                additional_millions: Present(250)
             })
         );
         for raw in [
             "https://muse.ai/__muse-deck-agent/usage-w101-a1",
             "https://muse.ai/__muse-deck-agent/usage-wx-ax",
+            // Both sections claimed gone: no parsed anchor, so
+            // the scan never proved it was the Usage screen.
+            "https://muse.ai/__muse-deck-agent/usage-wn-an",
             "https://muse.ai/__muse-deck-agent/usage-3-1000",
             "https://muse.ai/__muse-deck-agent/usage-w3-a99999999",
         ] {
@@ -630,8 +746,8 @@ mod tests {
         assert!(tracker.apply(
             "a",
             PageSignal::Usage {
-                weekly_used_pct: Some(3),
-                additional_millions: Some(1000)
+                weekly_used_pct: Present(3),
+                additional_millions: Present(1000)
             },
             10
         ));
@@ -642,8 +758,8 @@ mod tests {
         assert!(tracker.apply(
             "a",
             PageSignal::Usage {
-                weekly_used_pct: Some(9),
-                additional_millions: None
+                weekly_used_pct: Present(9),
+                additional_millions: Unknown
             },
             20
         ));
@@ -651,12 +767,53 @@ mod tests {
         assert!(!tracker.apply(
             "a",
             PageSignal::Usage {
-                weekly_used_pct: None,
-                additional_millions: Some(1000)
+                weekly_used_pct: Unknown,
+                additional_millions: Present(1000)
             },
             30
         ));
         assert_eq!(tracker.usage("a"), (Some(9), Some(1000)));
+        // A complete scan proving the bonus section is gone
+        // clears only that half: no ghost bonus forever.
+        assert!(tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Present(9),
+                additional_millions: Absent
+            },
+            40
+        ));
+        assert_eq!(tracker.usage("a"), (Some(9), None));
+        // Repeating the proof is not a change; a partial scan
+        // afterwards must not resurrect the cleared half.
+        assert!(!tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Present(9),
+                additional_millions: Absent
+            },
+            50
+        ));
+        assert!(!tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Unknown,
+                additional_millions: Unknown
+            },
+            60
+        ));
+        assert_eq!(tracker.usage("a"), (Some(9), None));
+        // The weekly half clears the same way, and a bonus that
+        // comes back is picked up again.
+        assert!(tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Absent,
+                additional_millions: Present(250)
+            },
+            70
+        ));
+        assert_eq!(tracker.usage("a"), (None, Some(250)));
     }
 
     #[test]
@@ -799,5 +956,7 @@ mod tests {
         assert!(script.contains("working-quiet"));
         // Host gate inside the script too: auth pages stay silent.
         assert!(script.contains("muse.ai"));
+        // Proven-absent halves ride the same token as 'n'.
+        assert!(script.contains("'none'"));
     }
 }
