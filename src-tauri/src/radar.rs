@@ -352,34 +352,74 @@ pub fn init_script() -> &'static str {
   }
 
   var lastUsage = null;
+  function usageText() {
+    // The Usage screen is a dialog appended after the chat in the
+    // DOM: scanning only the body head misses it behind a long
+    // transcript. Prefer a dialog that talks about usage; else
+    // scan head + tail so the end of the page is never cut off.
+    var dialogs = document.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"]');
+    for (var d = 0; d < dialogs.length && d < 20; d++) {
+      var dt = dialogs[d].innerText || '';
+      if (/(weekly|mingguan|additional tokens|referral)/i.test(dt)) {
+        return dt.slice(0, 20000);
+      }
+    }
+    var text = (document.body && document.body.innerText) || '';
+    return text.length > 40000
+      ? text.slice(0, 20000) + '\n' + text.slice(-20000)
+      : text;
+  }
   function scanUsage() {
     // Honest source: the account's own Usage screen text only.
-    // Weekly bar shows percent used; additional (referral/bonus)
-    // tokens show an amount left. Absent text = no signal, the
-    // shell shows an em dash instead of inventing numbers.
-    var text = (document.body && document.body.innerText || '')
-      .slice(0, 20000);
+    // Weekly shows percent used (or left); additional
+    // (referral/bonus) tokens show an amount left. Absent text =
+    // no signal, the shell shows an em dash instead of inventing
+    // numbers. Returns true when it navigated: the caller must
+    // not send another signal in the same tick, because a second
+    // location.assign overwrites the first in the webview and
+    // lastUsage would then suppress every resend — the usage
+    // signal was lost forever when an account opened or woke
+    // directly on the Usage screen.
+    var text = usageText();
     var weekly = null, additional = null;
     var wm = text.match(/(\d{1,3})%\s*(used|terpakai)[\s\S]{0,80}?(weekly|mingguan|resets)/i) ||
       text.match(/(weekly|mingguan)[\s\S]{0,80}?(\d{1,3})%\s*(used|terpakai)/i);
-    if (wm) weekly = Number(wm[1].length <= 3 && /^\d+$/.test(wm[1]) ? wm[1] : wm[2]);
-    var am = text.match(/additional tokens[\s\S]{0,120}?([\d.]+)\s*([BMK])?\s*tokens?\s*(left|remaining)/i) ||
-      text.match(/([\d.]+)\s*([BMK])\s*tokens?\s*left/i);
-    if (am) {
-      var mult = am[2] === 'B' ? 1000 : am[2] === 'K' ? 0.001 : 1;
-      additional = Math.round(parseFloat(am[1]) * mult);
+    if (wm) {
+      weekly = Number(/^\d+$/.test(wm[1]) ? wm[1] : wm[2]);
+    } else {
+      var lm = text.match(/(\d{1,3})%\s*(left|remaining|tersisa)[\s\S]{0,80}?(weekly|mingguan|resets)/i) ||
+        text.match(/(weekly|mingguan)[\s\S]{0,80}?(\d{1,3})%\s*(left|remaining|tersisa)/i);
+      if (lm) weekly = 100 - Number(/^\d+$/.test(lm[1]) ? lm[1] : lm[2]);
     }
-    if (weekly === null && additional === null) return;
+    if (weekly !== null && (weekly < 0 || weekly > 100)) weekly = null;
+    var am = text.match(/(?:additional tokens|referral(?: bonus)?|bonus tokens)[\s\S]{0,120}?([\d][\d.,]*)\s*([BMK])?\s*tokens?\s*(left|remaining|tersisa)?/i) ||
+      text.match(/([\d][\d.,]*)\s*([BMK])\s*tokens?\s*(left|remaining|tersisa)/i);
+    if (am) {
+      // "1,5B" (comma decimal) vs "1,000,000" (thousands groups).
+      var raw = /^\d{1,3}([.,]\d{3})+$/.test(am[1])
+        ? am[1].replace(/[.,]/g, '')
+        : am[1].replace(',', '.');
+      // No unit letter = a raw token count, not millions.
+      var mult = am[2] === 'B' ? 1000 : am[2] === 'M' ? 1
+        : am[2] === 'K' ? 0.001 : 0.000001;
+      additional = Math.round(parseFloat(raw) * mult);
+      if (!(additional >= 0)) additional = null;
+    }
+    if (weekly === null && additional === null) return false;
     var token = 'usage-w' + (weekly === null ? 'x' : weekly) +
       '-a' + (additional === null ? 'x' : additional);
-    if (token === lastUsage) return;
+    if (token === lastUsage) return false;
     lastUsage = token;
     location.assign('/__muse-deck-agent/' + token);
+    return true;
   }
 
   function scan() {
     if (document.readyState !== 'complete') return;
-    try { scanUsage(); } catch (e) {}
+    // One signal navigation per tick (see scanUsage): a usage
+    // send defers the status report to the next scan.
+    try { if (scanUsage()) return; } catch (e) {}
     var raw = null;
     try { raw = classify(); } catch (e) { return; }
     if (raw === 'waiting-approval') {

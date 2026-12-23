@@ -49,4 +49,49 @@ const kt = readFileSync(join(root,
   "android/app/src/main/java/com/musedeck/app/MainActivity.kt"), "utf8");
 assert.ok(kt.includes("mediaRenderPlan(meta.kind, meta.mime, meta.name)"),
   "Android preview plan uses kind+mime+extension, file-kind PNG renders");
+
+// --- Queue B (2026-12-23): silent download, bulk attach, paste ---
+const rc2 = await import(pathToFileURL(join(dir, "roomchat.mjs")).href);
+// (2) Bulk: every picked file is judged; bad ones named, good ones kept.
+assert.equal(typeof rc2.planAttachmentBatch, "function", "planAttachmentBatch exported");
+const batch = rc2.planAttachmentBatch([
+  { name: "a.png", type: "image/png", size: 10 },
+  { name: "b.txt", type: "text/plain", size: 10 },
+  { name: "big.png", type: "image/png", size: 9 * 1024 * 1024 },
+  { name: "empty.pdf", type: "application/pdf", size: 0 },
+]);
+assert.deepEqual(batch.accepted.map((x) => x.name), ["a.png", "b.txt"]);
+assert.deepEqual(batch.rejected.map((x) => x.name), ["big.png", "empty.pdf"]);
+assert.ok(batch.rejected.every((x) => typeof x.error === "string" && x.error));
+// (3) Paste: generic/unnamed clipboard files get a real unique name+ext;
+// a real file name is kept as-is.
+assert.equal(typeof rc2.pastedFileName, "function", "pastedFileName exported");
+const when = new Date("2026-12-23T09:05:07Z");
+assert.match(rc2.pastedFileName({ name: "image.png", type: "image/png" }, when, 0),
+  /^pasted-\d{8}-\d{6}\.png$/);
+assert.match(rc2.pastedFileName({ name: "", type: "image/jpeg" }, when, 1),
+  /^pasted-\d{8}-\d{6}-2\.jpg$/);
+assert.match(rc2.pastedFileName({ name: "", type: "application/pdf" }, when, 0),
+  /\.pdf$/);
+assert.equal(rc2.pastedFileName({ name: "laporan.pdf", type: "application/pdf" }, when, 0),
+  "laporan.pdf");
+// Source contracts: multi-pick, paste handler, sequential send,
+// partial failure keeps the unsent queue, download announces
+// success/failure with name + location (never silent).
+assert.ok(src.includes(".multiple = true"), "attach input allows many files");
+assert.ok(/room-input"\)[^\n]*addEventListener\("paste"/.test(src)
+  || src.includes('addEventListener("paste"'), "paste handler on room input");
+assert.ok(src.includes("clipboardData"), "paste reads clipboard files");
+assert.ok(src.includes("roomMediaDownloadDone"), "download success announced");
+assert.ok(src.includes("roomMediaDownloadFail"), "download failure announced");
+const i18n2 = readFileSync(join(root, "src/i18n.ts"), "utf8");
+for (const key of ["roomMediaDownloadDone", "roomMediaDownloadFail",
+  "roomAttachRejected", "roomAttachCount", "roomMediaSentMany",
+  "roomMediaSendPartial"]) {
+  const line = i18n2.split("\n").find((l) => l.includes(`${key}:`));
+  assert.ok(line && line.includes("en:") && line.includes("id:"),
+    `${key} bilingual`);
+}
+assert.ok(/roomMediaDownloadDone:.*Downloads/.test(i18n2),
+  "download toast names the Downloads folder");
 console.log("roomchat-media-ui: PASS");

@@ -413,6 +413,8 @@ class MainActivity : AppCompatActivity() {
     private var hubChipsRow: LinearLayout? = null
     private var hubTitleText: TextView? = null
     private var hubEmptyText: TextView? = null
+    private var hubSearchInput: EditText? = null
+    private var hubClearButton: Button? = null
     private var hubInboxNote: TextView? = null
     private var hubBulkSleepButton: Button? = null
     private var hubBulkWakeButton: Button? = null
@@ -499,9 +501,16 @@ class MainActivity : AppCompatActivity() {
     private val hairline
         get() = if (night) Color.argb(36, 255, 255, 255) else Color.argb(20, 0, 0, 0)
     private val fillControl get() = Color.argb(31, 120, 120, 128)
-    private val success get() = Color.parseColor("#34c759")
-    private val danger get() = Color.parseColor("#ff3b30")
-    private val warning get() = Color.parseColor("#ff9500")
+    // Text-safe variants: the bright Apple hues fail contrast
+    // as small text on the light canvas (warning 2.0:1, danger
+    // 3.3:1), so light mode uses darker shades; night keeps the
+    // bright ones (contrast > 5:1 on black).
+    private val success
+        get() = Color.parseColor(if (night) "#34c759" else "#1d7a4f")
+    private val danger
+        get() = Color.parseColor(if (night) "#ff3b30" else "#d70015")
+    private val warning
+        get() = Color.parseColor(if (night) "#ff9500" else "#b25000")
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -575,11 +584,13 @@ class MainActivity : AppCompatActivity() {
     // with no RoomPage: say so instead of silently dropping the pick.
     private var activeRoomPage: RoomPage? = null
     private val roomMediaLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
+        registerForActivityResult(
+            ActivityResultContracts.OpenMultipleDocuments()
+        ) { uris ->
+            if (uris.isNotEmpty()) {
                 val page = activeRoomPage
                 if (page != null) {
-                    page.onMediaPicked(uri)
+                    page.onMediaPicked(uris)
                 } else {
                     toastRoomPickLost()
                 }
@@ -600,6 +611,12 @@ class MainActivity : AppCompatActivity() {
     private val roomExportSaveLauncher =
         registerForActivityResult(
             ActivityResultContracts.CreateDocument("application/json")
+        ) { uri -> onRoomFileSaveResult(uri) }
+
+    // Room chat export .md save (SAF).
+    private val roomExportMdSaveLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("text/markdown")
         ) { uri -> onRoomFileSaveResult(uri) }
 
     // Room chat import picker (SAF): a previous export .json.
@@ -699,6 +716,18 @@ class MainActivity : AppCompatActivity() {
             .commit()
     }
 
+    /** Display name the picker actually used (user may rename). */
+    private fun safDisplayName(uri: Uri): String? = try {
+        contentResolver.query(
+            uri, arrayOf(OpenableColumns.DISPLAY_NAME),
+            null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     /** Write a chosen SAF save file; [done] gets (message, isError). */
     private fun writeRoomFileSave(
         uri: Uri,
@@ -706,6 +735,11 @@ class MainActivity : AppCompatActivity() {
         content: String,
         done: (String, Boolean) -> Unit
     ) {
+        // The picker lets the user rename: announce the name the
+        // file actually got, in the folder they chose — never the
+        // requested name if it changed.
+        val actualName = safDisplayName(uri)
+            ?.takeIf { it.isNotBlank() } ?: name
         Thread {
             var failure: String? = null
             try {
@@ -722,16 +756,16 @@ class MainActivity : AppCompatActivity() {
                 if (failText == null) {
                     done(
                         s(
-                            "✓ File $name tersimpan.",
-                            "✓ File $name saved."
+                            "✓ File $actualName tersimpan di folder yang kamu pilih.",
+                            "✓ File $actualName saved in the folder you chose."
                         ),
                         false
                     )
                 } else {
                     done(
                         s(
-                            "✗ File $name gagal disimpan ($failText). Coba lagi atau pakai Bagikan file.",
-                            "✗ File $name could not be saved ($failText). Try again or use Share file."
+                            "✗ File $actualName gagal disimpan di folder yang kamu pilih ($failText). Coba lagi atau pakai Bagikan file.",
+                            "✗ File $actualName could not be saved in the folder you chose ($failText). Try again or use Share file."
                         ),
                         true
                     )
@@ -795,11 +829,13 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(diagnosticsReport().toByteArray(Charsets.UTF_8))
                     } ?: throw IllegalStateException("openOutputStream null")
+                    val actual = safDisplayName(uri)
+                        ?: "musedeck-diagnostics.txt"
                     runOnUiThread {
                         toast(
                             s(
-                                "Laporan diagnostik tersimpan.",
-                                "Diagnostics report saved."
+                                "✓ $actual tersimpan di folder yang kamu pilih.",
+                                "✓ $actual saved in the folder you chose."
                             )
                         )
                     }
@@ -807,8 +843,8 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         toast(
                             s(
-                                "Gagal menyimpan laporan diagnostik.",
-                                "Could not save the diagnostics report."
+                                "✗ Laporan diagnostik gagal disimpan di folder yang kamu pilih. Coba folder lain.",
+                                "✗ The diagnostics report could not be saved in the folder you chose. Try another folder."
                             )
                         )
                     }
@@ -1391,6 +1427,15 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 ellipsize = null
+                // 6 tabs on a narrow phone at large font scale:
+                // shrink the label to fit instead of clipping
+                // "Settings"/"Setelan" mid-word.
+                androidx.core.widget.TextViewCompat
+                    .setAutoSizeTextTypeUniformWithConfiguration(
+                        this, 8, 11, 1,
+                        android.util.TypedValue
+                            .COMPLEX_UNIT_SP
+                    )
             }
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1466,6 +1511,15 @@ class MainActivity : AppCompatActivity() {
         for ((itemTab, item) in navItems) {
             val selected = itemTab == tab
             item.isSelected = selected
+            val tabName = navLabels[itemTab]?.text ?: ""
+            item.contentDescription = if (selected) {
+                s(
+                    "$tabName, tab terpilih",
+                    "$tabName, selected tab"
+                )
+            } else {
+                tabName
+            }
             item.background = roundedBg(
                 if (selected) {
                     Color.argb(31, 0, 113, 227)
@@ -1770,33 +1824,55 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(2), dp(2), dp(2), dp(2))
             contentDescription = desc
         }
+        fun blockedToast() = toast(
+            s(
+                "Halaman ditahan (fail-closed): VPN belum terbukti tersambung, jadi navigasi halaman belum bisa dipakai.",
+                "Page held (fail-closed): the VPN is not proven connected yet, so page navigation cannot be used yet."
+            )
+        )
         header.addView(navButton(
             "‹",
             s("Kembali ke halaman sebelumnya", "Back to the previous page")
         ) {
-            if (!vpnState.blocked) {
-                activeWebView()?.let { if (it.canGoBack()) it.goBack() }
+            val web = activeWebView()
+            when {
+                vpnState.blocked -> blockedToast()
+                web != null && web.canGoBack() -> web.goBack()
+                else -> toast(
+                    s(
+                        "Tidak ada halaman sebelumnya di akun ini.",
+                        "No previous page on this account."
+                    )
+                )
             }
         })
         header.addView(navButton(
             "›",
             s("Maju ke halaman berikutnya", "Forward to the next page")
         ) {
-            if (!vpnState.blocked) {
-                activeWebView()?.let {
-                    if (it.canGoForward()) it.goForward()
-                }
+            val web = activeWebView()
+            when {
+                vpnState.blocked -> blockedToast()
+                web != null && web.canGoForward() -> web.goForward()
+                else -> toast(
+                    s(
+                        "Tidak ada halaman berikutnya di akun ini.",
+                        "No next page on this account."
+                    )
+                )
             }
         })
         header.addView(navButton(
             "⟳", s("Muat ulang halaman", "Reload the page")
         ) {
-            if (!vpnState.blocked) activeWebView()?.reload()
+            if (vpnState.blocked) blockedToast()
+            else activeWebView()?.reload()
         })
         header.addView(navButton(
             "⌂", s("Ke beranda Muse", "Go to the Muse home page")
         ) {
-            if (!vpnState.blocked) activeWebView()?.loadUrl(HOME_URL)
+            if (vpnState.blocked) blockedToast()
+            else activeWebView()?.loadUrl(HOME_URL)
         })
         // Lonceng decision inbox: angka = akun yang menunggu
         // keputusanmu. Ketuk membuka Akun tersaring keputusan;
@@ -1821,7 +1897,9 @@ class MainActivity : AppCompatActivity() {
         bellBadge = label("", 11f, bold = true, color = Color.WHITE)
             .apply {
                 gravity = Gravity.CENTER
-                background = roundedBg(danger, 10)
+                background = roundedBg(
+                    Color.parseColor("#d70015"), 10
+                )
                 setPadding(dp(5), dp(1), dp(5), dp(1))
                 minWidth = dp(20)
                 visibility = View.GONE
@@ -1838,7 +1916,6 @@ class MainActivity : AppCompatActivity() {
         // Chip rute selalu kelihatan di atas halaman chat.
         routeChip = label("", 13f, bold = true).apply {
             isSingleLine = false
-            maxLines = 2
             ellipsize = null
             gravity = Gravity.CENTER
             minHeight = dp(44)
@@ -2025,16 +2102,34 @@ class MainActivity : AppCompatActivity() {
         content.addView(pageTitle(s("File", "Files")))
         content.addView(
             label(
-                downloadFolderLabel() + "\n" + s(
-                    "Foto/video ada di Galeri, file lain di " +
-                        "Downloads. Tekan lama foto/video di " +
-                        "halaman Muse untuk Simpan/Bagikan. Ketuk " +
-                        "file di bawah untuk Buka/Bagikan.",
-                    "Photos/videos are in the Gallery, other " +
-                        "files in Downloads. Long-press a " +
-                        "photo/video on the Muse page to " +
-                        "Save/Share. Tap a file below to Open/Share."
-                ),
+                downloadFolderLabel() + "\n" + if (
+                    store.downloadTreeUri != null
+                ) {
+                    s(
+                        "Semua unduhan masuk folder custom itu " +
+                            "(foto/video juga, bukan Galeri). " +
+                            "Tekan lama foto/video di halaman " +
+                            "Muse untuk Simpan/Bagikan. Ketuk " +
+                            "file di bawah untuk Buka/Bagikan.",
+                        "Every download goes to that custom " +
+                            "folder (photos/videos too, not the " +
+                            "Gallery). Long-press a photo/video " +
+                            "on the Muse page to Save/Share. " +
+                            "Tap a file below to Open/Share."
+                    )
+                } else {
+                    s(
+                        "Foto/video ada di Galeri, file lain di " +
+                            "Downloads. Tekan lama foto/video di " +
+                            "halaman Muse untuk Simpan/Bagikan. " +
+                            "Ketuk file di bawah untuk Buka/Bagikan.",
+                        "Photos/videos are in the Gallery, other " +
+                            "files in Downloads. Long-press a " +
+                            "photo/video on the Muse page to " +
+                            "Save/Share. Tap a file below to " +
+                            "Open/Share."
+                    )
+                },
                 14f, color = inkSecondary
             ).apply {
                 isSingleLine = false
@@ -2142,7 +2237,6 @@ class MainActivity : AppCompatActivity() {
             s("VPN mati", "VPN off"), 16f, bold = true
         ).apply {
             isSingleLine = false
-            maxLines = 3
             ellipsize = null
             setPadding(0, dp(4), 0, 0)
         }
@@ -2156,7 +2250,6 @@ class MainActivity : AppCompatActivity() {
         ipText = label("IP: —", 12f, color = inkSecondary).apply {
             typeface = Typeface.MONOSPACE
             isSingleLine = false
-            maxLines = 3
             ellipsize = null
             setPadding(0, dp(6), 0, 0)
         }
@@ -2379,14 +2472,20 @@ class MainActivity : AppCompatActivity() {
         val last = store.recentDownloads().firstOrNull()
         lastDownloadText?.text = if (last == null) {
             s(
-                "Belum ada unduhan. Ketuk untuk membuka File.",
-                "No downloads yet. Tap to open Files."
+                "Belum ada unduhan. Ketuk untuk membuka tab File.",
+                "No downloads yet. Tap to open the Files tab."
             )
         } else {
-            "⬇ ${last.fileName} · " + relativeTimeShort(
-                last.atMs, System.currentTimeMillis(), uiLang
-            )
+            "⬇ ${last.fileName}\n${last.location} · " +
+                relativeTimeShort(
+                    last.atMs, System.currentTimeMillis(), uiLang
+                ) + s(
+                    "\nKetuk untuk membuka tab File.",
+                    "\nTap to open the Files tab."
+                )
         }
+        lastDownloadText?.contentDescription =
+            lastDownloadText?.text
         updateManageProfilesLabel()
     }
 
@@ -2398,21 +2497,41 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(pageTitle(s("Setelan", "Settings")))
         val rows: List<Pair<String, () -> Unit>> = listOf(
-            s("Jalur internet / VPN", "Internet route / VPN") to {
-                showTab(DeckTab.PRIVACY)
+            s(
+                "Jalur internet / VPN (tab Privasi)",
+                "Internet route / VPN (Privacy tab)"
+            ) to { showTab(DeckTab.PRIVACY) },
+            s(
+                "Privasi halaman: timezone, bahasa, lokasi, mic/kamera",
+                "Page privacy: timezone, language, location, mic/camera"
+            ) to { privacyDialog() },
+            s(
+                "Tes kebocoran IP/timezone",
+                "IP/timezone leak test"
+            ) to { leakTestDialog() },
+            s(
+                "Bahasa tampilan (Indonesia/English)",
+                "Display language (Indonesian/English)"
+            ) to { languageDialog() },
+            s("Pembaruan aplikasi", "App updates") to {
+                updatesDialog()
             },
-            s("Privasi", "Privacy") to { privacyDialog() },
-            s("Tes kebocoran", "Leak test") to { leakTestDialog() },
-            s("Bahasa", "Language") to { languageDialog() },
-            s("Pembaruan", "Updates") to { updatesDialog() },
-            s("Diagnostik", "Diagnostics") to { diagnosticsDialog() },
-            s("Unduhan", "Downloads") to { showTab(DeckTab.FILES) },
-            s("Notifikasi", "Notifications") to {
-                notificationsDialog()
-            },
-            s("Room & broadcast", "Room & broadcast") to {
-                roomBroadcastDialog()
-            },
+            s(
+                "Diagnostik (laporan untuk dibagikan)",
+                "Diagnostics (report to share)"
+            ) to { diagnosticsDialog() },
+            s(
+                "Unduhan (tab File: daftar + folder tujuan)",
+                "Downloads (Files tab: list + destination folder)"
+            ) to { showTab(DeckTab.FILES) },
+            s(
+                "Notifikasi VPN, download, agent",
+                "VPN, download, and agent notifications"
+            ) to { notificationsDialog() },
+            s(
+                "Room & broadcast (chat room + kirim ke semua akun)",
+                "Room & broadcast (room chat + send to all accounts)"
+            ) to { roomBroadcastDialog() },
             s("Ulangi tour", "Replay the tour") to {
                 showTourReplay()
             }
@@ -2968,7 +3087,7 @@ class MainActivity : AppCompatActivity() {
         private fun saveRoomFile(
             fileName: String,
             content: String,
-            json: Boolean = false
+            format: String = "txt"
         ) {
             pendingFileSaveName = fileName
             pendingFileSaveContent = content
@@ -2978,10 +3097,10 @@ class MainActivity : AppCompatActivity() {
             // the same-process fallback if encryption failed.
             persistPendingRoomFileSave(fileName, content)
             try {
-                if (json) {
-                    roomExportSaveLauncher.launch(fileName)
-                } else {
-                    roomInviteSaveLauncher.launch(fileName)
+                when (format) {
+                    "json" -> roomExportSaveLauncher.launch(fileName)
+                    "md" -> roomExportMdSaveLauncher.launch(fileName)
+                    else -> roomInviteSaveLauncher.launch(fileName)
                 }
             } catch (e: Exception) {
                 pendingFileSaveContent = ""
@@ -3610,7 +3729,7 @@ class MainActivity : AppCompatActivity() {
             replyToFrom = ""
             replyToExcerpt = ""
             messagesSig = ""
-            pendingMedia = null
+            pendingMediaList.clear()
             mediaProgress = ""
             detailLoaded = false
             oldSchemaWarned = false
@@ -4605,6 +4724,7 @@ class MainActivity : AppCompatActivity() {
                     android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
                 minL = 3, maxL = 8
             )
+            messageField?.let { installRoomPaste(it) }
             content.addView(messageField)
             content.addView(
                 fullButton(
@@ -4614,94 +4734,144 @@ class MainActivity : AppCompatActivity() {
             content.addView(
                 fullButton(
                     s(
-                        "📎 Lampirkan file",
-                        "📎 Attach file"
+                        "📎 Lampirkan file (bisa pilih banyak)",
+                        "📎 Attach files (pick many at once)"
                     )
                 ) {
-                    roomMediaLauncher.launch(arrayOf("*/*"))
+                    try {
+                        roomMediaLauncher.launch(arrayOf("*/*"))
+                    } catch (e: Exception) {
+                        setStatus(
+                            s(
+                                "✗ Pemilih file tidak bisa dibuka di HP ini.",
+                                "✗ The file picker cannot be opened on this phone."
+                            ),
+                            error = true
+                        )
+                    }
                 }
+            )
+            content.addView(
+                fullButton(
+                    s(
+                        "📋 Tempel lampiran dari clipboard",
+                        "📋 Paste attachment from clipboard"
+                    )
+                ) { pasteAttachmentFromClipboard() }
             )
             content.addView(
                 wrapLabel(
                     s(
-                        "File apa pun maks 25 MB (gambar maks 8 MB). Hanya anggota room yang bisa melihatnya.",
-                        "Any file up to 25 MB (images up to 8 MB). Only room members can see it."
+                        "File apa pun maks 25 MB per file (gambar maks 8 MB). Pilih banyak sekaligus, atau salin gambar/file lalu tempel: tombol Tempel di atas, atau tempel langsung ke kotak pesan (keyboard yang mendukung). Hanya anggota room yang bisa melihatnya. Tempel lampiran ke halaman Muse (tab Chat) tergantung halaman itu sendiri; di room ini tempel selalu jalan lewat tombol di atas.",
+                        "Any file up to 25 MB each (images up to 8 MB). Pick many at once, or copy an image/file and paste it: the Paste button above, or paste straight into the message box (keyboards that support it). Only room members can see them. Pasting an attachment into the Muse page (Chat tab) depends on that page itself; in this room, paste always works via the button above."
                     )
                 )
             )
-            pendingMedia?.let { pending ->
+            if (pendingMediaList.isNotEmpty()) {
                 val box = cardBox()
                 box.addView(
                     wrapLabel(
-                        "${pending.name} · " +
-                            formatMediaBytes(pending.bytes.size.toLong()),
+                        s(
+                            "${pendingMediaList.size} lampiran siap dikirim:",
+                            "${pendingMediaList.size} attachment(s) ready to send:"
+                        ),
                         bold = true, color = ink
                     )
                 )
-                val pendingPlan = mediaRenderPlan(
-                    pending.kind, pending.mime, pending.name
-                )
-                if (pendingPlan == MediaRenderPlan.IMAGE) {
-                    val bounds = BitmapFactory.Options().apply {
-                        inJustDecodeBounds = true
-                    }
-                    BitmapFactory.decodeByteArray(
-                        pending.bytes, 0, pending.bytes.size, bounds
-                    )
-                    var sample = 1
-                    while (bounds.outWidth / sample > 512 ||
-                        bounds.outHeight / sample > 512
-                    ) {
-                        sample *= 2
-                    }
-                    val bitmap = BitmapFactory.decodeByteArray(
-                        pending.bytes, 0, pending.bytes.size,
-                        BitmapFactory.Options().apply {
-                            inSampleSize = sample
-                        }
-                    )
-                    if (bitmap != null) {
-                        box.addView(
-                            ImageView(this@MainActivity).apply {
-                                setImageBitmap(bitmap)
-                                adjustViewBounds = true
-                                maxHeight = dp(240)
-                                contentDescription = pending.name
-                                layoutParams = LinearLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.WRAP_CONTENT
-                                ).apply { topMargin = dp(6) }
-                            }
-                        )
-                    }
-                } else if (pendingPlan == MediaRenderPlan.VIDEO) {
-                    val video = VideoView(this@MainActivity).apply {
-                        layoutParams = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, dp(200)
-                        ).apply { topMargin = dp(6) }
-                        setVideoURI(pending.uri)
-                        val controller =
-                            MediaController(this@MainActivity)
-                        controller.setAnchorView(this)
-                        setMediaController(controller)
-                        seekTo(1)
-                    }
-                    box.addView(video)
-                } else {
+                for (pending in pendingMediaList.toList()) {
                     box.addView(
                         wrapLabel(
-                            s(
-                                "📄 File siap dikirim: ${pending.name}",
-                                "📄 File ready to send: ${pending.name}"
+                            "${pending.name} · " +
+                                formatMediaBytes(
+                                    pending.bytes.size.toLong()
+                                ),
+                            bold = true, color = ink
+                        )
+                    )
+                    val pendingPlan = mediaRenderPlan(
+                        pending.kind, pending.mime, pending.name
+                    )
+                    if (pendingPlan == MediaRenderPlan.IMAGE) {
+                        val bounds = BitmapFactory.Options().apply {
+                            inJustDecodeBounds = true
+                        }
+                        BitmapFactory.decodeByteArray(
+                            pending.bytes, 0, pending.bytes.size,
+                            bounds
+                        )
+                        var sample = 1
+                        while (bounds.outWidth / sample > 512 ||
+                            bounds.outHeight / sample > 512
+                        ) {
+                            sample *= 2
+                        }
+                        val bitmap = BitmapFactory.decodeByteArray(
+                            pending.bytes, 0, pending.bytes.size,
+                            BitmapFactory.Options().apply {
+                                inSampleSize = sample
+                            }
+                        )
+                        if (bitmap != null) {
+                            box.addView(
+                                ImageView(this@MainActivity).apply {
+                                    setImageBitmap(bitmap)
+                                    adjustViewBounds = true
+                                    maxHeight = dp(240)
+                                    contentDescription = pending.name
+                                    layoutParams =
+                                        LinearLayout.LayoutParams(
+                                            ViewGroup.LayoutParams
+                                                .MATCH_PARENT,
+                                            ViewGroup.LayoutParams
+                                                .WRAP_CONTENT
+                                        ).apply { topMargin = dp(6) }
+                                }
+                            )
+                        }
+                    } else if (pendingPlan == MediaRenderPlan.VIDEO) {
+                        val video = VideoView(this@MainActivity).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                dp(200)
+                            ).apply { topMargin = dp(6) }
+                            setVideoURI(pending.uri)
+                            val controller =
+                                MediaController(this@MainActivity)
+                            controller.setAnchorView(this)
+                            setMediaController(controller)
+                            seekTo(1)
+                        }
+                        box.addView(video)
+                    } else {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "📄 File siap dikirim: ${pending.name}",
+                                    "📄 File ready to send: ${pending.name}"
+                                )
                             )
                         )
+                    }
+                    box.addView(
+                        fullButton(
+                            s(
+                                "Hapus lampiran ${pending.name}",
+                                "Remove attachment ${pending.name}"
+                            )
+                        ) {
+                            pendingMediaList.remove(pending)
+                            if (pendingMediaList.isEmpty()) {
+                                mediaProgress = ""
+                            }
+                            render()
+                        }
                     )
                 }
                 box.addView(
                     wrapLabel(
                         s(
-                            "Caption (boleh kosong): tulis di kotak pesan di atas, lalu ketuk Kirim media.",
-                            "Caption (optional): write it in the message box above, then tap Send media."
+                            "Caption (boleh kosong): tulis di kotak pesan di atas; caption menempel di lampiran pertama. Tiap lampiran terkirim sebagai pesan sendiri.",
+                            "Caption (optional): write it in the message box above; it rides on the first attachment. Each attachment is sent as its own message."
                         )
                     )
                 )
@@ -4709,19 +4879,27 @@ class MainActivity : AppCompatActivity() {
                 box.addView(mediaProgressView)
                 box.addView(
                     fullButton(
-                        s("Kirim media ke room", "Send media to room"),
+                        s(
+                            "Kirim ${pendingMediaList.size} lampiran ke room",
+                            "Send ${pendingMediaList.size} attachment(s) to room"
+                        ),
                         primary = true
                     ) { sendMedia(room) }
                 )
-                box.addView(
-                    fullButton(
-                        s("Hapus lampiran", "Remove attachment")
-                    ) {
-                        pendingMedia = null
-                        mediaProgress = ""
-                        render()
-                    }
-                )
+                if (pendingMediaList.size > 1) {
+                    box.addView(
+                        fullButton(
+                            s(
+                                "Hapus semua lampiran (${pendingMediaList.size})",
+                                "Remove all attachments (${pendingMediaList.size})"
+                            )
+                        ) {
+                            pendingMediaList.clear()
+                            mediaProgress = ""
+                            render()
+                        }
+                    )
+                }
                 content.addView(box)
             }
             content.addView(
@@ -4889,38 +5067,57 @@ class MainActivity : AppCompatActivity() {
             // --- chat export / import ---
             content.addView(
                 sectionTitle(
-                    s("Ekspor / impor chat", "Export / import chat")
+                    s(
+                        "Ekspor / impor chat ROOM ini",
+                        "Export / import THIS ROOM's chat"
+                    )
                 )
             )
             content.addView(
                 wrapLabel(
                     s(
-                        "Ekspor menyimpan semua pesan room ini ke file .json (tanpa token/kunci, aman dibagikan sebagai transkrip). Impor mengirim ulang pesan dari file ekspor ke room ini sebagai kamu.",
-                        "Export saves every message in this room to a .json file (no tokens/keys, safe to share as a transcript). Import re-posts messages from an export file into this room as you."
+                        "Ekspor menyimpan semua pesan ROOM \"${room.displayTitle()}\" ini ke file (tanpa token/kunci, aman dibagikan sebagai transkrip; lampiran hanya disebut namanya, isinya tidak ikut). .json = lengkap untuk diimpor lagi (HP/desktop), .md = transkrip yang enak dibaca dan juga bisa diimpor. Impor mengirim ulang pesan dari file ekspor KE ROOM INI sebagai kamu (${room.myName}).",
+                        "Export saves every message in THIS ROOM \"${room.displayTitle()}\" to a file (no tokens/keys, safe to share as a transcript; attachments are named only, their contents are not included). .json = complete, for importing again (phone/desktop); .md = a readable transcript that also imports. Import re-posts messages from an export file INTO THIS ROOM as you (${room.myName})."
                     )
                 )
             )
             content.addView(
                 fullButton(
                     s(
-                        "Ekspor chat (.json) — simpan file",
-                        "Export chat (.json) — save file"
+                        "⬇ Ekspor chat ROOM ini (.json) — simpan file",
+                        "⬇ Export THIS ROOM's chat (.json) — save file"
                     )
-                ) { exportChat(room, share = false) }
+                ) { exportChat(room, share = false, markdown = false) }
             )
             content.addView(
                 fullButton(
                     s(
-                        "Ekspor chat (.json) — bagikan file",
-                        "Export chat (.json) — share file"
+                        "⬇ Ekspor chat ROOM ini (.json) — bagikan file",
+                        "⬇ Export THIS ROOM's chat (.json) — share file"
                     )
-                ) { exportChat(room, share = true) }
+                ) { exportChat(room, share = true, markdown = false) }
             )
             content.addView(
                 fullButton(
                     s(
-                        "Impor chat dari file ekspor (.json)",
-                        "Import chat from an export file (.json)"
+                        "⬇ Ekspor chat ROOM ini (.md) — simpan file",
+                        "⬇ Export THIS ROOM's chat (.md) — save file"
+                    )
+                ) { exportChat(room, share = false, markdown = true) }
+            )
+            content.addView(
+                fullButton(
+                    s(
+                        "⬇ Ekspor chat ROOM ini (.md) — bagikan file",
+                        "⬇ Export THIS ROOM's chat (.md) — share file"
+                    )
+                ) { exportChat(room, share = true, markdown = true) }
+            )
+            content.addView(
+                fullButton(
+                    s(
+                        "⬆ Impor chat ROOM dari file ekspor (.json/.md) ke room ini",
+                        "⬆ Import ROOM chat from an export file (.json/.md) into this room"
                     )
                 ) {
                     if (room.closed || room.myRole == "observer") {
@@ -4943,8 +5140,8 @@ class MainActivity : AppCompatActivity() {
                     try {
                         roomImportLauncher.launch(
                             arrayOf(
-                                "application/json", "text/plain",
-                                "*/*"
+                                "application/json", "text/markdown",
+                                "text/plain", "*/*"
                             )
                         )
                     } catch (e: Exception) {
@@ -5944,108 +6141,320 @@ class MainActivity : AppCompatActivity() {
         // size, sha256, and magic bytes at finish, and enforces
         // relay/closed/observer there like a text post.
 
-        private var pendingMedia: PendingMedia? = null
+        private val pendingMediaList =
+            mutableListOf<PendingMedia>()
         private var mediaProgress: String = ""
         private var mediaProgressView: TextView? = null
         private var messagesSig: String = ""
         private val mediaDownloading = mutableSetOf<String>()
 
-        /** SAF picker result, routed from the activity launcher. */
-        fun onMediaPicked(uri: Uri) {
+        /**
+         * Rich-content paste into the composer (keyboard image
+         * insert, drag-drop, long-press paste where the keyboard
+         * offers it): file URIs become attachments, any text part
+         * is handed back for normal insertion. The clipboard
+         * button below is the always-available path.
+         */
+        private fun installRoomPaste(field: EditText) {
+            ViewCompat.setOnReceiveContentListener(
+                field,
+                arrayOf(
+                    "image/*", "video/*", "audio/*",
+                    "application/*"
+                )
+            ) { _, payload ->
+                val parts = payload.partition { it.uri != null }
+                val uriPart = parts.first
+                val rest = parts.second
+                val uris = mutableListOf<Uri>()
+                if (uriPart != null) {
+                    for (i in 0 until uriPart.clip.itemCount) {
+                        uriPart.clip.getItemAt(i).uri
+                            ?.let { uris.add(it) }
+                    }
+                }
+                if (uris.isNotEmpty()) onMediaPicked(uris)
+                rest
+            }
+        }
+
+        /**
+         * Paste button: reads file/image URIs from the clipboard.
+         * Android clipboards often hold only text (or an image
+         * with no readable URI from another app) — say so plainly
+         * instead of pretending the paste worked.
+         */
+        private fun pasteAttachmentFromClipboard() {
+            val clipboard = getSystemService(CLIPBOARD_SERVICE)
+                as? ClipboardManager
+            val clip = clipboard?.primaryClip
+            val uris = mutableListOf<Uri>()
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            }
+            if (uris.isEmpty()) {
+                val message = s(
+                    "Clipboard tidak berisi file/gambar yang bisa ditempel. Salin gambar/file dulu (mis. dari Galeri: Bagikan → Salin, atau tekan lama gambar → Salin), lalu ketuk Tempel lagi. Teks biasa ditempel langsung ke kotak pesan.",
+                    "The clipboard holds no file/image that can be pasted. Copy an image/file first (e.g. in the Gallery: Share → Copy, or long-press an image → Copy), then tap Paste again. Plain text pastes straight into the message box."
+                )
+                setStatus(message, error = true)
+                toast(message)
+                return
+            }
+            onMediaPicked(uris)
+        }
+
+        /** Read + validate one picked/pasted file. */
+        private fun readPendingMedia(
+            uri: Uri
+        ): Pair<PendingMedia?, String?> {
+            var name = ""
+            try {
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null, null, null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        name = cursor.getString(0).orEmpty()
+                    }
+                }
+                val mime = contentResolver.getType(uri)
+                val out = java.io.ByteArrayOutputStream()
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException(
+                        "openInputStream null"
+                    )
+                input.use { stream ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        if (out.size() > 25 * 1024 * 1024) break
+                    }
+                }
+                val bytes = out.toByteArray()
+                if (name.isBlank()) {
+                    val ext = mimeToExt(mime)
+                    name = if (ext != null) {
+                        "lampiran.$ext"
+                    } else {
+                        "lampiran"
+                    }
+                }
+                val verdict = validateMediaSelection(
+                    name, mime, bytes.size.toLong()
+                )
+                val failure = when (verdict.verdict) {
+                    MediaVerdict.BAD_TYPE -> s(
+                        "✗ $name: jenis file itu tidak didukung atau file kosong.",
+                        "✗ $name: that file type is not supported, or the file is empty."
+                    )
+                    MediaVerdict.TOO_BIG_IMAGE -> s(
+                        "✗ $name: gambar lebih dari 8 MB, pilih yang lebih kecil.",
+                        "✗ $name: image over 8 MB, pick a smaller one."
+                    )
+                    MediaVerdict.TOO_BIG_VIDEO -> s(
+                        "✗ $name: file lebih dari 25 MB, pilih yang lebih kecil.",
+                        "✗ $name: file over 25 MB, pick a smaller one."
+                    )
+                    MediaVerdict.OK -> null
+                }
+                if (failure != null) return null to failure
+                return PendingMedia(
+                    uri, name, verdict.kind, verdict.mime, bytes
+                ) to null
+            } catch (e: Exception) {
+                val shown = name.ifBlank {
+                    s("file tempelan", "pasted file")
+                }
+                return null to s(
+                    "✗ $shown tidak bisa dibaca (${e.message ?: "gagal"}). Coba pilih/tempel ulang.",
+                    "✗ $shown could not be read (${e.message ?: "failed"}). Pick/paste it again."
+                )
+            }
+        }
+
+        /**
+         * Picker/paste result (bulk): every file is read and
+         * validated; good ones are appended to the attachment
+         * list, bad ones are named with their reason — a bulk
+         * pick never silently drops a file.
+         */
+        fun onMediaPicked(uris: List<Uri>) {
             val room = currentRoom() ?: return
             setStatus(
-                s("Membaca file…", "Reading the file…")
+                s(
+                    "Membaca ${uris.size} file…",
+                    "Reading ${uris.size} file(s)…"
+                )
             )
             Thread {
-                var failure: String? = null
-                var picked: PendingMedia? = null
-                try {
-                    var name = ""
-                    contentResolver.query(
-                        uri,
-                        arrayOf(OpenableColumns.DISPLAY_NAME),
-                        null, null, null
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            name = cursor.getString(0).orEmpty()
-                        }
-                    }
-                    val mime = contentResolver.getType(uri)
-                    val out = java.io.ByteArrayOutputStream()
-                    val input = contentResolver.openInputStream(uri)
-                        ?: throw IllegalStateException("openInputStream null")
-                    input.use { stream ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = stream.read(buffer)
-                            if (read < 0) break
-                            out.write(buffer, 0, read)
-                            if (out.size() > 25 * 1024 * 1024) break
-                        }
-                    }
-                    val bytes = out.toByteArray()
-                    if (name.isBlank()) {
-                        name = when (mime) {
-                            "image/png" -> "media.png"
-                            "image/jpeg" -> "media.jpg"
-                            "image/webp" -> "media.webp"
-                            "image/gif" -> "media.gif"
-                            "video/mp4" -> "media.mp4"
-                            "video/webm" -> "media.webm"
-                            "video/quicktime" -> "media.mov"
-                            else -> "media"
-                        }
-                    }
-                    val verdict = validateMediaSelection(
-                        name, mime, bytes.size.toLong()
-                    )
-                    failure = when (verdict.verdict) {
-                        MediaVerdict.BAD_TYPE -> s(
-                            "✗ Jenis file itu tidak didukung. Pakai gambar (png/jpg/webp/gif) atau video (mp4/webm/mov).",
-                            "✗ That file type is not supported. Use an image (png/jpg/webp/gif) or video (mp4/webm/mov)."
-                        )
-                        MediaVerdict.TOO_BIG_IMAGE -> s(
-                            "✗ Gambar itu lebih dari 8 MB. Pilih gambar yang lebih kecil.",
-                            "✗ That image is over 8 MB. Pick a smaller image."
-                        )
-                        MediaVerdict.TOO_BIG_VIDEO -> s(
-                            "✗ Video itu lebih dari 25 MB. Pilih video yang lebih pendek/kecil.",
-                            "✗ That video is over 25 MB. Pick a shorter/smaller video."
-                        )
-                        MediaVerdict.OK -> null
-                    }
-                    if (failure == null) {
-                        picked = PendingMedia(
-                            uri, name, verdict.kind, verdict.mime, bytes
-                        )
-                    }
-                } catch (e: Exception) {
-                    failure = s(
-                        "✗ File tidak bisa dibaca (${e.message ?: "gagal"}). Coba pilih file lain.",
-                        "✗ The file could not be read (${e.message ?: "failed"}). Try another file."
-                    )
+                val picked = mutableListOf<PendingMedia>()
+                val failures = mutableListOf<String>()
+                // Bulk guard: attachments live in memory until
+                // sent, so cap count + total bytes and name
+                // every refusal instead of OOM-crashing.
+                var totalBytes = pendingMediaList.sumOf {
+                    it.bytes.size.toLong()
                 }
-                val failText = failure
-                val pickedMedia = picked
+                for (uri in uris) {
+                    if (pendingMediaList.size + picked.size >= 10) {
+                        failures.add(
+                            s(
+                                "✗ Batas 10 lampiran sekali kirim tercapai; file sisanya tidak ditambah. Kirim dulu, lalu lampirkan lagi.",
+                                "✗ The 10-attachment limit per send was reached; the remaining files were not added. Send first, then attach again."
+                            )
+                        )
+                        break
+                    }
+                    val (media, failure) = readPendingMedia(uri)
+                    if (media != null) {
+                        if (totalBytes + media.bytes.size >
+                            75L * 1024 * 1024
+                        ) {
+                            failures.add(
+                                s(
+                                    "✗ ${media.name}: total lampiran akan lebih dari 75 MB; kirim yang sudah terlampir dulu.",
+                                    "✗ ${media.name}: attachments would total over 75 MB; send the attached ones first."
+                                )
+                            )
+                        } else {
+                            totalBytes += media.bytes.size
+                            picked.add(media)
+                        }
+                    }
+                    if (failure != null) failures.add(failure)
+                }
                 runOnUiThread {
                     if (openSlug != room.slug || overlay == null) {
                         return@runOnUiThread
                     }
-                    if (failText != null) {
-                        setStatus(failText, error = true)
-                    } else if (pickedMedia != null) {
-                        pendingMedia = pickedMedia
-                        mediaProgress = ""
-                        setStatus(
+                    pendingMediaList.addAll(picked)
+                    val parts = mutableListOf<String>()
+                    if (picked.isNotEmpty()) {
+                        parts.add(
                             s(
-                                "✓ ${pickedMedia.name} (${formatMediaBytes(pickedMedia.bytes.size.toLong())}) siap. Tulis caption di kotak pesan (boleh kosong), lalu ketuk Kirim media.",
-                                "✓ ${pickedMedia.name} (${formatMediaBytes(pickedMedia.bytes.size.toLong())}) is ready. Write a caption in the message box (optional), then tap Send media."
+                                "✓ ${picked.size} lampiran siap: " +
+                                    picked.joinToString(", ") {
+                                        "${it.name} (${formatMediaBytes(it.bytes.size.toLong())})"
+                                    } + ". Tulis caption di kotak " +
+                                    "pesan (boleh kosong), lalu " +
+                                    "ketuk Kirim lampiran.",
+                                "✓ ${picked.size} attachment(s) " +
+                                    "ready: " +
+                                    picked.joinToString(", ") {
+                                        "${it.name} (${formatMediaBytes(it.bytes.size.toLong())})"
+                                    } + ". Write a caption in the " +
+                                    "message box (optional), then " +
+                                    "tap Send attachments."
                             )
                         )
-                        render()
                     }
+                    parts.addAll(failures)
+                    setStatus(
+                        parts.joinToString("\n"),
+                        error = failures.isNotEmpty()
+                    )
+                    if (picked.isNotEmpty()) render()
                 }
             }.start()
+        }
+
+        /** Upload one attachment; returns failure text or null. */
+        private fun uploadPendingMedia(
+            room: SavedRoom,
+            pending: PendingMedia,
+            caption: String,
+            index: Int,
+            total: Int
+        ): String? {
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            fun progress(percent: Int) {
+                val text = s(
+                    "Mengunggah ${index + 1}/$total: " +
+                        "${pending.name}… $percent%",
+                    "Uploading ${index + 1}/$total: " +
+                        "${pending.name}… $percent%"
+                )
+                runOnUiThread {
+                    mediaProgress = text
+                    mediaProgressView?.text = text
+                    setStatus(text)
+                }
+            }
+            progress(0)
+            return try {
+                val beginBody = authBody(room)
+                    .put("p_kind", pending.kind)
+                    .put("p_mime", pending.mime)
+                    .put("p_file_name", pending.name)
+                    .put("p_size", pending.bytes.size)
+                    .put("p_sha256", sha256Hex(pending.bytes))
+                    .put("p_caption", caption)
+                    .put("p_client_id", pending.clientId)
+                    .toString()
+                val (beginCode, beginRaw) = postRpcRaw(
+                    base, anon, "roomchat_media_begin", beginBody
+                )
+                if (beginCode !in 200..299) {
+                    return rpcErrorMessage(beginCode, beginRaw)
+                }
+                val begin = JSONObject(beginRaw)
+                if (!begin.optBoolean("duplicate", false)) {
+                    val uploadId = begin.optString("upload_id")
+                    val chunks = (pending.bytes.size +
+                        MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES
+                    var seq = begin.optInt("next_seq", 0)
+                    while (seq < chunks) {
+                        val from = seq * MEDIA_CHUNK_BYTES
+                        val to = minOf(
+                            pending.bytes.size,
+                            from + MEDIA_CHUNK_BYTES
+                        )
+                        val chunkBody = authBody(room)
+                            .put("p_upload_id", uploadId)
+                            .put("p_seq", seq)
+                            .put(
+                                "p_data_b64",
+                                Base64.encodeToString(
+                                    pending.bytes.copyOfRange(from, to),
+                                    Base64.NO_WRAP
+                                )
+                            )
+                            .toString()
+                        val (code, raw) = postRpcRaw(
+                            base, anon,
+                            "roomchat_media_chunk", chunkBody
+                        )
+                        if (code !in 200..299) {
+                            return rpcErrorMessage(code, raw)
+                        }
+                        seq += 1
+                        progress(seq * 100 / chunks)
+                    }
+                    val finishBody = authBody(room)
+                        .put("p_upload_id", uploadId)
+                        .toString()
+                    val (code, raw) = postRpcRaw(
+                        base, anon,
+                        "roomchat_media_finish", finishBody
+                    )
+                    if (code !in 200..299) {
+                        return rpcErrorMessage(code, raw)
+                    }
+                }
+                null
+            } catch (e: Exception) {
+                s(
+                    "✗ ${pending.name}: tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}). Lampiran tetap terlampir; coba Kirim lagi (unggahan dilanjutkan, tidak diulang dari nol).",
+                    "✗ ${pending.name}: could not reach Supabase (${e.message ?: "network failed"}). The attachment stays attached; tap Send again (the upload resumes, it does not restart)."
+                )
+            }
         }
 
         private fun sendMedia(room: SavedRoom) {
@@ -6054,18 +6463,17 @@ class MainActivity : AppCompatActivity() {
                 setStatus(
                     s(
                         "Balasan berkutipan belum bisa membawa file. Batalkan balasan atau hapus lampirannya, lalu kirim.",
-                        "A quoted reply cannot carry a file yet. Cancel the reply or remove the attachment, then send."
+                        "A quoted reply cannot carry a file yet. Cancel the reply or remove the attachments, then send."
                     ),
                     error = true
                 )
                 return
             }
-            val pending = pendingMedia
-            if (pending == null) {
+            if (pendingMediaList.isEmpty()) {
                 setStatus(
                     s(
-                        "Pilih file dulu lewat tombol Lampirkan.",
-                        "Pick a file first with the Attach button."
+                        "Pilih file dulu lewat tombol Lampirkan, atau tempel dari clipboard.",
+                        "Pick files first with the Attach button, or paste from the clipboard."
                     ),
                     error = true
                 )
@@ -6107,117 +6515,57 @@ class MainActivity : AppCompatActivity() {
             }
             if (!beginBusy()) return
             val caption = room.draft.trim()
-            mediaProgress = s(
-                "Mengunggah ${pending.name}… 0%",
-                "Uploading ${pending.name}… 0%"
-            )
-            mediaProgressView?.text = mediaProgress
-            setStatus(mediaProgress)
+            val queue = pendingMediaList.toList()
             Thread {
-                var failure: String? = null
-                try {
-                    val beginBody = authBody(room)
-                        .put("p_kind", pending.kind)
-                        .put("p_mime", pending.mime)
-                        .put("p_file_name", pending.name)
-                        .put("p_size", pending.bytes.size)
-                        .put("p_sha256", sha256Hex(pending.bytes))
-                        .put("p_caption", caption)
-                        .put("p_client_id", pending.clientId)
-                        .toString()
-                    val (beginCode, beginRaw) = postRpcRaw(
-                        base, anon, "roomchat_media_begin", beginBody
+                val sent = mutableListOf<PendingMedia>()
+                val failures = mutableListOf<String>()
+                for ((index, pending) in queue.withIndex()) {
+                    val failure = uploadPendingMedia(
+                        room, pending,
+                        if (index == 0) caption else "",
+                        index, queue.size
                     )
-                    if (beginCode !in 200..299) {
-                        failure = rpcErrorMessage(beginCode, beginRaw)
+                    if (failure == null) {
+                        sent.add(pending)
                     } else {
-                        val begin = JSONObject(beginRaw)
-                        if (!begin.optBoolean("duplicate", false)) {
-                            val uploadId = begin.optString("upload_id")
-                            val chunks = (pending.bytes.size +
-                                MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES
-                            var seq = begin.optInt("next_seq", 0)
-                            while (seq < chunks && failure == null) {
-                                val from = seq * MEDIA_CHUNK_BYTES
-                                val to = minOf(
-                                    pending.bytes.size,
-                                    from + MEDIA_CHUNK_BYTES
-                                )
-                                val chunkBody = authBody(room)
-                                    .put("p_upload_id", uploadId)
-                                    .put("p_seq", seq)
-                                    .put(
-                                        "p_data_b64",
-                                        Base64.encodeToString(
-                                            pending.bytes.copyOfRange(from, to),
-                                            Base64.NO_WRAP
-                                        )
-                                    )
-                                    .toString()
-                                val (code, raw) = postRpcRaw(
-                                    base, anon,
-                                    "roomchat_media_chunk", chunkBody
-                                )
-                                if (code !in 200..299) {
-                                    failure = rpcErrorMessage(code, raw)
-                                } else {
-                                    seq += 1
-                                    val percent = seq * 100 / chunks
-                                    runOnUiThread {
-                                        mediaProgress = s(
-                                            "Mengunggah ${pending.name}… $percent%",
-                                            "Uploading ${pending.name}… $percent%"
-                                        )
-                                        mediaProgressView?.text =
-                                            mediaProgress
-                                        setStatus(mediaProgress)
-                                    }
-                                }
-                            }
-                            if (failure == null) {
-                                val finishBody = authBody(room)
-                                    .put("p_upload_id", uploadId)
-                                    .toString()
-                                val (code, raw) = postRpcRaw(
-                                    base, anon,
-                                    "roomchat_media_finish", finishBody
-                                )
-                                if (code !in 200..299) {
-                                    failure = rpcErrorMessage(code, raw)
-                                }
-                            }
-                        }
+                        failures.add(
+                            "✗ ${pending.name}: $failure"
+                        )
                     }
-                } catch (e: Exception) {
-                    failure = s(
-                        "✗ Tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}). Media tetap terlampir; coba Kirim media lagi (unggahan dilanjutkan, tidak diulang dari nol).",
-                        "✗ Could not reach Supabase (${e.message ?: "network failed"}). The media stays attached; tap Send media again (the upload resumes, it does not restart)."
-                    )
                 }
-                val failText = failure
                 runOnUiThread {
                     endBusy()
-                    if (failText != null) {
-                        // Keep the attachment: same client_id resumes
-                        // or dedupes on the server.
-                        mediaProgress = failText
-                        mediaProgressView?.text = failText
-                        setStatus(failText, error = true)
-                    } else {
-                        pendingMedia = null
-                        mediaProgress = ""
+                    // Sent files leave the list; failed ones stay
+                    // attached for a retry (same client_id resumes
+                    // or dedupes on the server).
+                    pendingMediaList.removeAll(sent.toSet())
+                    val captionSent = sent.contains(queue.first())
+                    if (captionSent) {
                         room.draft = ""
                         messageField?.setText("")
                         persistAll()
-                        setStatus(
+                    }
+                    if (failures.isEmpty()) {
+                        mediaProgress = ""
+                        announce(
                             s(
-                                "✓ Media terkirim ke room.",
-                                "✓ Media sent to the room."
+                                "✓ ${sent.size} lampiran terkirim ke room: " +
+                                    sent.joinToString(", ") { it.name },
+                                "✓ ${sent.size} attachment(s) sent to the room: " +
+                                    sent.joinToString(", ") { it.name }
                             )
                         )
-                        render()
-                        refreshDetail(room, silent = true, initial = false)
+                    } else {
+                        val summary = s(
+                            "${sent.size} dari ${queue.size} lampiran terkirim. Yang gagal tetap terlampir di bawah, coba Kirim lagi:",
+                            "${sent.size} of ${queue.size} attachment(s) sent. The failed ones stay attached below; tap Send again:"
+                        )
+                        mediaProgress =
+                            summary + "\n" + failures.joinToString("\n")
+                        announce(mediaProgress, error = true)
                     }
+                    render()
+                    refreshDetail(room, silent = true, initial = false)
                 }
             }.start()
         }
@@ -6383,6 +6731,36 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             )
+            // Preview cache is not a download: offer a real save
+            // to the download folder, named, with the same
+            // success/failure announcement as page downloads.
+            container.addView(
+                fullButton(
+                    s(
+                        "Simpan ${meta.name} ke " +
+                            intendedDownloadLocation(
+                                effectiveMediaMime(meta.mime, meta.name)
+                            ),
+                        "Save ${meta.name} to " +
+                            intendedDownloadLocation(
+                                effectiveMediaMime(meta.mime, meta.name)
+                            )
+                    )
+                ) {
+                    val mime = effectiveMediaMime(meta.mime, meta.name)
+                    toastDownloadStarted(meta.name, mime)
+                    io.execute {
+                        try {
+                            val saved = saveDownloadStream(
+                                meta.name, mime
+                            ) { file.inputStream() }
+                            onDownloadSaved(saved)
+                        } catch (e: Exception) {
+                            onDownloadFailed(e, meta.name, mime)
+                        }
+                    }
+                }
+            )
         }
 
         private fun downloadAndShowMedia(
@@ -6450,15 +6828,15 @@ class MainActivity : AppCompatActivity() {
                         ) {
                             part.delete()
                             failure = s(
-                                "✗ Media gagal diverifikasi (ukuran/sha256 tidak cocok), tidak ditampilkan.",
-                                "✗ The media failed verification (size/sha256 mismatch) and was not shown."
+                                "✗ ${meta.name} gagal diverifikasi (ukuran/sha256 tidak cocok), tidak ditampilkan dan tidak tersimpan.",
+                                "✗ ${meta.name} failed verification (size/sha256 mismatch); it was not shown or saved."
                             )
                         } else {
                             if (target.exists()) target.delete()
                             if (!part.renameTo(target)) {
                                 failure = s(
-                                    "✗ Media gagal disimpan ke cache.",
-                                    "✗ The media could not be saved to cache."
+                                    "✗ ${meta.name} gagal disimpan ke cache aplikasi.",
+                                    "✗ ${meta.name} could not be saved to the app cache."
                                 )
                             }
                         }
@@ -6467,8 +6845,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 } catch (e: Exception) {
                     failure = s(
-                        "✗ Media gagal dimuat (${e.message ?: "jaringan gagal"}).",
-                        "✗ The media could not be loaded (${e.message ?: "network failed"})."
+                        "✗ ${meta.name} gagal dimuat (${e.message ?: "jaringan gagal"}), tidak tersimpan.",
+                        "✗ ${meta.name} could not be loaded (${e.message ?: "network failed"}) and was not saved."
                     )
                 }
                 val failText = failure
@@ -6956,11 +7334,13 @@ class MainActivity : AppCompatActivity() {
 
         // ---------------- chat export / import ----------------
 
-        private fun exportFileName(room: SavedRoom): String {
+        private fun exportFileName(
+            room: SavedRoom, markdown: Boolean
+        ): String {
             val safe = room.slug.replace(
                 Regex("[^A-Za-z0-9_.-]"), "-"
             ).trim('-', '.').ifEmpty { "room" }
-            return "roomchat-$safe.json"
+            return "roomchat-$safe." + if (markdown) "md" else "json"
         }
 
         /**
@@ -6970,7 +7350,9 @@ class MainActivity : AppCompatActivity() {
          * sheet. No tokens/keys are in the file (see
          * buildRoomExportJson).
          */
-        private fun exportChat(room: SavedRoom, share: Boolean) {
+        private fun exportChat(
+            room: SavedRoom, share: Boolean, markdown: Boolean
+        ) {
             val base = effectiveUrl(room)
             val anon = effectiveAnon(room)
             if (base.isEmpty() || anon.isEmpty() ||
@@ -6988,8 +7370,8 @@ class MainActivity : AppCompatActivity() {
             if (!beginBusy()) return
             setStatus(
                 s(
-                    "Mengambil semua pesan untuk diekspor…",
-                    "Fetching all messages to export…"
+                    "Mengambil semua pesan ROOM ini untuk diekspor…",
+                    "Fetching all messages in THIS ROOM to export…"
                 )
             )
             val membersSnapshot = members
@@ -6999,7 +7381,7 @@ class MainActivity : AppCompatActivity() {
                 val all = mutableListOf<JSONObject>()
                 try {
                     var cursor = 0L
-                    while (all.size < ROOM_EXPORT_MAX_MESSAGES) {
+                    while (all.size <= ROOM_EXPORT_MAX_MESSAGES) {
                         val body = authBody(room)
                             .put("p_after_id", cursor)
                             .put("p_limit", 200)
@@ -7039,35 +7421,53 @@ class MainActivity : AppCompatActivity() {
                         announce(failText, error = true)
                         return@runOnUiThread
                     }
-                    if (all.isEmpty()) {
-                        announce(
-                            s(
-                                "Belum ada pesan di room ini, jadi tidak ada yang diekspor.",
-                                "There are no messages in this room yet, so there is nothing to export."
-                            )
-                        )
-                        return@runOnUiThread
-                    }
+                    // An empty room exports as a valid empty
+                    // file (desktop does the same); the count in
+                    // the status says 0 plainly.
                     val exportedAt = java.time.Instant.now()
                         .toString()
-                    val json = buildRoomExportJson(
-                        room.slug, room.title, room.mode,
-                        exportedAt, membersSnapshot,
-                        tasksSnapshot, all
+                    val content = if (markdown) {
+                        buildRoomExportMarkdown(
+                            room.title, exportedAt, all
+                        )
+                    } else {
+                        buildRoomExportJson(
+                            room.slug, room.title, room.mode,
+                            exportedAt, membersSnapshot,
+                            tasksSnapshot, all
+                        )
+                    }
+                    val fileName = exportFileName(room, markdown)
+                    val capped = all.size > ROOM_EXPORT_MAX_MESSAGES
+                    val shownCount = minOf(
+                        all.size, ROOM_EXPORT_MAX_MESSAGES
                     )
-                    val fileName = exportFileName(room)
                     setStatus(
                         s(
-                            "✓ ${all.size} pesan siap diekspor ke $fileName (tanpa token/kunci).",
-                            "✓ ${all.size} messages ready to export to $fileName (no tokens/keys)."
+                            "✓ $shownCount pesan ROOM ini siap diekspor ke $fileName (tanpa token/kunci)" +
+                                if (capped) {
+                                    " — batas $ROOM_EXPORT_MAX_MESSAGES pesan tercapai, pesan sesudahnya tidak ikut."
+                                } else ".",
+                            "✓ $shownCount message(s) from THIS ROOM ready to export to $fileName (no tokens/keys)" +
+                                if (capped) {
+                                    " — the $ROOM_EXPORT_MAX_MESSAGES-message cap was reached; later messages are not included."
+                                } else "."
                         )
                     )
                     if (share) {
                         shareRoomFile(
-                            fileName, json, "application/json"
+                            fileName, content,
+                            if (markdown) {
+                                "text/markdown"
+                            } else {
+                                "application/json"
+                            }
                         )
                     } else {
-                        saveRoomFile(fileName, json, json = true)
+                        saveRoomFile(
+                            fileName, content,
+                            format = if (markdown) "md" else "json"
+                        )
                     }
                 }
             }.start()
@@ -7109,8 +7509,13 @@ class MainActivity : AppCompatActivity() {
                     parsed = parseRoomExport(text)
                     if (parsed == null) {
                         failure = s(
-                            "✗ File itu bukan ekspor chat room Muse Deck (.json dari tombol Ekspor chat). Tidak ada yang diimpor.",
-                            "✗ That file is not a Muse Deck room chat export (.json from the Export chat button). Nothing was imported."
+                            "✗ File itu bukan ekspor chat ROOM Muse Deck (.json/.md dari tombol Ekspor chat ROOM). Tidak ada yang diimpor.",
+                            "✗ That file is not a Muse Deck ROOM chat export (.json/.md from the Export ROOM chat buttons). Nothing was imported."
+                        )
+                    } else if (parsed!!.messages.isEmpty()) {
+                        failure = s(
+                            "File ekspor itu valid tapi tidak berisi pesan. Tidak ada yang diimpor.",
+                            "That export file is valid but contains no messages. Nothing was imported."
                         )
                     }
                 } catch (e: Exception) {
@@ -7154,17 +7559,28 @@ class MainActivity : AppCompatActivity() {
                     }
                     val source = export.title.ifBlank {
                         export.slug
+                    }.ifBlank {
+                        s("room tanpa nama", "unnamed room")
                     }
+                    val truncatedNote = if (export.truncated) {
+                        s(
+                            " File berisi ${export.totalMessages} pesan; hanya ${export.messages.size} pertama yang dimuat.",
+                            " The file holds ${export.totalMessages} messages; only the first ${export.messages.size} were loaded."
+                        )
+                    } else ""
                     confirmDialog(
                         s(
-                            "Impor ${export.messages.size} pesan?",
-                            "Import ${export.messages.size} messages?"
+                            "Impor ${export.messages.size} pesan ke ROOM ini?",
+                            "Import ${export.messages.size} messages into THIS ROOM?"
                         ),
                         s(
-                            "Pesan dari \"$source\" akan dikirim ulang ke room ini sebagai kamu (${room.myName}), dengan nama pengirim asli di teksnya. Lampiran tidak ikut (hanya namanya disebut). Mengimpor file yang sama dua kali tidak menggandakan pesan.",
-                            "Messages from \"$source\" will be re-posted into this room as you (${room.myName}), with the original sender named in the text. Attachments are not included (only named). Importing the same file twice does not duplicate messages."
+                            "Pesan dari ROOM \"$source\" akan dikirim ulang KE ROOM \"${room.displayTitle()}\" INI sebagai kamu (${room.myName}), dengan nama pengirim asli di teksnya. Lampiran tidak ikut (hanya namanya disebut). Mengimpor file yang sama dua kali tidak menggandakan pesan.$truncatedNote",
+                            "Messages from ROOM \"$source\" will be re-posted INTO THIS ROOM \"${room.displayTitle()}\" as you (${room.myName}), with the original sender named in the text. Attachments are not included (only named). Importing the same file twice does not duplicate messages.$truncatedNote"
                         ),
-                        s("Ya, impor", "Yes, import")
+                        s(
+                            "Ya, impor ke room ini",
+                            "Yes, import into this room"
+                        )
                     ) { importChat(room, export) }
                 }
             }.start()
@@ -7195,8 +7611,8 @@ class MainActivity : AppCompatActivity() {
             val indonesian = uiLang == UiLanguage.INDONESIAN
             setStatus(
                 s(
-                    "Mengimpor ${export.messages.size} pesan…",
-                    "Importing ${export.messages.size} messages…"
+                    "Mengimpor ${export.messages.size} pesan ke ROOM \"${room.displayTitle()}\"…",
+                    "Importing ${export.messages.size} messages into ROOM \"${room.displayTitle()}\"…"
                 )
             )
             Thread {
@@ -7243,8 +7659,8 @@ class MainActivity : AppCompatActivity() {
                     if (failed == 0) {
                         announce(
                             s(
-                                "✓ Impor selesai: $sent pesan masuk ke room.",
-                                "✓ Import done: $sent messages posted to the room."
+                                "✓ Impor selesai: $sent pesan masuk ke ROOM \"${room.displayTitle()}\".",
+                                "✓ Import done: $sent messages posted into ROOM \"${room.displayTitle()}\"."
                             )
                         )
                     } else {
@@ -7985,6 +8401,12 @@ class MainActivity : AppCompatActivity() {
         if (!::activeAccountLabel.isInitialized) return
         val active = accounts.firstOrNull { it.id == activeAccountId }
         activeAccountLabel.text = active?.name ?: "Muse Deck"
+        activeAccountLabel.contentDescription = s(
+            "Akun aktif: ${active?.name ?: "Muse Deck"}. " +
+                "Ketuk untuk membuka daftar semua akun.",
+            "Active account: ${active?.name ?: "Muse Deck"}. " +
+                "Tap to open the full account list."
+        )
         activeAvatar?.apply {
             text = active?.name?.trim()?.firstOrNull()
                 ?.uppercase() ?: "M"
@@ -8174,6 +8596,7 @@ class MainActivity : AppCompatActivity() {
                 "Cari akun atau folder",
                 "Search accounts or folders"
             )
+            contentDescription = hint
             setText(hubQuery)
             setSelection(text.length)
             isSingleLine = true
@@ -8205,6 +8628,7 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         }
+        hubSearchInput = search
         content.addView(search)
         // Chip filter — nempel di bawah search.
         hubChipsRow = LinearLayout(this).apply {
@@ -8286,9 +8710,32 @@ class MainActivity : AppCompatActivity() {
         hubEmptyText = label("", 15f, color = inkSecondary).apply {
             gravity = Gravity.CENTER
             setPadding(dp(20), dp(18), dp(20), dp(18))
+            isSingleLine = false
+            ellipsize = null
             visibility = View.GONE
         }
         content.addView(hubEmptyText)
+        // Empty state escape: one tap clears search + filter
+        // instead of leaving the user in a dead-end list.
+        hubClearButton = smallButton(
+            s(
+                "Hapus pencarian & saringan",
+                "Clear search & filter"
+            )
+        ) {
+            hubQuery = ""
+            hubSearchInput?.setText("")
+            hubFilter = HubFilter.ALL
+            refreshHub()
+        }.apply {
+            minHeight = dp(48)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        content.addView(hubClearButton)
         // Bar Urungkan (hapus/pindah folder/project/chat);
         // kembarannya ada di layar Project.
         hubUndoBar = buildUndoBar { hubUndoText = it }
@@ -8443,10 +8890,18 @@ class MainActivity : AppCompatActivity() {
         hubListView?.setPadding(
             0, 0, if (fastScroll) dp(28) else 0, 0
         )
+        val hasOrgContent = orgRows.any {
+            it is OrgRow.AccountRow || it is OrgRow.FolderRow
+        }
+        hubClearButton?.visibility = if (
+            !hasOrgContent &&
+            (hubQuery.isNotBlank() || hubFilter != HubFilter.ALL)
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         hubEmptyText?.apply {
-            val hasOrgContent = orgRows.any {
-                it is OrgRow.AccountRow || it is OrgRow.FolderRow
-            }
             visibility = if (!hasOrgContent) {
                 View.VISIBLE
             } else {
@@ -8929,7 +9384,8 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
                 )
-                isSingleLine = true
+                isSingleLine = false
+                maxLines = 2
                 ellipsize =
                     android.text.TextUtils.TruncateAt.END
             })
@@ -9049,7 +9505,8 @@ class MainActivity : AppCompatActivity() {
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
                 )
                 addView(label(chat.title, 15f).apply {
-                    isSingleLine = true
+                    isSingleLine = false
+                    maxLines = 2
                     ellipsize =
                         android.text.TextUtils.TruncateAt.END
                 })
@@ -9240,10 +9697,10 @@ class MainActivity : AppCompatActivity() {
                 if (selected) Typeface.BOLD else Typeface.NORMAL
             )
             holder.name.setTextColor(ink)
-            // Satu baris: nama penuh ada di menu akun +
-            // contentDescription baris.
-            holder.name.isSingleLine = true
-            holder.name.maxLines = 1
+            // Nama boleh 2 baris: di HP sempit/font besar nama
+            // panjang tidak terpotong jadi tidak terbaca.
+            holder.name.isSingleLine = false
+            holder.name.maxLines = 2
             holder.name.ellipsize =
                 android.text.TextUtils.TruncateAt.END
             val agentLabel = agentStatusLabel(item.agentStatus)
@@ -9269,8 +9726,10 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
-            holder.status.isSingleLine = true
-            holder.status.maxLines = 1
+            // Status agent ("Menunggu persetujuanmu") tidak boleh
+            // ter-ellipsize hilang: bungkus sampai 3 baris.
+            holder.status.isSingleLine = false
+            holder.status.maxLines = 3
             holder.status.ellipsize =
                 android.text.TextUtils.TruncateAt.END
             val eff = currentEffectiveIsolation()
@@ -9299,19 +9758,20 @@ class MainActivity : AppCompatActivity() {
             holder.switch.minWidth = dp(52)
             holder.switch.contentDescription = if (on) {
                 s(
-                    "Akun bangun. Matikan (Off) untuk " +
-                        "menidurkannya dan hemat RAM; login " +
-                        "tetap tersimpan.",
-                    "Account is awake. Turn Off to sleep it " +
-                        "and save RAM; the login stays saved."
+                    "Akun ${item.name} bangun. Matikan (Off) " +
+                        "untuk menidurkannya dan hemat RAM; " +
+                        "login tetap tersimpan.",
+                    "Account ${item.name} is awake. Turn Off " +
+                        "to sleep it and save RAM; the login " +
+                        "stays saved."
                 )
             } else {
                 s(
-                    "Akun tidur untuk hemat RAM. Nyalakan " +
-                        "(On) untuk membangunkannya; tanpa " +
-                        "login ulang.",
-                    "Account is sleeping to save RAM. Turn " +
-                        "On to wake it; no sign-in again."
+                    "Akun ${item.name} tidur untuk hemat RAM. " +
+                        "Nyalakan (On) untuk membangunkannya; " +
+                        "tanpa login ulang.",
+                    "Account ${item.name} is sleeping to save " +
+                        "RAM. Turn On to wake it; no sign-in again."
                 )
             }
             holder.switch.setOnCheckedChangeListener { _, checked ->
@@ -11596,11 +12056,12 @@ class MainActivity : AppCompatActivity() {
                 startDataDownload(url, suggested, null, share)
             url.startsWith("http://") || url.startsWith("https://") -> {
                 if (vpnState.blocked) {
+                    val label = downloadDisplayLabel(suggested, null)
                     toast(s(
-                        "Download ditahan: VPN belum terbukti " +
-                            "tersambung (fail-closed).",
-                        "Download held: the VPN is not proven " +
-                            "connected yet (fail-closed)."
+                        "✗ $label ditahan dan belum tersimpan: VPN " +
+                            "belum terbukti tersambung (fail-closed).",
+                        "✗ $label was held and not saved: the VPN " +
+                            "is not proven connected yet (fail-closed)."
                     ))
                     return
                 }
@@ -12642,16 +13103,16 @@ class MainActivity : AppCompatActivity() {
         TourStep(
             s("6. File, Setelan, lalu selesai", "6. Files, Settings, then done"),
             s(
-                "Tab File berisi daftar unduhanmu. Tab Setelan " +
+                "Tab File berisi daftar unduhanmu (nama + folder tujuan selalu disebut). Tab Setelan " +
                     "ini berisi semuanya: Jalur internet, " +
                     "Privasi, Tes kebocoran, Bahasa, Pembaruan, " +
-                    "Diagnostik, Unduhan, Notifikasi, dan Ulangi " +
+                    "Diagnostik, Unduhan, Notifikasi, Room & broadcast (lampirkan banyak file, tempel clipboard, ekspor/impor chat room .json/.md), dan Ulangi " +
                     "tour. Selesai — selamat memakai Muse Deck!",
-                "The Files tab holds your downloads. This " +
+                "The Files tab holds your downloads (name + destination folder always stated). This " +
                     "Settings tab holds everything else: Internet " +
                     "route, Privacy, Leak test, Language, " +
                     "Updates, Diagnostics, Downloads, " +
-                    "Notifications, and Replay the tour. Done — " +
+                    "Notifications, Room & broadcast (attach many files, paste from clipboard, export/import room chat .json/.md), and Replay the tour. Done — " +
                     "enjoy Muse Deck!"
             )
         )
@@ -12758,7 +13219,7 @@ class MainActivity : AppCompatActivity() {
         // Simpan referensi render di tag supaya showTourStep bisa
         // memperbarui kartu yang sama.
         overlay.tag = TourCard(progressText, progress, titleText, bodyText,
-            backButton, nextButton, bodyScroll)
+            backButton, skipButton, nextButton, bodyScroll)
         tourOverlay = overlay
         frame.addView(
             overlay,
@@ -12776,6 +13237,7 @@ class MainActivity : AppCompatActivity() {
         val titleText: TextView,
         val bodyText: TextView,
         val backButton: Button,
+        val tourSkipButton: Button,
         val nextButton: Button,
         val bodyScroll: ScrollView
     )
@@ -12798,7 +13260,7 @@ class MainActivity : AppCompatActivity() {
         cardView.bodyScroll.post {
             val cap = minOf(
                 dp(320),
-                (resources.displayMetrics.heightPixels * 0.42f).toInt()
+                (resources.displayMetrics.heightPixels * 0.34f).toInt()
             )
             val content = cardView.bodyScroll.getChildAt(0)?.height ?: 0
             val params = cardView.bodyScroll.layoutParams
@@ -12814,6 +13276,13 @@ class MainActivity : AppCompatActivity() {
         }
         cardView.backButton.visibility =
             if (tourStepIndex == 0) View.GONE else View.VISIBLE
+        // Step 1 has no Back: Skip takes the full row instead of
+        // leaving an empty half beside it.
+        (cardView.tourSkipButton.layoutParams as
+            LinearLayout.LayoutParams).apply {
+            marginStart = if (tourStepIndex == 0) 0 else dp(10)
+        }
+        cardView.tourSkipButton.requestLayout()
         cardView.nextButton.text = if (tourStepIndex == steps.lastIndex) {
             s("Selesai", "Finish")
         } else {
@@ -13543,7 +14012,9 @@ class MainActivity : AppCompatActivity() {
                     ) { pending.tempFile.inputStream() }
                     onDownloadSaved(saved, pending.share)
                 } catch (e: Exception) {
-                    onDownloadFailed(e)
+                    onDownloadFailed(
+                        e, pending.suggestedName, pending.mime
+                    )
                 } finally {
                     pending.tempFile.delete()
                 }
@@ -13562,7 +14033,6 @@ class MainActivity : AppCompatActivity() {
         val reason = rawReason.replace(Regex("[\\u0000-\\u001f\\u007f]"), " ")
             .take(160)
         val pending = pendingBlobDownloads.remove(id) ?: return
-        EventNotifications.cancelDownloadProgress(this)
         try {
             synchronized(pending) { pending.out.close() }
         } catch (e: Exception) {
@@ -13570,14 +14040,27 @@ class MainActivity : AppCompatActivity() {
         }
         pending.tempFile.delete()
         AppLog.log("download_failed blob")
+        val label = downloadDisplayLabel(
+            pending.suggestedName, pending.mime
+        )
+        val location = intendedDownloadLocation(pending.mime)
+        EventNotifications.notifyDownloadFailed(
+            this, store, label, location, reason
+        )
         runOnUiThread {
             errorDialog(
-                s("Download gagal", "Download failed"),
                 s(
-                    "File dari halaman tidak bisa diambil ($reason). " +
-                        "Coba lagi, atau buka di desktop untuk file ini.",
-                    "The file could not be read from the page " +
-                        "($reason). Try again, or open it on desktop."
+                    "Download gagal — $label",
+                    "Download failed — $label"
+                ),
+                downloadOutcomeMessage(
+                    false, label, location, reason,
+                    uiLang == UiLanguage.INDONESIAN
+                ) + s(
+                    " File dari halaman tidak bisa diambil utuh; " +
+                        "coba lagi, atau buka di desktop untuk file ini.",
+                    " The file could not be read whole from the " +
+                        "page; try again, or open it on desktop."
                 )
             )
         }
@@ -13594,8 +14077,10 @@ class MainActivity : AppCompatActivity() {
             contentLength: Long
         ) {
             if (url.isNullOrEmpty()) {
-                toast(s("Download gagal: alamat kosong.",
-                    "Download failed: empty address."))
+                toast(s(
+                    "✗ Download gagal: alamat file kosong, tidak ada yang tersimpan.",
+                    "✗ Download failed: empty file address, nothing was saved."
+                ))
                 return
             }
             val suggested = pendingDownloadNames.remove(url)
@@ -13610,11 +14095,16 @@ class MainActivity : AppCompatActivity() {
                     if (vpnState.blocked) {
                         // Fail-closed: no traffic while the route is
                         // unproven, downloads included.
+                        val label = downloadDisplayLabel(
+                            suggested, mimetype
+                        )
                         toast(s(
-                            "Download ditahan: VPN belum terbukti " +
-                                "tersambung (fail-closed).",
-                            "Download held: the VPN is not proven " +
-                                "connected yet (fail-closed)."
+                            "✗ $label ditahan dan belum tersimpan: " +
+                                "VPN belum terbukti tersambung " +
+                                "(fail-closed). Coba lagi sesudah VPN hijau.",
+                            "✗ $label was held and not saved: the " +
+                                "VPN is not proven connected yet " +
+                                "(fail-closed). Try again once the VPN is green."
                         ))
                         return
                     }
@@ -13622,11 +14112,19 @@ class MainActivity : AppCompatActivity() {
                         accountId, url, userAgent, suggested, mimetype
                     )
                 }
-                else -> toast(s(
-                    "Download jenis ini belum didukung di Android.",
-                    "This kind of download is not supported on " +
-                        "Android yet."
-                ))
+                else -> {
+                    val label = downloadDisplayLabel(
+                        suggested, mimetype
+                    )
+                    toast(s(
+                        "✗ $label belum bisa diunduh: jenis alamat " +
+                            "ini belum didukung di Android, tidak " +
+                            "ada yang tersimpan.",
+                        "✗ $label could not be downloaded: this " +
+                            "kind of address is not supported on " +
+                            "Android yet, nothing was saved."
+                    ))
+                }
             }
         }
     }
@@ -13635,15 +14133,11 @@ class MainActivity : AppCompatActivity() {
         SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
 
     private fun toastDownloadStarted(suggested: String?, mime: String?) {
-        val label = meaningfulDownloadName(suggested)
-            ?: "muse-${when {
-                mime?.startsWith("video/") == true -> "video"
-                mime?.startsWith("image/") == true -> "image"
-                else -> "download"
-            }}.${mimeToExt(mime) ?: "bin"}"
+        val label = downloadDisplayLabel(suggested, mime)
+        val location = intendedDownloadLocation(mime)
         toast(s(
-            "Mengunduh $label…",
-            "Downloading $label…"
+            "Mengunduh $label ke $location…",
+            "Downloading $label to $location…"
         ))
     }
 
@@ -13659,8 +14153,13 @@ class MainActivity : AppCompatActivity() {
         val web = webViews[accountId]
             ?: popupWebView?.takeIf { popupAccountId == accountId }
         if (web == null) {
-            toast(s("Download gagal: halaman tidak ditemukan.",
-                "Download failed: page not found."))
+            val label = downloadDisplayLabel(suggested, mime)
+            toast(s(
+                "✗ $label gagal diunduh: halaman akunnya sudah " +
+                    "tertutup, tidak ada yang tersimpan.",
+                "✗ $label failed to download: its account page " +
+                    "is closed, nothing was saved."
+            ))
             return
         }
         val id = UUID.randomUUID().toString()
@@ -13746,7 +14245,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 onDownloadSaved(saved, share)
             } catch (e: Exception) {
-                onDownloadFailed(e) {
+                onDownloadFailed(e, suggested, mime) {
                     startDataDownload(dataUrl, suggested, mime, share)
                 }
             }
@@ -13789,7 +14288,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 onDownloadSaved(saved, share)
             } catch (e: Exception) {
-                onDownloadFailed(e) {
+                onDownloadFailed(e, suggested, mime) {
                     startHttpDownload(
                         accountId, url, userAgent, suggested, mime, share
                     )
@@ -13818,12 +14317,12 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             refreshFiles()
             if (currentTab == DeckTab.PRIVACY) refreshPrivacy()
-            toast(s(
-                "Tersimpan: ${saved.fileName} di ${saved.location}. " +
-                    "Lihat di tab File.",
-                "Saved: ${saved.fileName} in ${saved.location}. " +
-                    "See it in the Files tab."
-            ))
+            toast(
+                downloadOutcomeMessage(
+                    true, saved.fileName, saved.location, null,
+                    uiLang == UiLanguage.INDONESIAN
+                )
+            )
             if (share) {
                 shareDownload(saved.uri, saved.mime, saved.fileName)
             }
@@ -13831,28 +14330,43 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onDownloadFailed(
-        e: Exception, retry: (() -> Unit)? = null
+        e: Exception,
+        suggested: String? = null,
+        mime: String? = null,
+        retry: (() -> Unit)? = null
     ) {
         AppLog.log("download_failed")
-        EventNotifications.cancelDownloadProgress(this)
+        val label = downloadDisplayLabel(suggested, mime)
+        val location = intendedDownloadLocation(mime)
+        val reason = localizeErrorMessage(e.message, uiLang)
+        // Replaces the progress notification (same id): a failed
+        // download is announced with name + intended folder,
+        // never silently cancelled.
+        EventNotifications.notifyDownloadFailed(
+            this, store, label, location, reason
+        )
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             val builder = AlertDialog.Builder(this)
-                .setTitle(s("Download gagal", "Download failed"))
-                .setMessage(s(
-                    "Tidak bisa mengunduh file: " +
-                        (e.message ?: "alasan tidak dikenal") +
-                        ". Periksa koneksi/VPN, lalu coba lagi. " +
-                        "Kalau tetap gagal, minta Muse mengirim " +
-                        "link download-nya, atau minta file " +
-                        "dibagikan ke Google Drive.",
-                    "Could not download the file: " +
-                        localizeErrorMessage(e.message, uiLang) +
-                        ". Check the connection/VPN, then try " +
-                        "again. If it keeps failing, ask Muse " +
-                        "to send a download link, or to share " +
-                        "the file to Google Drive."
-                ))
+                .setTitle(
+                    s(
+                        "Download gagal — $label",
+                        "Download failed — $label"
+                    )
+                )
+                .setMessage(
+                    downloadOutcomeMessage(
+                        false, label, location, reason,
+                        uiLang == UiLanguage.INDONESIAN
+                    ) + s(
+                        " Kalau tetap gagal, minta Muse mengirim " +
+                            "link download-nya, atau minta file " +
+                            "dibagikan ke Google Drive.",
+                        " If it keeps failing, ask Muse to send " +
+                            "a download link, or to share the " +
+                            "file to Google Drive."
+                    )
+                )
                 .setNegativeButton(s("Tutup", "Close"), null)
             if (retry != null) {
                 builder.setPositiveButton(
@@ -14348,19 +14862,24 @@ class MainActivity : AppCompatActivity() {
                     13f, color = inkSecondary
                 )
             )
+            // Vertical stack: up to 4 trust actions in one
+            // horizontal row overflowed narrow screens and
+            // pushed buttons off-screen (unreachable).
             val actions = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
+                orientation = LinearLayout.VERTICAL
                 setPadding(0, dp(8), 0, 0)
             }
             fun addAction(text: String, handler: () -> Unit) {
                 val button = smallButton(text, handler).apply {
-                    textSize = 13f
-                    minHeight = dp(44)
-                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    textSize = 14f
+                    minHeight = dp(48)
+                    maxLines = 6
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(6), dp(14), dp(6))
                     layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = dp(6) }
+                    ).apply { topMargin = dp(6) }
                 }
                 actions.addView(button)
             }
@@ -16144,6 +16663,36 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return true
+    }
+
+    /**
+     * Where a download is headed, in words: the custom folder
+     * when one is chosen (it overrides everything), else the
+     * Gallery for photos/videos and Downloads for the rest —
+     * the same routing saveDownloadStream applies. Failure
+     * messages name this intended folder.
+     */
+    private fun intendedDownloadLocation(mime: String?): String {
+        if (store.downloadTreeUri != null) {
+            return downloadFolderLabel()
+                .substringAfter(": ").let { name ->
+                    s(
+                        "folder custom $name",
+                        "your custom folder $name"
+                    )
+                }
+        }
+        return when {
+            mime?.startsWith("image/") == true -> s(
+                "Galeri (Pictures/Muse Deck)",
+                "the Gallery (Pictures/Muse Deck)"
+            )
+            mime?.startsWith("video/") == true -> s(
+                "Galeri (Movies/Muse Deck)",
+                "the Gallery (Movies/Muse Deck)"
+            )
+            else -> s("folder Downloads", "the Downloads folder")
+        }
     }
 
     private fun downloadFolderLabel(): String {

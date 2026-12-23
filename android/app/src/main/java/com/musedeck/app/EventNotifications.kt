@@ -93,14 +93,50 @@ object EventNotifications {
             context, store, ID_DOWNLOAD, channelBase = "downloads",
             channelName = if (id) "Download" else "Downloads",
             title = if (id) {
-                "Tersimpan — ketuk untuk membuka"
+                "Tersimpan: $fileName — ketuk untuk membuka"
             } else {
-                "Saved — tap to open"
+                "Saved: $fileName — tap to open"
             },
             body = "$fileName — $location",
             priority = NotificationCompat.PRIORITY_DEFAULT,
             importance = NotificationManager.IMPORTANCE_DEFAULT,
             contentIntent = openIntent
+        )
+    }
+
+    /**
+     * Download gagal: notifikasi menyebut nama file + folder
+     * tujuan + alasan, menggantikan notifikasi progress dengan
+     * ID yang sama supaya tidak ada progress nyangkut dan tidak
+     * ada kegagalan diam-diam saat aplikasi di latar.
+     */
+    fun notifyDownloadFailed(
+        context: Context,
+        store: Store,
+        fileName: String,
+        location: String,
+        reason: String?
+    ) {
+        if (!store.notifyDownloads) {
+            // Toggled off mid-download: still clear any ongoing
+            // progress so it cannot stick in the panel forever.
+            cancelDownloadProgress(context)
+            return
+        }
+        val id = indonesian(store)
+        post(
+            context, store, ID_DOWNLOAD, channelBase = "downloads",
+            channelName = if (id) "Download" else "Downloads",
+            title = if (id) {
+                "Download gagal — $fileName"
+            } else {
+                "Download failed — $fileName"
+            },
+            body = downloadOutcomeMessage(
+                false, fileName, location, reason, id
+            ),
+            priority = NotificationCompat.PRIORITY_DEFAULT,
+            importance = NotificationManager.IMPORTANCE_DEFAULT
         )
     }
 

@@ -522,4 +522,81 @@ class RoomchatTest {
                 .startsWith("import-")
         )
     }
+
+    @Test
+    fun `export json is desktop-compatible and md round-trips`() {
+        val messages = listOf(
+            JSONObject(
+                "{\"id\":7,\"from\":\"Sari\"," +
+                    "\"body\":\"halo\\n\\n**Penting** · bukan pengirim\"," +
+                    "\"created_at\":\"2026-12-22T10:00:00Z\"}"
+            ),
+            JSONObject(
+                "{\"id\":8,\"from\":\"Budi\",\"body\":\"\"," +
+                    "\"created_at\":\"2026-12-22T10:01:00Z\"," +
+                    "\"media\":{\"id\":\"m1\",\"kind\":\"file\"," +
+                    "\"mime\":\"application/octet-stream\"," +
+                    "\"name\":\"shot.png\",\"size\":99," +
+                    "\"sha256\":\"" + "d".repeat(64) + "\"}}"
+            )
+        )
+        val json = buildRoomExportJson(
+            "tim-a-x", "Tim A", "parallel",
+            "2026-12-23T00:00:00Z", null, null, messages
+        )
+        // Desktop parseChatImport requires this exact envelope.
+        val root = JSONObject(json)
+        assertEquals("muse-deck", root.optString("app"))
+        assertEquals("roomchat-export", root.optString("kind"))
+        assertEquals(1, root.optInt("version"))
+        assertEquals("Tim A", root.optString("room"))
+        assertEquals("tim-a-x", parseRoomExport(json)?.slug)
+
+        // Desktop-shaped JSON (room as string) imports on Android.
+        val desktop = "{\"app\":\"muse-deck\"," +
+            "\"kind\":\"roomchat-export\",\"version\":1," +
+            "\"room\":\"Tim Desktop\",\"messages\":[" +
+            "{\"id\":1,\"from\":\"Dre\",\"body\":\"hai\"," +
+            "\"created_at\":\"2026-12-23T00:00:00Z\"," +
+            "\"media\":null}]}"
+        assertEquals("Tim Desktop", parseRoomExport(desktop)?.title)
+        assertEquals("hai", parseRoomExport(desktop)?.messages?.get(0)?.body)
+
+        // Legacy Android envelope still imports.
+        val legacy = "{\"format\":\"musedeck-roomchat-export\"," +
+            "\"version\":1,\"room\":{\"slug\":\"lama-x\"," +
+            "\"title\":\"Lama\"},\"messages\":[" +
+            "{\"id\":1,\"from\":\"Dre\",\"body\":\"hai\"}]}"
+        assertEquals("lama-x", parseRoomExport(legacy)?.slug)
+
+        // Markdown v2 round-trips body verbatim (desktop format).
+        val md = buildRoomExportMarkdown(
+            "Tim A", "2026-12-23T00:00:00Z", messages
+        )
+        assertTrue(md.contains("muse-deck roomchat chat-export v2"))
+        val back = parseRoomExport(md)
+        assertEquals("Tim A", back?.title)
+        assertEquals(2, back?.messages?.size)
+        assertEquals(
+            "halo\n\n**Penting** · bukan pengirim",
+            back?.messages?.get(0)?.body
+        )
+        assertEquals("shot.png", back?.messages?.get(1)?.mediaName)
+
+        // Desktop markdown v1 imports too (CRLF included).
+        val v1 = "# Tim\r\n\r\n" +
+            "<!-- muse-deck roomchat-export v1 · t -->\r\n\r\n" +
+            "**Dre** · 2026-12-23T00:00:00Z\r\nisi pesan\r\n"
+        assertEquals("isi pesan", parseRoomExport(v1)?.messages?.get(0)?.body)
+
+        // Empty export is a valid empty export, not "not an export";
+        // foreign files stay rejected.
+        val empty = buildRoomExportJson(
+            "tim-a-x", "Tim A", "parallel",
+            "2026-12-23T00:00:00Z", null, null, emptyList()
+        )
+        assertEquals(0, parseRoomExport(empty)?.messages?.size)
+        assertNull(parseRoomExport("{\"kind\":\"lain\",\"messages\":[]}"))
+        assertNull(parseRoomExport("# Catatan\n\nhalo dunia"))
+    }
 }

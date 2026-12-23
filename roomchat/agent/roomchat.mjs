@@ -19,7 +19,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { chmod, link, open, readFile, rename, stat, unlink, writeFile }
+import { appendFile, chmod, link, open, readFile, rename, stat, unlink, writeFile }
   from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 
@@ -81,23 +81,30 @@ Commands:
       adds cursor (save it only after handling), has_more, and
       cursor_ahead when --after is past the room's last message.
       Heartbeats note "polling" only after a successful check.
-  wait [--after <message-id>] [--state <state-file>] [--interval <seconds>] [--timeout <seconds, 0=forever>]
+  wait [--after <message-id>] [--state <state-file>] [--report-file <path>]
+       [--interval <seconds>] [--timeout <seconds, 0=forever>]
       THE agent protocol. Foreground BLOCKING wait: join, heartbeat
       note "ready", poll until a message from someone else arrives
       (or the chain turn reaches you), print ONE JSON object
-      {"type":"message"|"turn"|"timeout"|"report", "messages":[...],
+      {"type":"message"|"turn"|"timeout", "messages":[...],
       "cursor":..., "can_reply":..., "next":...} and EXIT — the
       result lands back in your turn so you can act, post, then
       wait again. Default timeout 540s prints type "timeout"
       (exit 0): just wait again. Never background this; a
       background listener nobody reads never replies.
-      Standby reporting is mechanical, not a promise: with --state
-      (per-room entries, safe to share one file across rooms) wait
-      counts messages/errors since the last report and exits
-      {"type":"report", ...} every ROOMCHAT_REPORT_EVERY_MESSAGES
-      messages (default 10) or ROOMCHAT_REPORT_EVERY_SECONDS
-      seconds (default 1800), whichever first — the agent MUST
-      then report to its coordinator before waiting again.
+      Standby reporting is mechanical AND non-terminal: with
+      --state (per-room entries, safe to share one file across
+      rooms) wait counts messages/errors since the last report
+      and every ROOMCHAT_REPORT_EVERY_MESSAGES messages (default
+      10) or ROOMCHAT_REPORT_EVERY_SECONDS seconds (default
+      1800), whichever first, appends one {"type":"report",...}
+      JSON line to --report-file (default: <state>.reports.jsonl;
+      env ROOMCHAT_REPORT_FILE), mirrors it to stderr, records it
+      in the state entry, resets the counters, and KEEPS WAITING
+      in the same process. A report never exits wait and never
+      ends the agent's turn: the coordinator reads the report
+      file (watchdog: stale file = dead standby); the next
+      message/timeout event also carries the report fields.
       Watchdog: transient/stall errors retry with backoff and a
       re-join; heartbeat note drops to "stalled" while checks are
       failing (never claim "ready" while deaf); a dead room still
@@ -152,8 +159,9 @@ const BOOLEAN_FLAGS = new Set(['json','yes','clear-assignee','force','once']);
 const KNOWN_FLAGS = new Set([...BOOLEAN_FLAGS,
   'after','anon-key','assignee','caption','client-id','designated',
   'detail','heartbeat-interval','interval','invite-file','limit','mode',
-  'name','note','reply-to','report-every','report-every-minutes','role',
-  'room','state','status','timeout','title','url','watch']);
+  'name','note','reply-to','report-every','report-every-messages',
+  'report-every-minutes','report-every-seconds','report-file','role',
+  'room','stall-seconds','state','status','timeout','title','url','watch']);
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
@@ -1048,11 +1056,19 @@ async function runWait(cfg, flags) {
   // Top-level `cursor` mirrors the last writer for old readers; a
   // legacy {cursor} file is adopted once and stamped with its room.
   const statePath = flags.state || null;
+  // Report channel: explicit --report-file / env wins; with only
+  // --state it defaults beside the state file, so a standby that
+  // follows the SKILL (always --state) files reports with no extra
+  // flag to remember. No state and no report file = stderr only.
+  const reportFile = flags['report-file'] ||
+    process.env.ROOMCHAT_REPORT_FILE ||
+    (statePath ? `${statePath}.reports.jsonl` : null);
   const stateKey = `${cfg.room}\0${cfg.name}`;
   let entry = {
     room: cfg.room, name: cfg.name, cursor: null,
     messages_since_report: 0, errors_since_report: 0,
     last_report_at: Date.now(), standby_since: Date.now(),
+    reports_total: 0, last_report: null,
   };
   if (statePath) {
     try {
@@ -1071,8 +1087,12 @@ async function runWait(cfg, flags) {
         entry.last_report_at > Date.now() + 86400000) {
       entry.last_report_at = Date.now();
     }
-    for (const k of ['messages_since_report', 'errors_since_report']) {
+    for (const k of ['messages_since_report', 'errors_since_report',
+        'reports_total']) {
       if (!Number.isInteger(entry[k]) || entry[k] < 0) entry[k] = 0;
+    }
+    if (!entry.last_report || typeof entry.last_report !== 'object') {
+      entry.last_report = null;
     }
   }
   // Two deliberate decreases must survive the monotonic merge
@@ -1123,6 +1143,16 @@ async function runWait(cfg, flags) {
             merged.last_report_at =
               Math.max(disk.last_report_at, entry.last_report_at);
           }
+        }
+        if (Number.isInteger(disk.reports_total)) {
+          merged.reports_total =
+            Math.max(disk.reports_total, entry.reports_total || 0);
+        }
+        // Newest filed report wins, whichever process filed it.
+        if (disk.last_report?.ts &&
+            (!merged.last_report?.ts ||
+             disk.last_report.ts > merged.last_report.ts)) {
+          merged.last_report = disk.last_report;
         }
         if (Number.isFinite(disk.standby_since)) {
           merged.standby_since =
@@ -1235,36 +1265,80 @@ async function runWait(cfg, flags) {
         (state.mode === 'single' && state.designated === cfg.name)));
   const waitAgain = () =>
     `node roomchat.mjs wait --after ${cursor}` +
-    (statePath ? ` --state ${statePath}` : '');
-  const finish = async (type, messages, reason = null) => {
-    entry.cursor = cursor;
-    // Capture counters, then reset BEFORE printing a report so the
-    // next wait cannot re-fire it (no report spam, even if killed).
-    const report = reportInfo(reason);
-    if (type === 'report') {
-      entry.messages_since_report = 0;
-      entry.errors_since_report = 0;
-      entry.last_report_at = Date.now();
-      reportResetPending = true;
+    (statePath ? ` --state ${statePath}` : '') +
+    (reportFile ? ` --report-file ${reportFile}` : '');
+  // NON-TERMINAL periodic report. Live bug this kills: wait used to
+  // EXIT {"type":"report"} every 10 messages / 30 min; the standby
+  // subagent spent its turn reporting to the coordinator, the turn
+  // ended, and the replacement standby was never spawned — every
+  // standby died at its first report. Reporting must not depend on
+  // an agent remembering to respawn wait, so the report is filed
+  // from inside the loop (report-file JSONL for the coordinator's
+  // watchdog + stderr JSON line + state entry), counters reset,
+  // and polling continues in this same process. The next terminal
+  // event (message/turn/timeout/dead) still carries report fields.
+  const emitReport = async (reason, messageIds = []) => {
+    const event = {
+      type: 'report', ts: new Date().toISOString(),
+      room: cfg.room, name: cfg.name, mode: state.mode,
+      turn: state.turn, designated: state.designated,
+      closed: state.closed, cursor: cursor ?? entry.cursor ?? null,
+      can_reply: canReply(), report: reportInfo(reason),
+      ...(messageIds.length ? { message_ids: messageIds } : {}),
+      next: 'non-terminal: report filed, wait keeps polling; ' +
+        'coordinator reads the report file, standby does not ' +
+        'end its turn to report',
+    };
+    entry.messages_since_report = 0;
+    entry.errors_since_report = 0;
+    entry.last_report_at = Date.now();
+    entry.reports_total = (entry.reports_total || 0) + 1;
+    entry.last_report = event;
+    reportResetPending = true;
+    if (reportFile) {
+      try {
+        await appendFile(reportFile, JSON.stringify(event) + '\n',
+          { mode: 0o600 });
+      } catch (err) {
+        // Stderr + state still carry it; the coordinator watchdog
+        // sees a stale report file and investigates. Never kill
+        // the wait over a report sink.
+        event.report_file_error = err.message;
+        if (!emitReport.warned) {
+          emitReport.warned = true;
+          console.error(
+            `warning: cannot append report file ${reportFile}: ${err.message}`);
+        }
+      }
     }
+    console.error(JSON.stringify(event));
+    await saveState();
+    return event;
+  };
+  const finish = async (type, messages, reportEvent = null) => {
+    entry.cursor = cursor;
     await saveState();
     console.log(JSON.stringify({
       type, room: cfg.room, name: cfg.name, mode: state.mode,
       turn: state.turn, designated: state.designated,
       closed: state.closed, cursor, can_reply: canReply(),
-      messages, report,
+      messages, report: reportEvent?.report ?? reportInfo(),
+      ...(reportEvent && reportFile ? { report_file: reportFile } : {}),
       ...(recoveredAfterErrors > 0
         ? { recovered_after_errors: recoveredAfterErrors } : {}),
-      next: type === 'report'
-        ? 'REPORT to your coordinator NOW: short summary of this ' +
-          'room (messages/errors/cursor/presence from the report ' +
-          'fields above), handle any messages above first, then ' +
-          `wait again: ${waitAgain()}`
-        : type === 'timeout'
-          ? `wait again: ${waitAgain()}`
-          : canReply()
-            ? `act now, post your reply, then: ${waitAgain()}`
-            : `not your turn to post; wait again: ${waitAgain()}`,
+      next: type === 'timeout'
+        ? `wait again: ${waitAgain()}` +
+          (reportEvent
+            ? ' (periodic report already filed non-terminally; ' +
+              'do not end your turn to report it)'
+            : '')
+        : canReply()
+          ? `act now, post your reply, then: ${waitAgain()}` +
+            (reportEvent
+              ? ' (periodic report already filed to the report ' +
+                'file; do NOT end your turn to report it)'
+              : '')
+          : `not your turn to post; wait again: ${waitAgain()}`,
     }));
   };
   const reportDue = () => {
@@ -1292,11 +1366,17 @@ async function runWait(cfg, flags) {
           // Never invent cursor 0: that replays all history.
           cursor ??= null;
           const due = reportDue();
-          await finish(due ? 'report' : 'timeout', [], due);
+          const filed = due ? await emitReport(due) : null;
+          await finish('timeout', [], filed);
           return;
         }
+        // File a due report even while join keeps failing
+        // (timeout 0 standby): outage reports are exactly the
+        // ones the coordinator watchdog must see on cadence.
+        const dueJoin = reportDue();
+        if (dueJoin && !stopping) await emitReport(dueJoin);
         await nap(Math.min(backoffMs(attempt + 1),
-          Math.max(0, deadline - Date.now())));
+          Math.max(0, deadline - Date.now()), msUntilReport()));
       }
     }
     if (!joined) { /* signal during join */ process.exitCode = 130; return; }
@@ -1351,7 +1431,8 @@ async function runWait(cfg, flags) {
         await saveState();
         if (Date.now() >= deadline) {
           const due = reportDue();
-          await finish(due ? 'report' : 'timeout', [], due);
+          const filed = due ? await emitReport(due) : null;
+          await finish('timeout', [], filed);
           return;
         }
         // Watchdog: deaf past the stall threshold -> re-join once
@@ -1376,10 +1457,17 @@ async function runWait(cfg, flags) {
         }
         await nap(Math.min(backoffMs(Math.max(1, failures)),
           Math.max(0, deadline - Date.now()), msUntilReport()));
-        // Report cadence beats a long error backoff: the
-        // coordinator hears about the outage on schedule.
+        // Report cadence beats a long error backoff: the outage
+        // is filed on schedule, and the wait keeps retrying —
+        // a report during an outage must not end the standby.
         const due = reportDue();
-        if (due && !stopping) { await finish('report', [], due); return; }
+        if (due && !stopping) {
+          const filed = await emitReport(due);
+          if (Date.now() >= deadline) {
+            await finish('timeout', [], filed);
+            return;
+          }
+        }
         continue;
       }
       state.mode = data.mode; state.closed = Boolean(data.closed);
@@ -1406,22 +1494,27 @@ async function runWait(cfg, flags) {
       }
       if (fresh.length > 0) {
         const due = reportDue();
-        // A due report carries the messages: reporting must never
-        // drop or delay room work.
-        await finish(due ? 'report' : 'message',
-          annotateAll(fresh, cfg.name, roles), due);
+        // File a due report first, then exit as a plain message:
+        // reporting must never drop/delay room work, and must
+        // never be the exit that ends the standby's turn.
+        const filed = due
+          ? await emitReport(due, fresh.map((m) => m.id)) : null;
+        await finish('message', annotateAll(fresh, cfg.name, roles), filed);
         return;
       }
+      // Idle report due: file it and keep waiting in this process.
       const due = reportDue();
-      if (due) { await finish('report', [], due); return; }
+      const filedIdle = due ? await emitReport(due) : null;
       // Chain turn reached me while waiting (not the turn I started
       // with — that one must not cut the wait short before the
       // owner even speaks).
       if (state.mode === 'chain' && state.turn === cfg.name &&
           initialTurn !== cfg.name) {
-        await finish('turn', []); return;
+        await finish('turn', [], filedIdle); return;
       }
-      if (Date.now() >= deadline) { await finish('timeout', []); return; }
+      if (Date.now() >= deadline) {
+        await finish('timeout', [], filedIdle); return;
+      }
       await nap(Math.min(intervalMs,
         Math.max(0, deadline - Date.now()), msUntilReport()));
     }

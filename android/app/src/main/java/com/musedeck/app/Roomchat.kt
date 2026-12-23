@@ -767,12 +767,20 @@ fun inviteEnvContent(link: String): String =
         "ROOM_INVITE='" + link.replace("'", "'\\''") + "'\n"
 
 // ---------------- room chat export / import ----------------
-// Export is a whitelist JSON envelope: messages, member
-// names/roles, tasks. Tokens, the anon key, and the Supabase
-// URL are NEVER written — an export is safe to share as a
-// transcript, and importing it cannot resurrect credentials.
-// Attachment bytes are not embedded; only their metadata is
-// noted, and import says so on the re-posted message.
+// Export is a whitelist envelope: messages, member names/roles,
+// tasks. Tokens, the anon key, and the Supabase URL are NEVER
+// written — an export is safe to share as a transcript, and
+// importing it cannot resurrect credentials. Attachment bytes
+// are not embedded; only their metadata is noted, and import
+// says so on the re-posted message.
+//
+// The JSON envelope is the SAME shape the desktop client writes
+// and reads ({app, kind, version, room: "<title>", messages}),
+// with Android extras (room_slug/room_mode/members/tasks) the
+// desktop parser ignores — so a phone export imports on desktop
+// and a desktop export imports here. The Markdown export is
+// the desktop v2 shape for the same reason. The legacy Android
+// envelope ({format, room: {slug, title}}) still imports.
 
 const val ROOM_EXPORT_FORMAT = "musedeck-roomchat-export"
 const val ROOM_EXPORT_MAX_MESSAGES = 10000
@@ -789,8 +797,39 @@ data class RoomExportMessage(
 data class RoomExport(
     val slug: String,
     val title: String,
-    val messages: List<RoomExportMessage>
+    val messages: List<RoomExportMessage>,
+    /** Messages in the file before the load cap. */
+    val totalMessages: Int = messages.size,
+    /** True when the file held more than the load cap. */
+    val truncated: Boolean = false
 )
+
+/** Whitelisted export rows from raw server messages. */
+private fun exportMessageRows(
+    messages: List<JSONObject>
+): List<JSONObject> = messages.take(ROOM_EXPORT_MAX_MESSAGES).map { message ->
+    val media = parseMediaMeta(message.optJSONObject("media"))
+    val row = JSONObject()
+        .put("id", message.optLong("id", 0L))
+        .put(
+            "from",
+            optStringAny(message, "from", "name", "sender")
+        )
+        .put("body", message.optString("body"))
+        .put("created_at", message.optString("created_at"))
+        .put("reply_to", message.optLong("reply_to", 0L))
+    if (media != null) {
+        row.put(
+            "media",
+            JSONObject()
+                .put("name", media.name)
+                .put("kind", media.kind)
+                .put("mime", media.mime)
+                .put("size", media.size)
+        )
+    }
+    row
+}
 
 /**
  * Build the export JSON from raw server rows. Only whitelisted
@@ -837,78 +876,170 @@ fun buildRoomExportJson(
         }
     }
     val messageArr = JSONArray()
-    for (message in messages.take(ROOM_EXPORT_MAX_MESSAGES)) {
-        val media = parseMediaMeta(message.optJSONObject("media"))
-        val row = JSONObject()
-            .put("id", message.optLong("id", 0L))
-            .put(
-                "from",
-                optStringAny(message, "from", "name", "sender")
-            )
-            .put("body", message.optString("body"))
-            .put("created_at", message.optString("created_at"))
-            .put("reply_to", message.optLong("reply_to", 0L))
-        if (media != null) {
-            row.put(
-                "media",
-                JSONObject()
-                    .put("name", media.name)
-                    .put("kind", media.kind)
-                    .put("mime", media.mime)
-                    .put("size", media.size)
-            )
-        }
-        messageArr.put(row)
-    }
+    for (row in exportMessageRows(messages)) messageArr.put(row)
     return JSONObject()
-        .put("format", ROOM_EXPORT_FORMAT)
+        .put("app", "muse-deck")
+        .put("kind", "roomchat-export")
         .put("version", 1)
+        .put("room", title)
+        .put("room_slug", slug)
+        .put("room_mode", mode)
         .put("exported_at", exportedAtIso)
-        .put(
-            "room",
-            JSONObject()
-                .put("slug", slug)
-                .put("title", title)
-                .put("mode", mode)
-        )
         .put("members", memberArr)
         .put("tasks", taskArr)
         .put("messages", messageArr)
         .toString(2)
 }
 
+/** JSON inside an HTML comment: "--" would end it early. */
+private fun commentJson(value: JSONObject): String =
+    value.toString()
+        .replace("<!--", "\\u003c!--")
+        .replace("--", "-\\u002d")
+
+private fun oneLine(text: String): String =
+    text.replace(Regex("\\s*\\n\\s*"), " ").trim()
+
 /**
- * Parse an export file back. Accepts only our envelope (or a
- * bare object with a messages array); anything else is null so
- * the UI can say "that is not a room export" honestly.
+ * Markdown export, desktop v2 shape: readable header/body plus
+ * HTML-comment delimiters carrying exact metadata, so the body
+ * round-trips verbatim on both platforms.
+ */
+fun buildRoomExportMarkdown(
+    title: String,
+    exportedAtIso: String,
+    messages: List<JSONObject>
+): String {
+    val lines = mutableListOf(
+        "# ${oneLine(title)}", "",
+        "<!-- muse-deck roomchat chat-export v2 " +
+            commentJson(
+                JSONObject()
+                    .put("room", title)
+                    .put("exported_at", exportedAtIso)
+            ) + " -->", ""
+    )
+    for (row in exportMessageRows(messages)) {
+        val media = row.optJSONObject("media")
+        val mediaName = media?.optString("name").orEmpty()
+        val mediaLabel = if (media != null) {
+            "📎 ${oneLine(mediaName)} " +
+                "(${formatMediaBytes(media.optLong("size", 0L))})"
+        } else ""
+        lines.add(
+            "<!-- muse-deck-msg " + commentJson(
+                JSONObject()
+                    .put("from", row.optString("from"))
+                    .put("created_at", row.optString("created_at"))
+                    .put("mediaName", mediaName)
+                    .put("mediaLabel", mediaLabel)
+            ) + " -->"
+        )
+        lines.add(
+            "**${oneLine(row.optString("from"))}** · " +
+                oneLine(row.optString("created_at"))
+        )
+        if (mediaLabel.isNotEmpty()) lines.add(mediaLabel)
+        lines.add("")
+        val body = row.optString("body")
+        if (body.isNotEmpty()) {
+            for (line in body.split("\n")) {
+                lines.add(
+                    if (Regex("^<!--\\s*/?muse-deck").containsMatchIn(line)) {
+                        "<!-- muse-deck-esc -->$line"
+                    } else line
+                )
+            }
+        }
+        lines.add("<!-- /muse-deck-msg -->")
+        lines.add("")
+    }
+    return lines.joinToString("\n")
+}
+
+/**
+ * Parse an export file back: desktop/Android JSON, Markdown
+ * v2, Markdown v1, or the legacy Android envelope. Anything
+ * else is null so the UI can say "that is not a room export"
+ * honestly. An empty export parses as empty (not an error).
+ * Over-cap files report [RoomExport.totalMessages] and
+ * [RoomExport.truncated] instead of silently dropping.
  */
 fun parseRoomExport(raw: String?): RoomExport? {
-    val text = raw?.trim().orEmpty()
-    if (text.isEmpty()) return null
+    val text = raw?.removePrefix("\uFEFF")
+        ?.replace(Regex("\r\n?|\u2028|\u2029"), "\n")
+        .orEmpty()
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return null
+    return if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        parseRoomExportJson(trimmed)
+    } else {
+        parseRoomExportMarkdown(text.split("\n"))
+    }
+}
+
+private fun finishRoomExport(
+    slug: String,
+    title: String,
+    all: List<RoomExportMessage>
+): RoomExport = RoomExport(
+    slug = slug,
+    title = title,
+    messages = all.take(ROOM_EXPORT_MAX_MESSAGES),
+    totalMessages = all.size,
+    truncated = all.size > ROOM_EXPORT_MAX_MESSAGES
+)
+
+private fun parseRoomExportJson(trimmed: String): RoomExport? {
     val root = try {
-        JSONObject(text)
+        JSONObject(trimmed)
     } catch (_: Exception) {
         return null
     }
+    val kind = root.optString("kind")
     val format = root.optString("format")
-    if (format.isNotEmpty() && format != ROOM_EXPORT_FORMAT) {
+    val desktop = kind == "roomchat-export"
+    val legacy = format == ROOM_EXPORT_FORMAT
+    if (!desktop && !legacy) return null
+    if (desktop && root.has("app") &&
+        root.optString("app") != "muse-deck"
+    ) {
+        return null
+    }
+    if (root.has("version") && root.optInt("version", -1) != 1) {
         return null
     }
     val arr = root.optJSONArray("messages") ?: return null
-    val room = root.optJSONObject("room")
+    val roomObj = root.optJSONObject("room")
+    val slug = root.optString("room_slug").trim()
+        .ifEmpty { roomObj?.optString("slug")?.trim().orEmpty() }
+    val title = if (roomObj != null) {
+        roomObj.optString("title").trim()
+    } else {
+        root.optString("room").trim()
+    }
     val messages = mutableListOf<RoomExportMessage>()
     for (i in 0 until arr.length()) {
-        if (messages.size >= ROOM_EXPORT_MAX_MESSAGES) break
-        val row = arr.optJSONObject(i) ?: continue
+        val row = arr.optJSONObject(i) ?: return null
+        val from = optStringAny(row, "from", "name", "sender").trim()
+        if (from.isEmpty()) return null
+        if (row.has("body") && row.opt("body") !is String) return null
+        val media = row.opt("media")
+        val mediaName = when {
+            media == null || media == JSONObject.NULL -> ""
+            media is JSONObject -> {
+                val name = media.opt("name")
+                if (name !is String) return null
+                name.trim()
+            }
+            else -> return null
+        }
         val body = row.optString("body")
-        val mediaName = row.optJSONObject("media")
-            ?.optString("name")?.trim().orEmpty()
         if (body.isBlank() && mediaName.isEmpty()) continue
         messages.add(
             RoomExportMessage(
                 id = row.optLong("id", 0L),
-                from = optStringAny(row, "from", "name", "sender")
-                    .ifBlank { "?" },
+                from = from,
                 body = body.take(8000),
                 createdAt = row.optString("created_at"),
                 replyTo = row.optLong("reply_to", 0L),
@@ -916,12 +1047,180 @@ fun parseRoomExport(raw: String?): RoomExport? {
             )
         )
     }
-    if (messages.isEmpty()) return null
-    return RoomExport(
-        slug = room?.optString("slug")?.trim().orEmpty(),
-        title = room?.optString("title")?.trim().orEmpty(),
-        messages = messages
-    )
+    return finishRoomExport(slug, title, messages)
+}
+
+private fun parseRoomExportMarkdown(lines: List<String>): RoomExport? {
+    var room = ""
+    var version = 0
+    var i = 0
+    while (i < lines.size && i < 20) {
+        val line = lines[i].trim()
+        if (line.isEmpty()) {
+            i++
+            continue
+        }
+        val v2 = Regex(
+            "^<!-- muse-deck roomchat chat-export v(\\d+)" +
+                "(?:\\s+(.*))? -->$"
+        ).matchEntire(line)
+        val v1 = Regex(
+            "^<!-- muse-deck roomchat-export v(\\d+)" +
+                "(?:\\s*·.*)? -->$"
+        ).matchEntire(line)
+        if (v2 != null || v1 != null) {
+            val match = v2 ?: v1!!
+            version = match.groupValues[1].toIntOrNull() ?: return null
+            if (version != if (v2 != null) 2 else 1) return null
+            val metaText = if (v2 != null) {
+                v2.groupValues.getOrNull(2).orEmpty()
+            } else ""
+            if (metaText.isNotEmpty()) {
+                val meta = try {
+                    JSONObject(metaText)
+                } catch (_: Exception) {
+                    return null
+                }
+                room = meta.optString("room")
+            }
+            i++
+            break
+        }
+        if (room.isEmpty() && Regex("^#[ \\t]").containsMatchIn(lines[i])) {
+            room = lines[i].replace(Regex("^#[ \\t]*"), "").trim()
+            i++
+            continue
+        }
+        return null
+    }
+    if (version == 0) return null
+    val rest = lines.drop(i)
+    if (rest.all { it.isBlank() }) {
+        return finishRoomExport("", room, emptyList())
+    }
+    val messages = mutableListOf<RoomExportMessage>()
+    if (version == 2) {
+        var idx = 0
+        while (idx < rest.size) {
+            if (rest[idx].isBlank()) {
+                idx++
+                continue
+            }
+            val head = Regex("^\\s{0,3}<!-- muse-deck-msg (.*) -->\\s*$")
+                .matchEntire(rest[idx]) ?: return null
+            val meta = try {
+                JSONObject(head.groupValues[1])
+            } catch (_: Exception) {
+                return null
+            }
+            val from = meta.optString("from")
+            if (from.isBlank()) return null
+            val mediaName = meta.optString("mediaName")
+            val mediaLabel = meta.optString("mediaLabel")
+            val block = mutableListOf<String>()
+            idx++
+            while (idx < rest.size &&
+                !Regex("^\\s{0,3}<!-- /muse-deck-msg -->\\s*$")
+                    .matches(rest[idx])
+            ) {
+                block.add(rest[idx])
+                idx++
+            }
+            if (idx >= rest.size) return null
+            idx++
+            var pos = 0
+            if (block.getOrNull(pos)?.startsWith("**") == true) pos++
+            if (mediaLabel.isNotEmpty() &&
+                block.getOrNull(pos) == mediaLabel
+            ) {
+                pos++
+            }
+            if (block.getOrNull(pos) == "") pos++
+            val body = block.drop(pos).joinToString("\n") { line ->
+                line.removePrefix("<!-- muse-deck-esc -->")
+            }
+            messages.add(
+                RoomExportMessage(
+                    id = 0L, from = from, body = body.take(8000),
+                    createdAt = meta.optString("created_at"),
+                    replyTo = 0L, mediaName = mediaName
+                )
+            )
+        }
+        if (messages.isEmpty()) return null
+    } else {
+        // v1: "**name** · time" heads, raw body, trailing
+        // paperclip line is media only as the last line.
+        var from: String? = null
+        var createdAt = ""
+        val bodyLines = mutableListOf<String>()
+        fun flush() {
+            val sender = from ?: return
+            var mediaName = ""
+            val linesCopy = bodyLines.toMutableList()
+            while (linesCopy.isNotEmpty() &&
+                linesCopy.first().isBlank()
+            ) {
+                linesCopy.removeAt(0)
+            }
+            while (linesCopy.isNotEmpty() &&
+                linesCopy.last().isBlank()
+            ) {
+                linesCopy.removeAt(linesCopy.lastIndex)
+            }
+            val last = linesCopy.lastOrNull()
+            val paperclip = last?.let {
+                Regex("^📎\\s+(.+)\\s+\\([^)]*\\)$").matchEntire(it)
+            }
+            if (paperclip != null) {
+                mediaName = paperclip.groupValues[1].trim()
+                linesCopy.removeAt(linesCopy.lastIndex)
+                while (linesCopy.isNotEmpty() &&
+                    linesCopy.last().isBlank()
+                ) {
+                    linesCopy.removeAt(linesCopy.lastIndex)
+                }
+            }
+            val body = linesCopy.joinToString("\n").trim('\n')
+            if (body.isNotBlank() || mediaName.isNotEmpty()) {
+                messages.add(
+                    RoomExportMessage(
+                        id = 0L, from = sender,
+                        body = body.take(8000),
+                        createdAt = createdAt, replyTo = 0L,
+                        mediaName = mediaName
+                    )
+                )
+            }
+            bodyLines.clear()
+        }
+        // Date-shaped tail required: an ordinary bold-dot body
+        // line ("**Penting** · bukan pengirim") stays body.
+        val headRe = Regex(
+            "^\\s{0,3}\\*\\*([^*]{1,64})\\*\\*[ \\t]*·[ \\t]*(.*)$"
+        )
+        for (line in rest) {
+            val head = headRe.matchEntire(line)
+            val tail = head?.groupValues?.get(2)?.trim().orEmpty()
+            val isHead = head != null &&
+                head.groupValues[1].isNotBlank() &&
+                (tail.isEmpty() ||
+                    Regex("^\\d{4}-\\d{2}-\\d{2}([T ].*)?$")
+                        .matches(tail))
+            if (isHead && head != null) {
+                flush()
+                from = head.groupValues[1].trim()
+                createdAt = tail
+            } else if (from != null) {
+                bodyLines.add(line)
+            } else if (line.isNotBlank()) {
+                return null
+            }
+        }
+        flush()
+        if (messages.isEmpty()) return null
+    }
+    return finishRoomExport("", room, messages)
 }
 
 /**

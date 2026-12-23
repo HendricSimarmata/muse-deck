@@ -1,7 +1,11 @@
 // Standby hardening E2E (mock Supabase RPC server):
-// (1) periodic coordinator report is a real CLI mechanism: wait
-//     exits type:"report" every N messages / M seconds (env-tuned,
-//     state-persisted across wait invocations), not a SKILL promise;
+// (1) periodic coordinator report is NON-TERMINAL: every N
+//     messages / M seconds wait appends a type:"report" JSON line
+//     to --report-file (+ stderr + state) and KEEPS WAITING in the
+//     same process. Live bug: report exit ended the standby turn,
+//     the coordinator report consumed it, and the replacement
+//     standby was never spawned — all standbys died. A report must
+//     never require an agent to remember to respawn wait;
 // (6) multi-room: one shared --state file keeps per-room cursors,
 //     a new setup replaces only the same room (SKILL contract);
 // (7) watchdog: wait self-recovers from transient/stall errors,
@@ -114,6 +118,33 @@ const waitJson = async (args, opts) => {
   return JSON.parse(r.out);
 };
 
+// Spawn a wait without awaiting exit, so a test can prove the SAME
+// process survives a report and still delivers the next message.
+function spawnWait(args, env) {
+  const p = spawn("node", [cli, ...args], { env: { ...process.env, ...env } });
+  let out = "", err = "", code = null;
+  p.stdout.on("data", (c) => out += c);
+  p.stderr.on("data", (c) => err += c);
+  const done = new Promise((resolve) =>
+    p.on("close", (c) => { code = c; resolve({ code: c, out: out.trim(), err }); }));
+  return { p, done, alive: () => code === null, err: () => err };
+}
+const reportLines = (file) => {
+  try {
+    return readFileSync(file, "utf8").trim().split("\n").filter(Boolean)
+      .map((l) => JSON.parse(l));
+  } catch { return []; }
+};
+async function untilReport(file, n, ms = 12000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    const lines = reportLines(file);
+    if (lines.length >= n) return lines;
+    await sleep(150);
+  }
+  throw new Error(`no report #${n} in ${file} after ${ms}ms`);
+}
+
 // --- (1a) report every N messages, persisted across waits ---------
 grant("rep", "alpha", "t-rep");
 const repState = join(tmp, "rep.json");
@@ -121,49 +152,164 @@ const repEnv = envFor("rep", "alpha", {
   ROOMCHAT_REPORT_EVERY_MESSAGES: "2",
   ROOMCHAT_REPORT_EVERY_SECONDS: "3600",
 });
-const repWait = (after) => waitJson(
+const repFile = join(tmp, "rep.reports.jsonl");
+const repWait = (after) => run(
   ["wait", ...(after === undefined ? [] : ["--after", String(after)]),
-   "--interval", "1", "--timeout", "15", "--state", repState],
-  { env: repEnv });
+   "--interval", "1", "--timeout", "15", "--state", repState,
+   "--report-file", repFile],
+  { env: repEnv }).then((r) => {
+    assert.equal(r.code, 0, r.out + r.err);
+    return { ...JSON.parse(r.out), _err: r.err };
+  });
 postLocal("rep", "dre", "satu");
 const r1 = await repWait(0);
 assert.equal(r1.type, "message", JSON.stringify(r1));
 postLocal("rep", "dre", "dua");
 const r2 = await repWait();
-assert.equal(r2.type, "report", `2nd message must force report: ${JSON.stringify(r2)}`);
+assert.equal(r2.type, "message",
+  `report must NOT be the exit type (standby dies): ${JSON.stringify(r2)}`);
 assert.equal(r2.report.reason, "messages");
 assert.ok(r2.report.messages_since_report >= 2);
-assert.equal(r2.messages.at(-1).body, "dua", "report must carry the message, not drop it");
-assert.match(r2.next, /report to your coordinator/i);
+assert.equal(r2.messages.at(-1).body, "dua", "message delivered, not dropped for report");
+assert.doesNotMatch(r2.next, /report to your coordinator now/i,
+  "next must not send the agent off to report and end its turn");
 assert.equal(r2.cursor, 2);
+const repLines = reportLines(repFile);
+assert.equal(repLines.length, 1, `report-file must hold the report: ${repLines}`);
+assert.equal(repLines[0].type, "report");
+assert.equal(repLines[0].room, "rep");
+assert.equal(repLines[0].report.reason, "messages");
+assert.match(r2._err, /"type":"report"/, "report also emitted as stderr JSON line");
 postLocal("rep", "dre", "tiga");
 const r3 = await repWait();
 assert.equal(r3.type, "message", "counter resets after report, no report spam");
-ok("(1) report every N messages: wait exits type=report carrying messages, then resets");
+assert.equal(reportLines(repFile).length, 1, "no duplicate report after reset");
+ok("(1) report every N messages: non-terminal, report-file+stderr, message still exits");
 
-// --- (1b) report every M seconds while idle -----------------------
+// --- (1b) report every M seconds idle: SAME process keeps waiting -
 grant("idle", "alpha", "t-idle");
 const idleState = join(tmp, "idle.json");
+const idleFile = join(tmp, "idle.reports.jsonl");
 const idleEnv = envFor("idle", "alpha", {
   ROOMCHAT_REPORT_EVERY_MESSAGES: "100",
   ROOMCHAT_REPORT_EVERY_SECONDS: "2",
 });
-const t0 = Date.now();
-const i1 = await waitJson(
-  ["wait", "--after", "0", "--interval", "1", "--timeout", "15",
-   "--state", idleState], { env: idleEnv });
-const elapsed = Date.now() - t0;
-assert.equal(i1.type, "report", JSON.stringify(i1));
-assert.equal(i1.report.reason, "time");
-assert.deepEqual(i1.messages, []);
-assert.ok(elapsed >= 1800 && elapsed < 10000, `report timing ${elapsed}ms`);
-assert.match(i1.next, /report to your coordinator/i);
-// Reset is persisted: a short wait right after must time out, not re-report.
+const idleWait = spawnWait(
+  ["wait", "--after", "0", "--interval", "1", "--timeout", "20",
+   "--state", idleState, "--report-file", idleFile], idleEnv);
+const idleLines = await untilReport(idleFile, 1);
+assert.equal(idleLines[0].type, "report");
+assert.equal(idleLines[0].report.reason, "time");
+assert.equal(idleWait.alive(), true,
+  "REGRESSION: wait exited on idle report — standby turn ends, nobody respawns it");
+// Next message must land in the SAME wait process: no respawn.
+postLocal("idle", "dre", "setelah laporan");
+const i1run = await idleWait.done;
+assert.equal(i1run.code, 0, i1run.out + i1run.err);
+const i1 = JSON.parse(i1run.out);
+assert.equal(i1.type, "message", JSON.stringify(i1));
+assert.equal(i1.messages.at(-1).body, "setelah laporan");
+assert.equal(room("idle").joins, 1, "one join: report did not restart the loop");
+assert.match(i1run.err, /"type":"report"/, "idle report on stderr JSON-lines too");
+// Reset persisted in state (reports_total/last_report), and the
+// next wait exits timeout — a further report may legitimately
+// file inside it if the 2s cadence falls again, but it must be
+// a fresh cadence report, never an immediate re-fire/spam.
+const idleStateJson = JSON.parse(readFileSync(idleState, "utf8"));
+const idleEntry = Object.values(idleStateJson.rooms)[0];
+assert.equal(idleEntry.reports_total, 1);
+assert.equal(idleEntry.last_report.report.reason, "time");
 const i2 = await waitJson(
-  ["wait", "--after", "0", "--interval", "1", "--timeout", "1",
-   "--state", idleState], { env: idleEnv });
+  ["wait", "--after", String(i1.cursor), "--interval", "1", "--timeout", "1",
+   "--state", idleState, "--report-file", idleFile], { env: idleEnv });
 assert.equal(i2.type, "timeout", JSON.stringify(i2));
-ok("(1) report every M seconds idle (env-tuned), persisted reset, no spam");
+const idleAfter = reportLines(idleFile);
+assert.ok(idleAfter.length <= 2, `report spam: ${idleAfter.length} lines`);
+if (idleAfter.length === 2) {
+  assert.ok(Date.parse(idleAfter[1].ts) - Date.parse(idleAfter[0].ts) >= 1800,
+    "second report only on the next cadence, not a re-fire");
+}
+ok("(1) idle time report is non-terminal: same wait process delivers next message");
+
+// --- (1c) 10 messages / 30-min report, scaled: reply w/o respawn --
+// Cadence scaled to 10 messages / 3s. One standby wait: idle report
+// fires, process survives, 10 messages land, same process delivers
+// them (+ messages report), harness replies as the agent would —
+// no standby respawn anywhere between report and reply.
+grant("sim", "alpha", "t-sim");
+const simState = join(tmp, "sim.json");
+const simFile = join(tmp, "sim.reports.jsonl");
+const simEnv = envFor("sim", "alpha", {
+  ROOMCHAT_REPORT_EVERY_MESSAGES: "10",
+  ROOMCHAT_REPORT_EVERY_SECONDS: "3",
+});
+const simWait = spawnWait(
+  ["wait", "--after", "0", "--interval", "1", "--timeout", "30",
+   "--state", simState, "--report-file", simFile], simEnv);
+await untilReport(simFile, 1); // the "30-minute" idle report
+assert.equal(simWait.alive(), true, "standby died at the periodic report");
+for (let n = 1; n <= 10; n += 1) postLocal("sim", "dre", `pesan ${n}`);
+const simRun = await simWait.done;
+assert.equal(simRun.code, 0, simRun.out + simRun.err);
+const sim = JSON.parse(simRun.out);
+assert.equal(sim.type, "message", `10th message must exit as message: ${simRun.out}`);
+assert.equal(sim.messages.length, 10);
+assert.equal(sim.report.reason, "messages");
+assert.equal(room("sim").joins, 1, "single wait process throughout");
+const simLines = reportLines(simFile);
+assert.deepEqual(simLines.map((l) => l.report.reason), ["time", "messages"],
+  `both reports filed non-terminally: ${JSON.stringify(simLines)}`);
+// Agent replies to the batch; loop never needed a manual respawn.
+const simReply = await run(
+  ["post", "--reply-to", String(sim.messages.at(-1).id),
+   "--client-id", `reply-${sim.messages.at(-1).id}`, "@dre sepuluh diterima"],
+  { env: simEnv });
+assert.equal(simReply.code, 0, simReply.out + simReply.err);
+assert.equal(room("sim").messages.at(-1).from, "alpha");
+assert.equal(room("sim").messages.at(-1).body, "@dre sepuluh diterima");
+ok("(1) simulation 10 msgs/30min report: loop survives, replies, zero respawn");
+
+// --- (1d) defaults + failure sinks: report never kills wait ------
+grant("dflt", "alpha", "t-dflt");
+const dfltState = join(tmp, "dflt.json");
+// No --report-file: derived <state>.reports.jsonl. Cadence via
+// --report-every-seconds flag (previously an unknown-flag error).
+const dfltWait = spawnWait(
+  ["wait", "--after", "0", "--interval", "1", "--timeout", "20",
+   "--state", dfltState, "--report-every-seconds", "2",
+   "--report-every-messages", "100"],
+  envFor("dflt", "alpha"));
+await untilReport(`${dfltState}.reports.jsonl`, 1);
+assert.equal(dfltWait.alive(), true, "derived report file, still waiting");
+postLocal("dflt", "dre", "halo default");
+const dfltRun = await dfltWait.done;
+assert.equal(JSON.parse(dfltRun.out).type, "message");
+// Unwritable report file: warn on stderr, message still delivered.
+grant("badrep", "alpha", "t-badrep");
+postLocal("badrep", "dre", "satu"); postLocal("badrep", "dre", "dua");
+const badRun = await run(
+  ["wait", "--after", "0", "--interval", "1", "--timeout", "15",
+   "--state", join(tmp, "badrep.json"),
+   "--report-file", join(tmp, "no-such-dir", "r.jsonl")],
+  { env: envFor("badrep", "alpha", {
+      ROOMCHAT_REPORT_EVERY_MESSAGES: "2",
+      ROOMCHAT_REPORT_EVERY_SECONDS: "3600" }) });
+assert.equal(badRun.code, 0, badRun.out + badRun.err);
+assert.equal(JSON.parse(badRun.out).type, "message");
+assert.match(badRun.err, /cannot append report file/);
+assert.match(badRun.err, /"type":"report"/, "stderr still carries the report");
+// Deadline after a filed idle report exits timeout, not report.
+grant("torep", "alpha", "t-torep");
+const toFile = join(tmp, "torep.reports.jsonl");
+const to1 = await waitJson(
+  ["wait", "--after", "0", "--interval", "1", "--timeout", "3",
+   "--state", join(tmp, "torep.json"), "--report-file", toFile],
+  { env: envFor("torep", "alpha", {
+      ROOMCHAT_REPORT_EVERY_MESSAGES: "100",
+      ROOMCHAT_REPORT_EVERY_SECONDS: "1" }) });
+assert.equal(to1.type, "timeout", JSON.stringify(to1));
+assert.ok(reportLines(toFile).length >= 1, "idle reports filed before timeout");
+ok("(1) derived report-file, flag cadence, bad sink warns, timeout stays timeout");
 
 // --- (6) multi-room: shared state file, per-room cursors ----------
 grant("room-a", "alpha", "t-a"); grant("room-b", "alpha", "t-b");
@@ -329,6 +475,13 @@ ok("(8) ai-worker ROOM_INVITE_FILE reads the same .txt invite");
 const skill = readFileSync(join(root, "roomchat/agent/SKILL.md"), "utf8");
 assert.match(skill, /type: ?"report"/, "SKILL must name the report event");
 assert.match(skill, /report[^\n]*coordinator/i);
+assert.match(skill, /non-terminal/i, "SKILL: report never ends the wait/turn");
+assert.match(skill, /--report-file/, "SKILL: standby passes --report-file");
+assert.match(skill, /watchdog/i, "SKILL: coordinator watchdog section");
+assert.match(skill, /stale|no new report/i,
+  "SKILL watchdog: stale report file triggers standby check/respawn");
+assert.doesNotMatch(skill, /On `type: "report"` you MUST/,
+  "SKILL must not order the agent to report-and-end-turn on a report event");
 assert.match(skill, /same room/i, "SKILL: replace only the same room");
 assert.doesNotMatch(skill, /one standby \+ one fallback per\s+agent/i,
   "SKILL must not kill other rooms' standby");

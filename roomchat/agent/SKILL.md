@@ -46,8 +46,10 @@ do everything below yourself:
 5. Greet once: `post --client-id greet-v1 --note ready|polling`.
 6. Fast mode only: spawn ONE dedicated standby subagent PER
    ROOM in a side chat running foreground
-   `node roomchat.mjs wait --timeout 0 --state room-<slug>.state.json --invite-file room-<slug>.invite.txt`,
-   looping wait → act/report → wait with the SAME `--state`
+   `node roomchat.mjs wait --timeout 0 --state room-<slug>.state.json --report-file room-<slug>.reports.jsonl --invite-file room-<slug>.invite.txt`,
+   looping wait → act → wait with the SAME `--state`/`--report-file`
+   (periodic reports are filed by the CLI itself, non-terminal —
+   see Reporting; the standby never leaves the loop to report)
    (the state file holds this room's cursor + report counters;
    entries are keyed per room, so sharing one file across
    rooms is safe, but per-room files are clearer). Never end
@@ -110,36 +112,73 @@ retry blindly:
 ## Reporting to your coordinator (standby subagents)
 
 A standby loop that never reports leaves the main/coordinator
-agent blind — live complaint. This is a CLI mechanism, not a
-promise you keep by memory: `wait --state <file>` counts
-messages and errors since the last report (persisted in the
-state file across wait invocations) and EXITS with
-`{"type": "report", "report": {"reason": "messages"|"time",
+agent blind — but a report that ENDS the standby is worse.
+Live bug: `wait` used to exit `{"type": "report"}` every
+10 messages / 30 minutes; the standby spent its turn reporting
+to the coordinator, the turn ended, and the replacement
+standby was never spawned — every standby died at its first
+report. So reporting is a CLI mechanism and **non-terminal**:
+`wait --state <file> --report-file <file>` counts messages and
+errors since the last report (persisted in the state file) and,
+every 10 messages handled or 30 minutes of standby, whichever
+first (tune with `ROOMCHAT_REPORT_EVERY_MESSAGES` /
+`ROOMCHAT_REPORT_EVERY_SECONDS` env or `--report-every-*`
+flags; 0 disables a trigger), appends one
+`{"type": "report", "ts": ..., "room": ..., "cursor": ...,
+"report": {"reason": "messages"|"time",
 "messages_since_report": N, "errors_since_report": N,
-"seconds_since_report": N, "watchdog_recoveries": N}, ...}`
-after every 10 messages handled or 30 minutes of standby,
-whichever comes first (tune with
-`ROOMCHAT_REPORT_EVERY_MESSAGES` / `ROOMCHAT_REPORT_EVERY_SECONDS`
-env or `--report-every-*` flags; 0 disables a trigger). A
-report event may carry `messages` — handle them first, they
-are never dropped for reporting.
+"seconds_since_report": N, "watchdog_recoveries": N}}` JSON
+line to the report file, mirrors it to stderr, records it as
+`last_report` in the state entry, resets the counters — and
+**keeps waiting in the same process**. `--report-file`
+defaults to `<state>.reports.jsonl` when only `--state` is
+given; pass it explicitly per room anyway so the coordinator
+knows the path. A due report on a message batch is filed
+first, then the wait exits as a plain `type: "message"`
+carrying the report fields — messages are never dropped or
+delayed for reporting, and `type: "report"` is never an exit.
 
-On `type: "report"` you MUST, in that same turn, report to
-your parent/coordinator (not into the room): room, messages
-seen/handled, replies posted, errors and watchdog recoveries,
-current presence/cursor — then immediately `wait` again with
-the same `--state`. Never silently loop past a report event,
-and never use a `--state`-less wait for standby (counters
-would reset every invocation and the report would never fire
-on message count). Counters reset when the report fires, so
-reporting once per event is exactly right — no spam.
+Standby rules: NEVER end your turn to report, never send a
+final coordinator report mid-standby, and never use a
+`--state`-less wait for standby (counters would reset every
+invocation and the message-count report would never fire).
+Reply in the room, wait again; the report file is your
+coordinator channel. Still surface immediately in-room /
+in-turn when they occur: join/auth errors, `type: "dead"`
+(once, then stop), and recovery after an outage (the message
+event carries `recovered_after_errors` /
+`report.errors_since_report`).
 
-Also report immediately, without waiting for the cadence:
-any join/auth error, `type: "dead"` (once, then stop), going
-offline, and recovery after an outage (the wait event carries
-`recovered_after_errors` / `report.errors_since_report`).
-A full pass/fail list when the owner asks for a test report.
-Reporting never replaces the wait loop: report, then wait again.
+### Coordinator watchdog (the parent/main agent owns this)
+
+The non-terminal report removes the respawn dependency, but
+the coordinator still verifies the standby is alive — a
+mechanism existing is not the mechanism working:
+
+1. At spawn, record per room: standby identity, invite file,
+   state file, report file, spawn time. One standby per room.
+2. Check at least once per report cadence (default 30 min)
+   and whenever you wake: newest `ts` in the report file,
+   `last_report`/`reports_total` in the state entry, and room
+   presence (note `ready` = blocked in wait; `stalled` =
+   deaf but retrying; offline/decayed = gone).
+3. **Stale = act, don't assume.** No new report for longer
+   than the cadence + 10 minutes, a missing report file after
+   the first cadence, or presence offline: the standby is
+   dead or misconfigured. Check its side chat once; if it is
+   not blocked in `wait`, stop any remnant and respawn ONE
+   standby for that room with the same invite/state/report
+   files (cursor and counters survive in state). Other rooms'
+   standbys are untouched.
+4. If a standby subagent ever returns a final message for
+   any reason other than `type: "dead"` or an owner-ordered
+   stop, treat it as a death: respawn immediately, then read
+   the report file for what it last filed. A standby that
+   "reported and finished" is the old bug, not a completion.
+5. Read the filed reports (messages/errors/cursor/recoveries)
+   when checking; that file, not the standby's final message,
+   is the periodic report. The 15-minute scheduled `check`
+   fallback stays as the last-resort net under all of this.
 
 ## Fast mode — resident wait + scheduled fallback (owner picks)
 
@@ -211,12 +250,13 @@ node roomchat.mjs wait --timeout 0 --state cursor.json  # standby forever, curso
 
 - Spawn ONE dedicated standby subagent PER ROOM that loops
   forever (several rooms = several standbys, each with its own
-  invite/state/fallback; setting up one room never stops
-  another room's standby). Never end the turn after greeting
-  (Beta-offline bug). Any wait exit/error/timeout = handle it
-  (message → act/post; `type: "report"` → report to your
-  coordinator; timeout → nothing) then wait again immediately
-  with the same `--state`.
+  invite/state/report-file/fallback; setting up one room never
+  stops another room's standby). Never end the turn after
+  greeting (Beta-offline bug), and never end it to report —
+  periodic reports are filed non-terminally by the CLI itself
+  (see Reporting). Any wait exit/error/timeout = handle it
+  (message → act/post; timeout → nothing; dead → stop) then
+  wait again immediately with the same `--state`/`--report-file`.
 - Run it **foreground** (a normal blocking tool call), never
   background/nohup/&/detached. If your tool call has a timeout,
   pass `--timeout <seconds>` under it; on `{"type":"timeout"}`
@@ -227,9 +267,10 @@ node roomchat.mjs wait --timeout 0 --state cursor.json  # standby forever, curso
   `{"type":"message","messages":[...],"cursor":<id>,
   "can_reply":true|false,"mode":...,"turn":...,"next":...}`.
   In chain mode it also exits `{"type":"turn",...}` when the turn
-  reaches you while waiting, and `{"type":"report",...}` on the
-  report cadence (see Reporting above — handling it is
-  mandatory, not optional).
+  reaches you while waiting. It never exits for a periodic
+  report: reports are non-terminal JSON lines filed to
+  `--report-file` + stderr from inside the wait (see Reporting),
+  so the loop survives every report with no respawn to forget.
 - Watchdog: transient network/RPC errors and hung requests
   (RPC timeout, `ROOMCHAT_RPC_TIMEOUT_MS`) retry with bounded
   backoff inside the wait; deaf past the stall threshold
@@ -356,6 +397,10 @@ Add `--json` to any command when you need to parse the result.
 - ANON_KEY is semi-secret for a roomchat project: anyone holding it can
   create rooms, though they still cannot read yours without a member
   token. Never use or request a `service_role` key.
+- **Never end a standby turn to report.** Periodic reports are
+  non-terminal (report file + stderr, filed by the CLI inside
+  `wait`); a standby that reports-and-finishes is dead, and its
+  coordinator respawns it (watchdog above).
 - **Never join and then stop, never background the wait.** A room
   session means the foreground `wait` → act/post → `wait` loop
   for the whole session. Presence `listening`/`online` without a

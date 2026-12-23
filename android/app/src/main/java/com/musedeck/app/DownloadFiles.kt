@@ -279,3 +279,51 @@ fun isRedirectDowngrade(fromUrl: String, toUrl: String): Boolean {
     val to = toUrl.substringBefore(':').lowercase()
     return from == "https" && to != "https"
 }
+
+/**
+ * Human label for a download before its final name is known:
+ * the meaningful suggested name, else a kind label derived from
+ * the MIME type. Never blank, so toasts/dialogs/notifications
+ * can always name the file the user asked for.
+ */
+fun downloadDisplayLabel(suggested: String?, mime: String?): String =
+    meaningfulDownloadName(suggested) ?: run {
+        val kind = when {
+            mime?.startsWith("image/") == true -> "image"
+            mime?.startsWith("video/") == true -> "video"
+            mime?.startsWith("audio/") == true -> "audio"
+            mime == "application/pdf" -> "document"
+            else -> "download"
+        }
+        "muse-$kind.${mimeToExt(mime) ?: "bin"}"
+    }
+
+/**
+ * One outcome sentence for toast, dialog, and notification:
+ * success and failure both name the file AND the location, so
+ * "saved" is findable and "failed" is never a mystery file.
+ * [location] is the actual folder on success and the intended
+ * folder on failure.
+ */
+fun downloadOutcomeMessage(
+    success: Boolean,
+    fileName: String,
+    location: String,
+    reason: String?,
+    indonesian: Boolean
+): String = when {
+    success && indonesian ->
+        "✓ Tersimpan: $fileName di $location. Lihat di tab File."
+    success ->
+        "✓ Saved: $fileName in $location. See it in the Files tab."
+    indonesian ->
+        "✗ $fileName gagal diunduh dan tidak tersimpan di " +
+            "$location" +
+            (if (!reason.isNullOrBlank()) " ($reason)" else "") +
+            ". Periksa koneksi/VPN, lalu coba lagi."
+    else ->
+        "✗ $fileName failed to download and was not saved in " +
+            "$location" +
+            (if (!reason.isNullOrBlank()) " ($reason)" else "") +
+            ". Check the connection/VPN, then try again."
+}

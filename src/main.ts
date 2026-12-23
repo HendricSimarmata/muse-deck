@@ -2317,16 +2317,29 @@ function maybeRenderAzRail(snap: Snapshot) {
   renderAzRail(filteredAccounts(snap));
 }
 
-function usageLine(account: Account): string {
+function usageLine(account: Account, full = false): string {
   const parts: string[] = [];
-  if (typeof account.weeklyUsedPct === "number") {
-    parts.push(t("usageWeeklyLeft", { pct: 100 - account.weeklyUsedPct }));
+  const weekly = account.weeklyUsedPct;
+  const bonus = account.additionalMillions;
+  if (typeof weekly === "number") {
+    const left = 100 - weekly;
+    // The account-main column is ~81px in the 200px panel: the
+    // full "Mingguan sisa 97% · Bonus 1B" ellipsized to
+    // "Mingguan sisa …", clipping both numbers away. The row
+    // shows the compact form; the full wording stays in the
+    // title/aria-label (full = true).
+    if (full) parts.push(t("usageWeeklyLeft", { pct: left }));
+    else if (typeof bonus === "number") parts.push(`${left}%`);
+    else parts.push(t("usageWeeklyShort", { pct: left }));
   }
-  if (typeof account.additionalMillions === "number") {
-    const m = account.additionalMillions;
-    const amount = m >= 1000 ? `${(m / 1000).toFixed(m % 1000 ? 1 : 0)}B`
-      : `${m}M`;
-    parts.push(t("usageBonus", { amount }));
+  if (typeof bonus === "number") {
+    const amount = bonus >= 1000
+      ? `${(bonus / 1000).toFixed(bonus % 1000 ? 1 : 0)}B`
+      : `${bonus}M`;
+    // "+250M" next to the weekly percent: "Bonus 250M" still
+    // clipped in the row; the full label is in the title.
+    if (!full && typeof weekly === "number") parts.push(`+${amount}`);
+    else parts.push(t("usageBonus", { amount }));
   }
   return parts.join(" · ");
 }
@@ -2356,8 +2369,12 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
     : account.sleeping
       ? t("chipSleeping")
       : sessionLabel(account);
-  li.setAttribute("aria-label", `${account.name} — ${statusText}`);
-  li.title = `${account.name} — ${statusText}`;
+  const usageFull = usageLine(account, true);
+  li.setAttribute(
+    "aria-label",
+    `${account.name} — ${statusText}${usageFull ? ` — ${usageFull}` : ""}`,
+  );
+  li.title = `${account.name} — ${statusText}${usageFull ? ` — ${usageFull}` : ""}`;
   const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
   const on = !account.sleeping;
   li.innerHTML = `
@@ -2368,7 +2385,7 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
     </span>
     <span class="account-main">
       <span class="account-name">${escapeHtml(account.name)}</span>
-      <span class="account-usage" title="${escapeHtml(usageLine(account) || t("usageUnknown"))}">${escapeHtml(usageLine(account) || "—")}</span>
+      <span class="account-usage" title="${escapeHtml(usageFull || t("usageUnknown"))}">${escapeHtml(usageLine(account) || "—")}</span>
     </span>
     <span class="country-code" aria-hidden="true">${escapeHtml(currentCountryCode || "—")}</span>
     <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"

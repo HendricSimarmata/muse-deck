@@ -535,8 +535,9 @@ function parseChatImportMarkdown(lines: string[]): ChatImport | null {
  *  Returns null for anything else — the caller shows one plain
  *  "not a chat export" message and imports nothing. A valid but
  *  empty export returns zero messages, distinct from invalid.
- *  Import is view-only: there is no bulk-post RPC, and silently
- *  re-posting history into a live room would wake every agent. */
+ *  Parsing posts nothing: the UI previews first and only posts
+ *  into the room after an explicit confirm, because re-posting
+ *  history into a live room wakes every agent in it. */
 export function parseChatImport(text: string): ChatImport | null {
   // Normalize BOM + CRLF/CR/unicode line breaks first: JS "." in
   // the header regexes excludes \r, so a Windows-editor round-trip
@@ -656,6 +657,71 @@ export function validateMediaFile(
     return { error: found.kind === "image" ? "roomMediaTooBigImage" : "roomMediaTooBigVideo" };
   }
   return { kind: found.kind, mime: found.mime };
+}
+
+export interface AttachmentCandidate { name: string; type: string; size: number }
+
+/** Judge a whole pick/paste at once: valid files queue together,
+ *  invalid ones are named with their reason — one bad file must
+ *  never silently drop the rest of a bulk attach. */
+export function planAttachmentBatch(
+  files: AttachmentCandidate[],
+): { accepted: Array<AttachmentCandidate & { kind: string; mime: string; index: number }>;
+     rejected: Array<{ name: string; error: string }> } {
+  const accepted: Array<AttachmentCandidate & { kind: string; mime: string; index: number }> = [];
+  const rejected: Array<{ name: string; error: string }> = [];
+  files.forEach((f, index) => {
+    const verdict = validateMediaFile(f.name, f.type, f.size);
+    if ("error" in verdict) rejected.push({ name: f.name || "?", error: verdict.error });
+    else accepted.push({ ...f, kind: verdict.kind, mime: verdict.mime, index });
+  });
+  return { accepted, rejected };
+}
+
+const PASTE_EXT: Record<string, string> = {
+  "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+  "image/gif": "gif", "video/mp4": "mp4", "video/webm": "webm",
+  "video/quicktime": "mov", "application/pdf": "pdf",
+  "text/plain": "txt", "application/zip": "zip",
+};
+
+/** Clipboard images arrive unnamed or as a generic "image.png":
+ *  give them a real, unique, correctly-extended name (the fatal
+ *  download rule applies to what we upload too). A real file name
+ *  from a copied file is kept exactly. */
+export function pastedFileName(
+  file: { name: string; type: string }, now = new Date(), index = 0,
+): string {
+  const generic = /^(image|img|screenshot|clipboard|pasted|untitled)( \(\d+\))?(\.[a-z0-9]+)?$/i;
+  if (file.name && !generic.test(file.name.trim())) return file.name;
+  const ext = PASTE_EXT[file.type]
+    || file.name.toLowerCase().split(".").pop()?.replace(/[^a-z0-9]/g, "")
+    || "bin";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+    `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `pasted-${stamp}${index > 0 ? `-${index + 1}` : ""}.${ext}`;
+}
+
+/** Room-history export name: says "room" in the file name itself,
+ *  so it can never be confused with a Muse account chat export. */
+export function roomExportFileName(title: string, kind: "json" | "md"): string {
+  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "").slice(0, 40) || "room";
+  return `muse-deck-room-${slug}.${kind}`;
+}
+
+/** One imported message as posted into the target room: original
+ *  sender + time stay visible (the poster is the importer), and an
+ *  attachment is named honestly — its bytes are not in the export. */
+export function importedMessageBody(
+  m: { from: string; created_at: string; body: string; mediaName: string },
+  lang: "en" | "id" = "en",
+): string {
+  const head = `[${lang === "id" ? "Impor" : "Imported"} · ${m.from}` +
+    `${m.created_at ? ` · ${m.created_at}` : ""}]`;
+  return [head, m.body, m.mediaName ? `📎 ${m.mediaName}` : ""]
+    .filter(Boolean).join("\n");
 }
 
 function formatBytes(n: number): string {
@@ -944,12 +1010,13 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   function downloadInvite(name: string, link: string, kind: "txt" | "env") {
     const files = inviteFileContents(link, name, getUiLanguage());
     if (!files) { announce(t("roomBadInvite")); return; }
+    const file = `muse-deck-invite-${name}.${kind}`;
     downloadTextFile(
-      `muse-deck-invite-${name}.${kind}`,
+      file,
       kind === "txt" ? files.txt : files.env,
       "text/plain;charset=utf-8",
     );
-    announce(t("roomInviteDownloaded", { name }));
+    announce(t("roomInviteDownloaded", { name, file }));
   }
   let inviteName = "";
   function showInvite(name: string, link: string) {
@@ -1192,7 +1259,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     ($("room-input") as HTMLTextAreaElement).disabled = blocked;
     ($("room-send") as HTMLButtonElement).disabled = blocked || mediaUploading;
     ($("room-attach") as HTMLButtonElement).disabled = blocked || mediaUploading;
-    ($("room-attach-remove") as HTMLButtonElement).disabled = mediaUploading;
+    ($("room-attach-remove") as HTMLButtonElement).disabled = mediaUploading || !attachments.length;
     const note = $("room-composer-note");
     note.classList.toggle("hidden", !blocked || !entry);
     if (entry && isClosed()) note.textContent = t("roomClosedNote");
@@ -1316,7 +1383,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   function resetRoomView() {
     replyTo = null;
     clearMediaCache();
-    if (attached) clearAttachment();
+    clearAttachments();
     members = []; tasks = []; info = null;
     membersSig = ""; tasksSig = ""; roomListSig = "";
     lastMessageId = 0; lastHeartbeat = 0; lastInfoTry = 0;
@@ -2018,12 +2085,19 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     };
     download.addEventListener("click", () => {
       download.disabled = true;
-      status.textContent = t("roomMediaLoading");
+      status.textContent = t("roomMediaDownloading", { name: media.name });
       void fetchMedia(entry, media).then((cached) => {
-        status.textContent = "";
         save(cached);
+        // A blob <a download> is silent in the shell: without this
+        // toast the user cannot tell it worked, or where it went.
+        const done = t("roomMediaDownloadDone", { name: cached.name });
+        status.textContent = done;
+        announce(done);
       }).catch((e: unknown) => {
-        status.textContent = t("roomMediaLoadFail", { error: friendly(e) });
+        const fail = t("roomMediaDownloadFail",
+          { name: media.name, error: friendly(e) });
+        status.textContent = fail;
+        announce(fail);
       }).finally(() => { download.disabled = false; });
     });
 
@@ -2219,125 +2293,215 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     } finally { pollBusy = false; }
   }
 
-  // ---- attach + send media ---------------------------------------
+  // ---- attach + send media (bulk queue + paste) ------------------
+  // One message carries one file server-side, so a bulk attach is
+  // a queue sent sequentially as separate messages. Sent files
+  // leave the queue immediately; a failure keeps the unsent rest
+  // attached for retry (same client_id resumes/dedupes).
   interface Attachment {
-    file: File; kind: string; mime: string;
-    previewUrl: string; clientId: string;
+    file: File; kind: string; mime: string; clientId: string;
   }
-  let attached: Attachment | null = null;
+  let attachments: Attachment[] = [];
   let mediaUploading = false;
 
-  function clearAttachment() {
-    if (attached) URL.revokeObjectURL(attached.previewUrl);
-    attached = null;
+  function clearAttachments() {
+    attachments = [];
     input("room-attach-input").value = "";
     $("room-attach-preview").classList.add("hidden");
     $("room-attach-thumb").innerHTML = "";
+    document.getElementById("room-attach-list")?.remove();
     ($("room-attach-progress") as HTMLProgressElement).classList.add("hidden");
     $("room-attach-status").textContent = "";
     renderComposer();
   }
 
-  function showAttachment(file: File, kind: string, mime: string) {
-    // Same CSP trap as stream previews: blob: <img>/<video> is
-    // blocked, so the own-attach thumbnail was broken too.
-    // Images preview via data: (FileReader); video gets an icon.
-    attached = { file, kind, mime, previewUrl: "", clientId: rand(12) };
+  function renderAttachments() {
+    if (!attachments.length) {
+      $("room-attach-preview").classList.add("hidden");
+      renderComposer();
+      return;
+    }
+    const totalSize = attachments.reduce((n, a) => n + a.file.size, 0);
+    $("room-attach-name").textContent = attachments.length === 1
+      ? attachments[0].file.name
+      : t("roomAttachCount", { count: attachments.length, size: formatBytes(totalSize) });
+    $("room-attach-size").textContent = attachments.length === 1
+      ? formatBytes(totalSize) : "";
+    // Per-file rows with their own remove: bulk without a way to
+    // drop one wrong file is a trap.
+    let list = document.getElementById("room-attach-list");
+    if (!list) {
+      list = document.createElement("div");
+      list.id = "room-attach-list";
+      list.className = "room-attach-list";
+      $("room-attach-status").before(list);
+    }
+    list.innerHTML = "";
+    for (const att of attachments) {
+      const row = document.createElement("div");
+      row.className = "room-attach-row";
+      const label = document.createElement("span");
+      label.textContent = `${att.kind === "image" ? "🖼" : att.kind === "video" ? "🎬" : "📄"} ${att.file.name} · ${formatBytes(att.file.size)}`;
+      const remove = document.createElement("button");
+      remove.className = "mini-btn";
+      remove.type = "button";
+      remove.textContent = "✕";
+      remove.disabled = mediaUploading;
+      remove.setAttribute("aria-label",
+        t("roomAttachRemoveOne", { name: att.file.name }));
+      remove.title = t("roomAttachRemoveOne", { name: att.file.name });
+      remove.addEventListener("click", () => {
+        if (mediaUploading) return;
+        attachments = attachments.filter((x) => x !== att);
+        if (attachments.length) renderAttachments();
+        else clearAttachments();
+      });
+      row.append(label, remove);
+      list.appendChild(row);
+    }
+    // Thumbnail: first image via data: (CSP blocks blob:), else icon.
     const thumb = $("room-attach-thumb");
     thumb.innerHTML = "";
-    if (kind === "video" || kind === "file") {
-      const span = document.createElement("span");
-      span.textContent = kind === "video" ? "🎬" : "📄";
-      thumb.appendChild(span);
-    } else {
+    const firstImage = attachments.find((a) => a.kind === "image");
+    if (firstImage) {
       const img = document.createElement("img");
-      img.alt = file.name;
+      img.alt = firstImage.file.name;
       thumb.appendChild(img);
       const reader = new FileReader();
       reader.onload = () => {
-        if (attached?.file === file && typeof reader.result === "string") {
+        if (attachments.includes(firstImage) && typeof reader.result === "string") {
           img.src = reader.result;
         }
       };
-      reader.readAsDataURL(file);
+      reader.readAsDataURL(firstImage.file);
+    } else {
+      const span = document.createElement("span");
+      span.textContent = attachments.some((a) => a.kind === "video") ? "🎬" : "📄";
+      thumb.appendChild(span);
     }
-    $("room-attach-name").textContent = file.name;
-    $("room-attach-size").textContent = formatBytes(file.size);
-    $("room-attach-status").textContent = "";
-    ($("room-attach-progress") as HTMLProgressElement).classList.add("hidden");
     $("room-attach-preview").classList.remove("hidden");
     renderComposer();
+  }
+
+  function addAttachments(files: File[]) {
+    if (!files.length || mediaUploading) return;
+    const plan = planAttachmentBatch(files);
+    for (const ok of plan.accepted) {
+      attachments.push({
+        file: files[ok.index], kind: ok.kind, mime: ok.mime,
+        clientId: rand(12),
+      });
+    }
+    if (plan.rejected.length) {
+      announce(t("roomAttachRejected", {
+        list: plan.rejected
+          .map((r) => `${r.name} (${t(r.error as never)})`).join(", "),
+      }));
+    } else {
+      status("");
+    }
+    if (attachments.length) renderAttachments();
     ($("room-input") as HTMLTextAreaElement).focus();
   }
 
+  // Bulk pick: many files in one dialog (index.html untouched).
+  input("room-attach-input").multiple = true;
   $("room-attach").addEventListener("click", () => input("room-attach-input").click());
   input("room-attach-input").addEventListener("change", () => {
-    const file = input("room-attach-input").files?.[0];
-    if (!file) return;
-    const verdict = validateMediaFile(file.name, file.type, file.size);
-    if ("error" in verdict) {
-      status(t(verdict.error));
-      input("room-attach-input").value = "";
-      return;
-    }
-    status("");
-    showAttachment(file, verdict.kind, verdict.mime);
+    const files = [...(input("room-attach-input").files ?? [])];
+    input("room-attach-input").value = "";
+    addAttachments(files);
+  });
+  // Paste an image/file straight into the composer. Text paste is
+  // untouched: we only intercept when the clipboard carries files.
+  ($("room-input") as HTMLTextAreaElement).addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (!files.length) return;
+    e.preventDefault();
+    const now = new Date();
+    addAttachments(files.map((f, i) => new File(
+      [f], pastedFileName(f, now, i),
+      { type: f.type, lastModified: f.lastModified })));
   });
   $("room-attach-remove").addEventListener("click", () => {
-    if (!mediaUploading) clearAttachment();
+    if (!mediaUploading) clearAttachments();
   });
 
+  async function uploadOne(
+    entry: RoomEntry, att: Attachment, caption: string,
+    onPercent: (percent: number) => void,
+  ) {
+    const buf = await att.file.arrayBuffer();
+    const sha = await sha256Hex(buf);
+    const begin = await rpc(store, "roomchat_media_begin", {
+      ...auth(entry),
+      p_kind: att.kind, p_mime: att.mime,
+      p_file_name: att.file.name, p_size: att.file.size,
+      p_sha256: sha, p_caption: caption, p_client_id: att.clientId,
+    }) as { duplicate?: boolean; upload_id?: string; next_seq?: number };
+    if (begin.duplicate) { onPercent(100); return; }
+    const bytes = new Uint8Array(buf);
+    const chunks = Math.ceil(bytes.length / MEDIA_CHUNK);
+    // Resume: the server tells us the first missing chunk, so a
+    // retry after a network drop does not re-upload everything.
+    for (let seq = begin.next_seq ?? 0; seq < chunks; seq++) {
+      await rpc(store, "roomchat_media_chunk", {
+        ...auth(entry), p_upload_id: begin.upload_id, p_seq: seq,
+        p_data_b64: bytesToB64(bytes.subarray(seq * MEDIA_CHUNK, (seq + 1) * MEDIA_CHUNK)),
+      });
+      onPercent(Math.round(((seq + 1) / chunks) * 100));
+    }
+    await rpc(store, "roomchat_media_finish", {
+      ...auth(entry), p_upload_id: begin.upload_id,
+    });
+  }
+
   async function sendMedia(entry: RoomEntry, caption: string) {
-    const current = attached;
-    if (!current) return;
+    const queue = [...attachments];
+    if (!queue.length) return;
     mediaUploading = true;
     renderComposer();
+    renderAttachments();
     const progress = $("room-attach-progress") as HTMLProgressElement;
     progress.classList.remove("hidden");
     progress.value = 0;
+    let sent = 0;
     try {
-      const buf = await current.file.arrayBuffer();
-      const sha = await sha256Hex(buf);
-      const begin = await rpc(store, "roomchat_media_begin", {
-        ...auth(entry),
-        p_kind: current.kind, p_mime: current.mime,
-        p_file_name: current.file.name, p_size: current.file.size,
-        p_sha256: sha, p_caption: caption, p_client_id: current.clientId,
-      }) as { duplicate?: boolean; upload_id?: string; next_seq?: number };
-      if (!begin.duplicate) {
-        const bytes = new Uint8Array(buf);
-        const chunks = Math.ceil(bytes.length / MEDIA_CHUNK);
-        // Resume: the server tells us the first missing chunk, so a
-        // retry after a network drop does not re-upload everything.
-        for (let seq = begin.next_seq ?? 0; seq < chunks; seq++) {
-          await rpc(store, "roomchat_media_chunk", {
-            ...auth(entry), p_upload_id: begin.upload_id, p_seq: seq,
-            p_data_b64: bytesToB64(bytes.subarray(seq * MEDIA_CHUNK, (seq + 1) * MEDIA_CHUNK)),
-          });
-          const percent = Math.round(((seq + 1) / chunks) * 100);
-          progress.value = percent;
-          $("room-attach-status").textContent =
-            t("roomMediaUploading", { name: current.file.name, percent });
-        }
-        await rpc(store, "roomchat_media_finish", {
-          ...auth(entry), p_upload_id: begin.upload_id,
+      for (const att of queue) {
+        await uploadOne(entry, att, sent === 0 ? caption : "", (percent) => {
+          progress.value = Math.round(((sent + percent / 100) / queue.length) * 100);
+          $("room-attach-status").textContent = t("roomMediaUploading",
+            { name: att.file.name, percent });
         });
+        sent += 1;
+        attachments = attachments.filter((x) => x !== att);
+        // Caption rode the first file; clear it now so a retry of
+        // the rest cannot post the same caption twice.
+        if (sent === 1) ($("room-input") as HTMLTextAreaElement).value = "";
+        if (attachments.length) renderAttachments();
       }
-      ($("room-input") as HTMLTextAreaElement).value = "";
-      clearAttachment();
-      status(t("roomMediaSent"));
+      clearAttachments();
+      announce(queue.length === 1
+        ? t("roomMediaSent")
+        : t("roomMediaSentMany", { count: queue.length }));
       await poll(true);
       const box = $("room-messages");
       box.scrollTop = box.scrollHeight;
     } catch (e) {
-      // Keep the attachment so the user can retry (the same
-      // client_id resumes/dedupes server-side); say what failed.
+      // Unsent files stay attached for retry; say exactly how far
+      // it got instead of a bare error over a half-sent queue.
       progress.classList.add("hidden");
-      $("room-attach-status").textContent = friendly(e);
-      status(friendly(e));
+      const message = sent > 0
+        ? t("roomMediaSendPartial",
+            { sent, total: queue.length, error: friendly(e) })
+        : friendly(e);
+      $("room-attach-status").textContent = message;
+      announce(message);
+      if (attachments.length) renderAttachments();
     } finally {
       mediaUploading = false;
       renderComposer();
+      if (attachments.length) renderAttachments();
     }
   }
 
@@ -2352,8 +2516,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (!entry) { status(t("roomNeedRoom")); return; }
     const field = $("room-input") as HTMLTextAreaElement;
     const body = field.value.trim();
-    if (attached && replyTo) { announce(t("roomQuoteMediaBlocked")); return; }
-    if (attached) { await sendMedia(entry, body); return; }
+    if (attachments.length && replyTo) { announce(t("roomQuoteMediaBlocked")); return; }
+    if (attachments.length) { await sendMedia(entry, body); return; }
     if (!body) return;
     busy("room-send", true, t("roomSending"));
     try {
@@ -2371,9 +2535,10 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   }
   // ---- chat export / import ---------------------------------------
   // Toolbar injected into the chat card (index.html untouched):
-  // export downloads the whole room history as .json/.md;
-  // import validates a previous export and previews it in place
-  // (view-only — nothing is re-posted into the live room).
+  // export downloads THIS room's whole history as .json/.md;
+  // import previews a previous room export, then (only after an
+  // explicit confirm) posts it into the current room. Neither
+  // touches any Muse account chat.
   const chatCard = typeof document.querySelector === "function"
     ? document.querySelector(".room-chat-card") : null;
   const exportBar = document.createElement("div");
@@ -2406,19 +2571,18 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         after = batch[batch.length - 1].id;
       }
       const title = displayTitle(entry);
-      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "").slice(0, 40) || "room";
       const at = new Date().toISOString();
+      const name = roomExportFileName(title, kind);
       if (kind === "json") {
-        downloadTextFile(`muse-deck-chat-${slug}.json`,
+        downloadTextFile(name,
           JSON.stringify(buildChatExport(title, all, at), null, 2),
           "application/json;charset=utf-8");
       } else {
-        downloadTextFile(`muse-deck-chat-${slug}.md`,
+        downloadTextFile(name,
           chatExportMarkdown(title, all, at),
           "text/markdown;charset=utf-8");
       }
-      announce(t("roomExportDone", { count: all.length }));
+      announce(t("roomExportDone", { count: all.length, name }));
     } catch (e) {
       announce(t("roomExportFail", { error: friendly(e) }));
     } finally {
@@ -2426,7 +2590,70 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       buttons.forEach((b) => { b.disabled = false; });
     }
   }
+  // Import-to-room state: `done` + stable client ids make a retry
+  // after a mid-import failure continue, never double-post.
+  let importState: { parsed: ChatImport; session: string;
+    done: number; busy: boolean } | null = null;
+  async function importIntoRoom() {
+    if (!importState || importState.busy) return;
+    const entry = active();
+    if (!entry || isClosed() || role() === "observer") {
+      announce(t("roomImportBlocked"));
+      return;
+    }
+    const state = importState;
+    const { parsed, session } = state;
+    const total = parsed.messages.length;
+    const remaining = total - state.done;
+    const yes = await askModal({
+      title: t("roomImportConfirmTitle"),
+      body: t("roomImportConfirmBody", {
+        count: remaining, room: parsed.room || "?",
+        title: displayTitle(entry),
+      }),
+      confirmLabel: t("roomImportToRoom", { count: remaining }),
+    });
+    if (yes === null || importState !== state) return;
+    if (active() !== entry) { announce(t("roomImportBlocked")); return; }
+    state.busy = true;
+    const btn = importPreview.querySelector<HTMLButtonElement>(".room-import-go");
+    if (btn) btn.disabled = true;
+    try {
+      for (let i = state.done; i < total; i++) {
+        await rpc(store, "roomchat_post", {
+          ...auth(entry),
+          p_body: importedMessageBody(parsed.messages[i], getUiLanguage()),
+          p_reply_to: null,
+          p_client_id: `import-${session}-${i}`,
+        });
+        state.done = i + 1;
+        if (state.done % 10 === 0 || state.done === total) {
+          status(t("roomImportPosting",
+            { done: state.done, total }));
+        }
+      }
+      announce(t("roomImportPosted", { count: total }));
+      importState = null;
+      importPreview.classList.add("hidden");
+      importPreview.innerHTML = "";
+      await poll(true);
+      const box = $("room-messages");
+      box.scrollTop = box.scrollHeight;
+    } catch (e) {
+      announce(t("roomImportPostFail", {
+        done: state.done, total, error: friendly(e),
+      }));
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = t("roomImportToRoom",
+          { count: total - state.done });
+      }
+    } finally {
+      state.busy = false;
+    }
+  }
   function showImportPreview(parsed: ChatImport) {
+    importState = { parsed, session: rand(8), done: 0, busy: false };
     importPreview.innerHTML = "";
     const head = document.createElement("p");
     head.className = "note";
@@ -2461,13 +2688,21 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       row.append(who, when, body);
       list.appendChild(row);
     }
+    const go = document.createElement("button");
+    go.className = "btn btn-primary room-import-go";
+    go.type = "button";
+    go.textContent = t("roomImportToRoom", { count: parsed.messages.length });
+    go.addEventListener("click", () => { void importIntoRoom(); });
     const close = document.createElement("button");
     close.className = "mini-btn";
     close.type = "button";
     close.textContent = t("roomImportClose");
-    close.addEventListener("click", () =>
-      importPreview.classList.add("hidden"));
-    importPreview.append(head, list, close);
+    close.addEventListener("click", () => {
+      if (importState?.busy) return;
+      importState = null;
+      importPreview.classList.add("hidden");
+    });
+    importPreview.append(head, list, go, close);
     importPreview.classList.remove("hidden");
   }
   importInput.addEventListener("change", async () => {
@@ -2852,6 +3087,32 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       if (!bar.classList.contains("hidden")) ($("find-input") as HTMLInputElement).focus();
     }
   });
+  // Find bar ships in index.html with an English "Find" label and
+  // no close button: localize it here and add the missing ✕.
+  const renderFindBar = () => {
+    $("find-go").textContent = t("findInPage");
+    const findInput = $("find-input") as HTMLInputElement;
+    findInput.placeholder = t("findInPage");
+    findInput.setAttribute("aria-label", t("findInPage"));
+    const close = document.getElementById("find-close");
+    if (close) {
+      close.setAttribute("aria-label", t("findClose"));
+      close.title = t("findClose");
+    }
+  };
+  if (!document.getElementById("find-close")) {
+    const close = document.createElement("button");
+    close.id = "find-close";
+    close.className = "btn btn-secondary";
+    close.type = "button";
+    close.textContent = "✕";
+    close.addEventListener("click", () => {
+      $("find-bar").classList.add("hidden");
+      document.dispatchEvent(new CustomEvent("musedeck-findbar"));
+    });
+    $("find-bar").appendChild(close);
+  }
+  renderFindBar();
   ($("find-input") as HTMLInputElement).addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); $("find-go").click(); }
     if (e.key === "Escape") { e.preventDefault(); $("find-bar").classList.add("hidden"); document.dispatchEvent(new CustomEvent("musedeck-findbar")); }
@@ -2878,6 +3139,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const empty = $("room-messages").querySelector(".room-empty");
     if (empty) empty.textContent = t(active() ? "roomEmptyChat" : "roomChatNoRoom");
     if (store.url && store.anon && connState !== "bad") saveStatus(t("roomSaved"));
+    renderFindBar();
+    if (attachments.length) renderAttachments();
   }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
 
   persist(); // write back the migrated store shape once

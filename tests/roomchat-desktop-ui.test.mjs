@@ -102,4 +102,53 @@ for (const key of ["roomMakeObserver", "roomMakeAgent", "roomExportJson",
   assert.ok(line && line.includes("en:") && line.includes("id:"),
     `${key} bilingual`);
 }
+
+// --- Queue B (2026-12-23): ROOM import/export, clearly not Muse ---
+assert.equal(typeof rc.roomExportFileName, "function", "roomExportFileName exported");
+assert.equal(rc.roomExportFileName("Tim Kerja!", "json"),
+  "muse-deck-room-tim-kerja.json");
+assert.equal(rc.roomExportFileName("", "md"), "muse-deck-room-room.md");
+assert.equal(typeof rc.importedMessageBody, "function", "importedMessageBody exported");
+const impBody = rc.importedMessageBody(
+  { from: "Alpha", created_at: "2026-12-23T00:01:00Z", body: "halo", mediaName: "shot.png" });
+assert.ok(impBody.includes("Alpha") && impBody.includes("2026-12-23")
+  && impBody.includes("halo") && impBody.includes("shot.png"),
+  "imported body keeps sender, time, text, attachment name");
+assert.ok(rc.importedMessageBody(
+  { from: "Dre", created_at: "", body: "", mediaName: "a.pdf" }).includes("a.pdf"));
+// Labels must say ROOM (this room's history), never bare "chat"
+// that reads as the Muse account chat export next door.
+for (const key of ["roomExportJson", "roomExportMd", "roomImportChat"]) {
+  const line = i18n.split("\n").find((l) => l.includes(`${key}:`));
+  assert.ok(line && /room/i.test(line), `${key} label says room`);
+}
+for (const key of ["roomImportConfirmTitle", "roomImportConfirmBody",
+  "roomImportPosting", "roomImportPosted", "roomImportPostFail",
+  "roomImportToRoom", "roomImportBlocked"]) {
+  const line = i18n.split("\n").find((l) => l.includes(`${key}:`));
+  assert.ok(line && line.includes("en:") && line.includes("id:"),
+    `${key} bilingual`);
+}
+assert.ok(/roomExportDone:.*\{name\}.*Downloads/.test(i18n),
+  "export toast names file + Downloads folder");
+// Import actually posts into the current room, behind a confirm,
+// with a stable per-message client id so a retry cannot double-post.
+assert.ok(src.includes("roomImportToRoom"), "import-to-room button wired");
+assert.ok(src.includes("askModal"), "import confirm modal");
+assert.ok(/import-\$\{/.test(src), "stable import client ids");
+const importSlice = src.slice(src.indexOf("async function importIntoRoom"));
+assert.ok(importSlice.includes('"roomchat_post"'), "import posts to room");
+assert.ok(importSlice.includes("roomImportBlocked"),
+  "observer/closed/no-room import is explained, not silent");
+
+// --- UI/UX sweep (2026-12-23): find bar, dark badge, narrow attach ---
+const css = readFileSync(join(root, "src/styles.css"), "utf8");
+assert.ok(i18n.includes("findInPage:"), "find bar label bilingual key");
+assert.ok(src.includes('t("findInPage")'), "find bar label localized in JS");
+assert.ok(src.includes("find-close"), "find bar has a close button");
+assert.ok(/\.find-bar\{[^}]*max-width:min\(/.test(css.replace(/\s+/g, "")),
+  "find bar cannot overflow a narrow window");
+assert.ok(css.includes(".find-bar input"), "find input themed (dark-safe)");
+assert.ok(/@media \(max-width: 480px\) \{[^}]*\.room-attach-preview/.test(css),
+  "attach preview wraps on narrow windows");
 console.log("roomchat-desktop-ui: PASS");
