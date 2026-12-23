@@ -945,14 +945,14 @@ def main():
     print("[ok] import .conf dummy jalan", flush=True)
 
     # --- privacy isolation + tes kebocoran ---
-    open_settings_row("Privasi")
+    open_settings_row("Privasi halaman: timezone, bahasa, lokasi, mic/kamera")
     wait_for("dialog Privasi", contains="Privasi / isolasi")
     screenshot("privacy-dialog")
     adb("shell", "input", "keyevent", "4")  # BACK tutup dialog
     time.sleep(1.2)
     assert settings_open(), "Back dari dialog Privasi harus ke Setelan"
     print("[ok] Back dari dialog Privasi kembali ke Setelan", flush=True)
-    open_settings_row("Tes kebocoran")
+    open_settings_row("Tes kebocoran IP/timezone")
     wait_for("hasil tes kebocoran", contains="IP publik yang terlihat", timeout=30)
     wait_for("gps diblokir di tes", contains="Lokasi GPS: diblokir")
     screenshot("leak-test")
@@ -1061,7 +1061,7 @@ def main():
     xml = dump_ui()
     assert find(xml, contains="Pilih bahasa") is None, \
         "onboarding tampil lagi setelah restart"
-    open_settings_row("Bahasa")
+    open_settings_row("Bahasa tampilan (Indonesia/English)")
     wait_for("dialog Bahasa tampilan", contains="Bahasa tampilan")
     screenshot("language-dialog")
     node, _ = wait_for("pilihan English di dialog", text="English")
@@ -1091,7 +1091,7 @@ def main():
     close_hub()
     screenshot("ui-english")
     print("[ok] ganti bahasa ke English langsung tanpa restart", flush=True)
-    open_settings_row("Language")
+    open_settings_row("Display language (Indonesian/English)")
     wait_for("dialog Display language", contains="Display language")
     node, _ = wait_for("pilihan Bahasa Indonesia di dialog",
                        text="Bahasa Indonesia")
@@ -1284,7 +1284,7 @@ def main():
     screenshot("accounts-360dp-font-besar")
     close_hub()
     # Baris tetap bisa diklik nyata pada font besar.
-    open_settings_row("Bahasa")
+    open_settings_row("Bahasa tampilan (Indonesia/English)")
     wait_for("dialog Bahasa dari 360dp", contains="Bahasa tampilan")
     node, _ = wait_for("tombol Tutup Bahasa 360dp", text="Tutup")
     tap_node(node)
@@ -1333,7 +1333,7 @@ def main():
 
     # --- pembaruan: dialog, cek manual jujur, notifikasi berkala ---
     adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS")
-    open_settings_row("Pembaruan")
+    open_settings_row("Pembaruan aplikasi")
     wait_for("dialog Pembaruan versi saat ini", contains="Versi saat ini:")
     wait_for("dialog Pembaruan repo publik", contains="moccalatte/muse-deck")
     screenshot("updates-dialog")
@@ -1379,7 +1379,7 @@ def main():
         tap_node(node)
 
     # --- diagnostik: laporan tampil tanpa email akun ---
-    open_settings_row("Diagnostik")
+    open_settings_row("Diagnostik (laporan untuk dibagikan)")
     wait_for("laporan diagnostik versi", contains="Versi aplikasi:")
     xml = dump_ui()
     assert "tes@example.com" not in xml, \
@@ -1451,7 +1451,7 @@ def main():
     open_chat()
 
     # --- notifikasi peristiwa: toggle suara ---
-    open_settings_row("Notifikasi")
+    open_settings_row("Notifikasi VPN, download, agent")
     wait_for("dialog Notifikasi", contains="Notifikasi sistem")
     node, _ = wait_for("toggle suara", contains="Suara notifikasi")
     tap_node(node)
@@ -1706,7 +1706,7 @@ def main():
     adb("shell", "am", "force-stop", PKG)
     time.sleep(1)
     launch()
-    open_settings_row("Privasi")
+    open_settings_row("Privasi halaman: timezone, bahasa, lokasi, mic/kamera")
     node, _ = wait_for("izin tersimpan (1)",
                        contains="Izin mikrofon/kamera tersimpan (1)")
     tap_node(node)
@@ -1745,7 +1745,7 @@ def main():
     adb("shell", "am", "force-stop", PKG)
     time.sleep(1)
     launch()
-    open_settings_row("Privasi")
+    open_settings_row("Privasi halaman: timezone, bahasa, lokasi, mic/kamera")
     node, _ = wait_for("izin tersimpan (1) blokir",
                        contains="Izin mikrofon/kamera tersimpan (1)")
     tap_node(node)
@@ -1908,7 +1908,7 @@ def main():
           flush=True)
     # --- Room & broadcast: halaman full-screen, Save terlihat ---
     open_settings()
-    open_settings_row("Room & broadcast")
+    open_settings_row("Room & broadcast (chat room + kirim ke semua akun)")
     node, _ = wait_for("tombol Simpan room", contains="Simpan")
     assert node.get("clickable") == "true"
     xml = dump_ui()
