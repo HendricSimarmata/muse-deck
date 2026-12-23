@@ -22,6 +22,24 @@ pub const MAX_CHATS_PER_PROJECT: usize = 500;
 pub const MAX_NAME_CHARS: usize = 80;
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_URL_CHARS: usize = 2048;
+/// Free-form labels per saved chat ("penting", "riset", …).
+pub const MAX_TAGS_PER_CHAT: usize = 12;
+pub const MAX_TAG_CHARS: usize = 32;
+/// Decision notes per project: short "we decided X because Y"
+/// entries with timestamps, shown compactly on the project card.
+pub const MAX_DECISIONS_PER_PROJECT: usize = 200;
+pub const MAX_DECISION_CHARS: usize = 2000;
+/// Manual per-chat status values. "" = not set. The radar may
+/// *suggest* one of these, but only the user ever sets it — a
+/// stored status is always a human decision, never a guess the
+/// app wrote by itself. Stored as a plain string (not an enum)
+/// so a backup from a newer/older build with an unknown value
+/// can be rejected strictly on import and cleared on load,
+/// instead of failing to deserialize the whole state.
+pub const CHAT_STATUSES: [&str; 3] = ["running", "done", "stuck"];
+/// Decision timestamps are unix seconds; anything outside
+/// 1970..=2100 is damage, not a date.
+pub const MAX_DECISION_TS: i64 = 4_102_444_800;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +63,28 @@ pub struct SavedChat {
     /// silently dropped and never opened in a wrong account.
     #[serde(default)]
     pub account_id: String,
+    /// Free-form labels, cleaned by `clean_tag`, unique per chat
+    /// case-insensitively. Missing in old state/backups = none.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Manual status: "", "running", "done", or "stuck"
+    /// (see CHAT_STATUSES). Missing in old data = not set.
+    #[serde(default)]
+    pub status: String,
+}
+
+/// One decision note on a project. `created_at`/`updated_at`
+/// are unix seconds set by the backend when the user writes or
+/// edits the note — never taken from the frontend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionNote {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +96,10 @@ pub struct Project {
     pub collapsed: bool,
     #[serde(default)]
     pub chats: Vec<SavedChat>,
+    /// Decision notes, oldest first as stored; the UI shows
+    /// newest first. Missing in old state/backups = none.
+    #[serde(default)]
+    pub decisions: Vec<DecisionNote>,
 }
 
 /// Clean a folder/project name: trimmed, control-free, capped.
@@ -89,6 +133,85 @@ pub fn clean_title(raw: &str) -> Result<String, String> {
         return Err("Write a title for this side chat first.".to_string());
     }
     Ok(title)
+}
+
+/// Invisible format characters that must never ride along in a
+/// tag or note: zero-width joiners/spaces and bidi overrides can
+/// make two different-looking labels compare equal (or one label
+/// render as another), which would quietly break filtering.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{feff}'
+        | '\u{00ad}')
+}
+
+/// Clean one free-form tag: control/format-free, whitespace
+/// collapsed, a leading "#" dropped (people type "#penting";
+/// the chip draws its own #), capped at MAX_TAG_CHARS. Unlike
+/// names, an over-long tag is an error, not a silent truncation
+/// — truncating could merge two different tags into one.
+/// Unicode letters are welcome; only invisibles are stripped.
+pub fn clean_tag(raw: &str) -> Result<String, String> {
+    let mut tag = String::new();
+    let mut pending_space = false;
+    for c in raw.chars() {
+        if c.is_control() || is_format_char(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            pending_space = !tag.is_empty();
+            continue;
+        }
+        if pending_space {
+            tag.push(' ');
+            pending_space = false;
+        }
+        tag.push(c);
+    }
+    let tag = tag.trim_start_matches('#').trim().to_string();
+    if tag.is_empty() {
+        return Err("Write a label first.".to_string());
+    }
+    if tag.chars().count() > MAX_TAG_CHARS {
+        return Err(format!(
+            "That label is too long — keep it to {MAX_TAG_CHARS} characters or fewer."
+        ));
+    }
+    Ok(tag)
+}
+
+/// Tag identity: case-insensitive, so "Penting" and "penting"
+/// are the same label (the first spelling is kept for display).
+pub fn tag_key(tag: &str) -> String {
+    tag.to_lowercase()
+}
+
+/// Clean a decision note: multiline text, control/format-free
+/// (newlines kept), trimmed, capped. Over-long is an error the
+/// UI shows with the cap, never a silent truncation of a
+/// decision the user wrote.
+pub fn clean_decision(raw: &str) -> Result<String, String> {
+    let text: String = raw
+        .chars()
+        .filter(|c| *c == '\n' || (!c.is_control() && !is_format_char(*c)))
+        .collect();
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("Write the decision first.".to_string());
+    }
+    if text.chars().count() > MAX_DECISION_CHARS {
+        return Err(format!(
+            "That note is too long — keep it to {MAX_DECISION_CHARS} characters or fewer."
+        ));
+    }
+    Ok(text)
+}
+
+pub fn valid_chat_status(status: &str) -> bool {
+    status.is_empty() || CHAT_STATUSES.contains(&status)
 }
 
 /// The one URL rule for saved chats: https on muse.ai itself.
@@ -156,7 +279,8 @@ pub fn sanitize(
     }
 
     let mut seen_projects: HashSet<String> = HashSet::new();
-    let mut seen_chats: HashSet<String> = HashSet::new();
+    // Chats and decision notes share the one id namespace.
+    let mut seen_items: HashSet<String> = HashSet::new();
     projects.retain_mut(|project| {
         if !valid_id(&project.id) || !seen_projects.insert(project.id.clone()) {
             return false;
@@ -166,7 +290,7 @@ pub fn sanitize(
             Err(_) => return false,
         }
         project.chats.retain_mut(|chat| {
-            if !valid_id(&chat.id) || !seen_chats.insert(chat.id.clone()) {
+            if !valid_id(&chat.id) || !seen_items.insert(chat.id.clone()) {
                 return false;
             }
             match (clean_title(&chat.title), validate_muse_url(&chat.url)) {
@@ -179,9 +303,45 @@ pub fn sanitize(
             if !account_ids.contains(&chat.account_id) {
                 chat.account_id = String::new();
             }
+            // Labels/status are decoration on the chat, never a
+            // reason to drop it: unclean tags are cleaned or
+            // dropped, duplicates merge, an unknown status
+            // clears to "not set".
+            let mut seen_tags: HashSet<String> = HashSet::new();
+            chat.tags = chat
+                .tags
+                .iter()
+                .filter_map(|tag| clean_tag(tag).ok())
+                .filter(|tag| seen_tags.insert(tag_key(tag)))
+                .take(MAX_TAGS_PER_CHAT)
+                .collect();
+            if !valid_chat_status(&chat.status) {
+                chat.status = String::new();
+            }
             true
         });
         project.chats.truncate(MAX_CHATS_PER_PROJECT);
+        project.decisions.retain_mut(|note| {
+            if !valid_id(&note.id) || !seen_items.insert(note.id.clone()) {
+                return false;
+            }
+            match clean_decision(&note.text) {
+                Ok(text) => note.text = text,
+                Err(_) => return false,
+            }
+            note.created_at = note.created_at.clamp(0, MAX_DECISION_TS);
+            note.updated_at = note
+                .updated_at
+                .clamp(0, MAX_DECISION_TS)
+                .max(note.created_at);
+            true
+        });
+        // Stored oldest first: over the cap, keep the newest
+        // decisions, not the oldest.
+        if project.decisions.len() > MAX_DECISIONS_PER_PROJECT {
+            let excess = project.decisions.len() - MAX_DECISIONS_PER_PROJECT;
+            project.decisions.drain(..excess);
+        }
         true
     });
     projects.truncate(MAX_PROJECTS);
@@ -241,6 +401,61 @@ pub fn validate_strict(folders: &[AccountFolder], projects: &[Project]) -> Resul
                 "That data contains a saved chat that is not a muse.ai link. Nothing was changed."
                     .to_string()
             })?;
+            // Labels/status strict like the rest: a crafted
+            // backup must not smuggle duplicate/over-long tags
+            // or an invented status past import. Our own export
+            // always writes cleaned values, and old backups
+            // simply have no tags/status (serde defaults).
+            if chat.tags.len() > MAX_TAGS_PER_CHAT {
+                return Err(
+                    "That data contains a saved chat with too many labels. Nothing was changed."
+                        .to_string(),
+                );
+            }
+            let mut tag_keys: HashSet<String> = HashSet::new();
+            for tag in &chat.tags {
+                let clean = clean_tag(tag).map_err(|_| {
+                    "That data contains an invalid label. Nothing was changed.".to_string()
+                })?;
+                if clean != *tag || !tag_keys.insert(tag_key(tag)) {
+                    return Err(
+                        "That data contains a duplicate or invalid label. Nothing was changed."
+                            .to_string(),
+                    );
+                }
+            }
+            if !valid_chat_status(&chat.status) {
+                return Err(
+                    "That data contains a saved chat with an unknown status. Nothing was changed."
+                        .to_string(),
+                );
+            }
+        }
+        if project.decisions.len() > MAX_DECISIONS_PER_PROJECT {
+            return Err(
+                "That data contains an implausible number of decision notes. Nothing was changed."
+                    .to_string(),
+            );
+        }
+        for note in &project.decisions {
+            if !valid_id(&note.id) || !ids.insert(note.id.as_str()) {
+                return Err(
+                    "That data contains a duplicate or invalid decision note. Nothing was changed."
+                        .to_string(),
+                );
+            }
+            let clean = clean_decision(&note.text).map_err(|_| {
+                "That data contains an invalid decision note. Nothing was changed.".to_string()
+            })?;
+            if clean != note.text
+                || !(0..=MAX_DECISION_TS).contains(&note.created_at)
+                || !(0..=MAX_DECISION_TS).contains(&note.updated_at)
+                || note.updated_at < note.created_at
+            {
+                return Err(
+                    "That data contains an invalid decision note. Nothing was changed.".to_string(),
+                );
+            }
         }
     }
     Ok(())
@@ -384,6 +599,18 @@ mod tests {
             title: "Chat".into(),
             url: url.into(),
             account_id: account.into(),
+            tags: Vec::new(),
+            status: String::new(),
+        }
+    }
+
+    fn project(chats: Vec<SavedChat>) -> Project {
+        Project {
+            id: "p1".into(),
+            name: "Launch".into(),
+            collapsed: false,
+            chats,
+            decisions: Vec::new(),
         }
     }
 
@@ -415,17 +642,13 @@ mod tests {
             folder("../evil", "Traversal"),
             folder("f2", "   "),
         ];
-        let mut projects = vec![Project {
-            id: "p1".into(),
-            name: "Launch".into(),
-            collapsed: true,
-            chats: vec![
-                chat("c1", "https://muse.ai/chat/1", "a1"),
-                chat("c2", "https://evil.example/chat", "a1"),
-                chat("c3", "https://muse.ai/chat/3", "gone"),
-                chat("c1", "https://muse.ai/chat/dupe", "a1"),
-            ],
-        }];
+        let mut projects = vec![project(vec![
+            chat("c1", "https://muse.ai/chat/1", "a1"),
+            chat("c2", "https://evil.example/chat", "a1"),
+            chat("c3", "https://muse.ai/chat/3", "gone"),
+            chat("c1", "https://muse.ai/chat/dupe", "a1"),
+        ])];
+        projects[0].collapsed = true;
         let accounts: HashSet<String> = ["a1".to_string()].into_iter().collect();
         let mut membership = vec![
             ("a1".to_string(), Some("f1".to_string())),
@@ -446,12 +669,7 @@ mod tests {
 
     #[test]
     fn strict_validation_rejects_crafted_payloads() {
-        let good = vec![Project {
-            id: "p1".into(),
-            name: "Launch".into(),
-            collapsed: false,
-            chats: vec![chat("c1", "https://muse.ai/chat/1", "a1")],
-        }];
+        let good = vec![project(vec![chat("c1", "https://muse.ai/chat/1", "a1")])];
         assert!(validate_strict(&[folder("f1", "Work")], &good).is_ok());
         // Folder/project/chat share one id namespace.
         assert!(validate_strict(&[folder("p1", "Work")], &good).is_err());
@@ -585,5 +803,153 @@ mod tests {
         assert!(clean_name("   ").is_err());
         assert_eq!(clean_name(&"x".repeat(200)).unwrap().chars().count(), 80);
         assert!(clean_title("").is_err());
+    }
+
+    #[test]
+    fn tags_are_cleaned_unicode_safe_and_capped() {
+        assert_eq!(clean_tag("  #Penting  ").unwrap(), "Penting");
+        assert_eq!(clean_tag("riset   pasar").unwrap(), "riset pasar");
+        // Unicode letters stay; invisibles that could spoof a
+        // duplicate are stripped.
+        assert_eq!(clean_tag("日本語\u{200b}メモ").unwrap(), "日本語メモ");
+        assert_eq!(clean_tag("a\u{202e}b").unwrap(), "ab");
+        assert!(clean_tag("   ").is_err());
+        assert!(clean_tag("#").is_err());
+        assert!(clean_tag("\u{200b}\u{feff}").is_err());
+        // Over-long errors instead of truncating into a merge.
+        assert!(clean_tag(&"x".repeat(MAX_TAG_CHARS)).is_ok());
+        assert!(clean_tag(&"x".repeat(MAX_TAG_CHARS + 1)).is_err());
+        assert_eq!(tag_key("PENTING"), tag_key("penting"));
+    }
+
+    #[test]
+    fn decisions_are_cleaned_and_capped() {
+        assert_eq!(
+            clean_decision("  Pakai harga X.\nAlasan: Y.  ").unwrap(),
+            "Pakai harga X.\nAlasan: Y."
+        );
+        assert!(clean_decision("  \n ").is_err());
+        assert!(clean_decision(&"x".repeat(MAX_DECISION_CHARS)).is_ok());
+        assert!(clean_decision(&"x".repeat(MAX_DECISION_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn old_data_without_meta_fields_still_loads() {
+        // Pre-tags/status/decisions state + backup shape.
+        let old: Project = serde_json::from_str(
+            r#"{"id":"p1","name":"Launch","collapsed":false,
+                "chats":[{"id":"c1","title":"Plan",
+                "url":"https://muse.ai/chat/1","accountId":"a1"}]}"#,
+        )
+        .unwrap();
+        assert!(old.decisions.is_empty());
+        assert!(old.chats[0].tags.is_empty());
+        assert_eq!(old.chats[0].status, "");
+        assert!(validate_strict(&[], &[old]).is_ok());
+    }
+
+    #[test]
+    fn sanitize_repairs_tags_status_and_decisions() {
+        let mut c = chat("c1", "https://muse.ai/chat/1", "a1");
+        c.tags = vec![
+            "Penting".into(),
+            "penting".into(),
+            "  #riset ".into(),
+            "".into(),
+            "x".repeat(MAX_TAG_CHARS + 5),
+        ];
+        c.status = "invented".into();
+        let mut p = project(vec![c]);
+        p.decisions = vec![
+            DecisionNote {
+                id: "d1".into(),
+                text: "  Keputusan A  ".into(),
+                created_at: -5,
+                updated_at: i64::MAX,
+            },
+            DecisionNote {
+                id: "d1".into(),
+                text: "dupe id".into(),
+                created_at: 1,
+                updated_at: 1,
+            },
+            DecisionNote {
+                id: "d2".into(),
+                text: "   ".into(),
+                created_at: 1,
+                updated_at: 1,
+            },
+        ];
+        let accounts: HashSet<String> = ["a1".to_string()].into_iter().collect();
+        let mut projects = vec![p];
+        sanitize(&mut Vec::new(), &mut projects, &accounts, &mut []);
+        let chat = &projects[0].chats[0];
+        assert_eq!(chat.tags, ["Penting", "riset"]);
+        assert_eq!(chat.status, "");
+        assert_eq!(projects[0].decisions.len(), 1);
+        let note = &projects[0].decisions[0];
+        assert_eq!(note.text, "Keputusan A");
+        assert_eq!(note.created_at, 0);
+        assert_eq!(note.updated_at, MAX_DECISION_TS);
+    }
+
+    #[test]
+    fn strict_validation_rejects_crafted_meta() {
+        let base = || {
+            let mut c = chat("c1", "https://muse.ai/chat/1", "a1");
+            c.tags = vec!["penting".into()];
+            c.status = "running".into();
+            let mut p = project(vec![c]);
+            p.decisions = vec![DecisionNote {
+                id: "d1".into(),
+                text: "Keputusan A".into(),
+                created_at: 100,
+                updated_at: 100,
+            }];
+            vec![p]
+        };
+        assert!(validate_strict(&[], &base()).is_ok());
+        // Unknown status from a crafted/newer backup.
+        let mut bad = base();
+        bad[0].chats[0].status = "paused-ish".into();
+        assert!(validate_strict(&[], &bad).is_err());
+        // Duplicate tags, case-insensitively.
+        let mut bad = base();
+        bad[0].chats[0].tags.push("PENTING".into());
+        assert!(validate_strict(&[], &bad).is_err());
+        // Unclean / over-long / too many tags.
+        let mut bad = base();
+        bad[0].chats[0].tags = vec!["  #penting ".into()];
+        assert!(validate_strict(&[], &bad).is_err());
+        let mut bad = base();
+        bad[0].chats[0].tags = vec!["x".repeat(MAX_TAG_CHARS + 1)];
+        assert!(validate_strict(&[], &bad).is_err());
+        let mut bad = base();
+        bad[0].chats[0].tags = (0..=MAX_TAGS_PER_CHAT).map(|i| format!("t{i}")).collect();
+        assert!(validate_strict(&[], &bad).is_err());
+        // Giant decision, bad timestamps, id collision with chat.
+        let mut bad = base();
+        bad[0].decisions[0].text = "x".repeat(MAX_DECISION_CHARS + 1);
+        assert!(validate_strict(&[], &bad).is_err());
+        let mut bad = base();
+        bad[0].decisions[0].updated_at = 99;
+        assert!(validate_strict(&[], &bad).is_err());
+        let mut bad = base();
+        bad[0].decisions[0].created_at = MAX_DECISION_TS + 1;
+        bad[0].decisions[0].updated_at = MAX_DECISION_TS + 1;
+        assert!(validate_strict(&[], &bad).is_err());
+        let mut bad = base();
+        bad[0].decisions[0].id = "c1".into();
+        assert!(validate_strict(&[], &bad).is_err());
+        let mut bad = base();
+        bad[0].decisions = (0..=MAX_DECISIONS_PER_PROJECT)
+            .map(|i| DecisionNote {
+                id: format!("d{i}"),
+                text: "x".into(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .collect();
+        assert!(validate_strict(&[], &bad).is_err());
     }
 }

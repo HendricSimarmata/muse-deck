@@ -38,6 +38,8 @@ function postLocal(slug, from, body, extra = {}) {
     from_role: r.roles[from] || "agent" };
   r.messages.push(m); return m;
 }
+let aiRoutePrefix = null; // strict AI route for generic-endpoint case
+let aiSeen = [];
 const server = createServer((req, res) => {
   let raw = ""; req.on("data", (c) => raw += c);
   req.on("end", () => {
@@ -48,6 +50,11 @@ const server = createServer((req, res) => {
       res.end(JSON.stringify(out));
     };
     if (req.url.endsWith("/chat/completions")) {
+      aiSeen.push({ path: req.url, headers: req.headers });
+      if (aiRoutePrefix !== null &&
+          req.url !== `${aiRoutePrefix}/chat/completions`) {
+        return send(404, { error: { message: "Not Found" } });
+      }
       return send(200, { choices: [{ message: { content: "daemon hadir." } }] });
     }
     const fn = req.url.split("/").pop();
@@ -223,6 +230,32 @@ assert.ok(room("airoom2").notes.includes("ready"),
   "AI-reply daemon may claim ready presence");
 await run(["daemon", "stop", ...aiArgs, "--json"], envFor("airoom2"));
 ok("daemon AI mode: replies itself, acks pending, ready presence honest");
+
+// --- generic endpoint: no /v1 in base, no key, extra header -------
+{
+  aiRoutePrefix = "/v1"; aiSeen = [];
+  const genState = join(tmp, "daemon-ai-generic.json");
+  const genArgs = ["--state", genState, "--interval", "1"];
+  const genStart = JSON.parse((await run(
+    ["daemon", "start", ...genArgs, "--json"],
+    envFor("airoom3", { AI_BASE_URL: url, AI_MODEL: "m",
+      AI_API_KEY: "",
+      AI_EXTRA_HEADERS: JSON.stringify({ "X-Api-Key": "hdr-1" }) }))).out);
+  assert.equal(genStart.running, true, JSON.stringify(genStart));
+  const gm = postLocal("airoom3", "dre", "@alpha endpoint generik?");
+  await until(() => room("airoom3").messages
+    .some((m) => m.from === "alpha" && m.reply_to === gm.id),
+    20000, "generic daemon AI reply");
+  assert.deepEqual(aiSeen.map((x) => x.path),
+    ["/chat/completions", "/v1/chat/completions"],
+    "daemon falls back to /v1 once");
+  assert.equal(aiSeen.at(-1).headers["x-api-key"], "hdr-1");
+  assert.equal(aiSeen.at(-1).headers.authorization, undefined,
+    "no key -> no Authorization header");
+  await run(["daemon", "stop", ...genArgs, "--json"], envFor("airoom3"));
+  aiRoutePrefix = null;
+  ok("daemon generic endpoint: /v1 fallback, no-key, extra header");
+}
 
 // --- dead room: daemon stops, supervisor does not restart-loop ----
 const deadState = join(tmp, "daemon-dead.json");

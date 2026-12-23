@@ -2,8 +2,25 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PROVIDERS, providerById } from "./providers";
 import { applyStaticI18n, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
-import { copyTextToClipboard, initRoomchat } from "./roomchat";
+import {
+  chimeChoiceFromStorage, copyTextToClipboard, initRoomchat, playChime,
+} from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
+import {
+  chatMatchesFilter,
+  cleanTagInput,
+  collectTags,
+  decisionSummary,
+  MAX_DECISION_CHARS,
+  MAX_TAG_CHARS,
+  MAX_TAGS_PER_CHAT,
+  normalizeChatStatus,
+  radarSuggestion,
+  statusCounts,
+  tagHue,
+  tagKey,
+  type ChatStatus,
+} from "./project-meta";
 
 interface Account {
   id: string;
@@ -2618,6 +2635,18 @@ interface SavedChat {
   url: string;
   /** Empty = the linked account is gone; fix or delete, never open. */
   accountId: string;
+  /** Free-form labels (cleaned backend-side); old data = none. */
+  tags?: string[];
+  /** Manual status "", "running", "done", "stuck"; old = "". */
+  status?: string;
+}
+
+interface DecisionNote {
+  id: string;
+  text: string;
+  /** Unix seconds, set by the backend. */
+  createdAt: number;
+  updatedAt: number;
 }
 
 interface Project {
@@ -2625,6 +2654,7 @@ interface Project {
   name: string;
   collapsed: boolean;
   chats: SavedChat[];
+  decisions?: DecisionNote[];
 }
 
 /** Rows of the Accounts column: folders + accounts only.
@@ -2717,7 +2747,10 @@ function captureOrganize(snap: Snapshot): OrganizeCapture {
     folders: foldersOf(snap).map((f) => ({ ...f })),
     projects: projectsOf(snap).map((p) => ({
       ...p,
-      chats: p.chats.map((c) => ({ ...c })),
+      // Deep copies: Undo must restore tags/status/notes as
+      // they were, not share arrays the delete then mutates.
+      chats: p.chats.map((c) => ({ ...c, tags: [...(c.tags ?? [])] })),
+      decisions: (p.decisions ?? []).map((d) => ({ ...d })),
     })),
     accountFolders: snap.accounts.map((a) => [a.id, a.folderId ?? null]),
   };
@@ -2828,6 +2861,8 @@ function createProjectModal() {
     // Land on the Projects page with the new project visible:
     // a search filter hiding it would read as "create failed".
     projectQuery = "";
+    projectTagFilter = "";
+    projectStatusFilter = "";
     const search = document.getElementById("projects-search") as HTMLInputElement | null;
     if (search) search.value = "";
     showPanel("projects");
@@ -2888,6 +2923,7 @@ function projectMenu(project: Project, index: number, total: number) {
     { label: t("newSideChat"), run: () => newSideChatModal(project) },
     { label: t("saveCurrentChat"), run: () => saveCurrentChatModal(project) },
     { label: t("addSideChat"), run: () => sideChatModal(project, null) },
+    { label: t("decisionAddTitle", { name: project.name }), run: () => decisionModal(project, null) },
     {
       label: t("renameProject"),
       run: () =>
@@ -3005,11 +3041,194 @@ function sideChatModal(project: Project, chat: SavedChat | null) {
   });
 }
 
+// ------------------------------------------------- project meta
+// Tags + manual status per saved chat, decision notes per
+// project. Pure rules live in project-meta.ts; the backend
+// re-validates everything (organize.rs) and owns persistence,
+// timestamps, and caps. Undo rides captureOrganize/restore.
+
+function chatStatusLabel(status: ChatStatus): string {
+  return status === "running"
+    ? t("chatStatusRunning")
+    : status === "done"
+      ? t("chatStatusDone")
+      : status === "stuck"
+        ? t("chatStatusStuck")
+        : t("chatStatusNone");
+}
+
+function decisionDate(ts: number): string {
+  if (!ts) return "";
+  return new Intl.DateTimeFormat(
+    uiLanguage() === "id" ? "id-ID" : "en-GB",
+    { day: "numeric", month: "short", year: "numeric" },
+  ).format(new Date(ts * 1000));
+}
+
+function statusMenu(project: Project, chat: SavedChat) {
+  const snap = snapshot;
+  const current = normalizeChatStatus(chat.status);
+  const account = snap?.accounts.find((a) => a.id === chat.accountId);
+  const suggestion =
+    snap && account
+      ? radarSuggestion(agentStatusFor(snap, account)?.kind, current)
+      : null;
+  const item = (status: ChatStatus): MenuItem => ({
+    label:
+      `${chatStatusLabel(status)}${current === status ? ` ✓ ${t("currentMark")}` : ""}` +
+      (suggestion === status
+        ? ` — ${t("radarSuggest", { status: chatStatusLabel(status) })}`
+        : ""),
+    disabled: current === status,
+    run: () => {
+      const before = snapshot ? captureOrganize(snapshot) : null;
+      void organizeAction(
+        before,
+        status
+          ? t("chatStatusSet", {
+              title: chat.title,
+              status: chatStatusLabel(status),
+            })
+          : t("chatStatusCleared", { title: chat.title }),
+        () =>
+          invoke("set_chat_status", {
+            projectId: project.id,
+            chatId: chat.id,
+            status,
+          }),
+      );
+    },
+  });
+  actionMenu(t("chatStatusTitle", { title: chat.title }), [
+    item("running"),
+    item("done"),
+    item("stuck"),
+    item(""),
+  ]);
+}
+
+function addTagModal(project: Project, chat: SavedChat) {
+  showModal({
+    title: t("chatTagTitle", { title: chat.title }),
+    bodyHtml: `<p>${escapeHtml(
+      t("chatTagBody", { max: MAX_TAG_CHARS, per: MAX_TAGS_PER_CHAT }),
+    )}</p>`,
+    input: { value: "", placeholder: t("chatTagPlaceholder") },
+    okLabel: t("save"),
+    onOk: async (value) => {
+      const tag = cleanTagInput(value);
+      if (!tag) throw t("chatTagRequired", { max: MAX_TAG_CHARS });
+      if ((chat.tags ?? []).some((x) => tagKey(x) === tagKey(tag))) {
+        throw t("chatTagDuplicate");
+      }
+      await invoke("add_chat_tag", {
+        projectId: project.id,
+        chatId: chat.id,
+        tag,
+      });
+      toast(t("chatTagAdded", { tag, title: chat.title }));
+    },
+  });
+}
+
+function removeTagMenu(project: Project, chat: SavedChat) {
+  actionMenu(
+    t("chatTagRemove"),
+    (chat.tags ?? []).map((tag) => ({
+      label: `#${tag}`,
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        void organizeAction(
+          before,
+          t("chatTagRemoved", { tag, title: chat.title }),
+          () =>
+            invoke("remove_chat_tag", {
+              projectId: project.id,
+              chatId: chat.id,
+              tag,
+            }),
+        );
+      },
+    })),
+  );
+}
+
+function decisionModal(project: Project, note: DecisionNote | null) {
+  showModal({
+    title: note
+      ? t("decisionEditTitle")
+      : t("decisionAddTitle", { name: project.name }),
+    bodyHtml: `
+      <p>${escapeHtml(t("decisionBody", { max: MAX_DECISION_CHARS }))}</p>
+      <textarea id="decision-text" rows="4"
+        placeholder="${escapeHtml(t("decisionPlaceholder"))}"></textarea>`,
+    okLabel: t("save"),
+    onOk: async () => {
+      const text = $<HTMLTextAreaElement>("decision-text").value.trim();
+      if (!text || [...text].length > MAX_DECISION_CHARS) {
+        throw t("decisionRequired", { max: MAX_DECISION_CHARS });
+      }
+      if (note) {
+        await invoke("update_decision_note", {
+          projectId: project.id,
+          noteId: note.id,
+          text,
+        });
+        toast(t("decisionUpdated"));
+      } else {
+        await invoke("add_decision_note", {
+          projectId: project.id,
+          text,
+        });
+        toast(t("decisionSaved"));
+      }
+    },
+  });
+  // Set via value, not innerHTML: note text is user data and
+  // must never be parsed as markup.
+  $<HTMLTextAreaElement>("decision-text").value = note?.text ?? "";
+}
+
+function decisionMenu(project: Project, note: DecisionNote) {
+  actionMenu(decisionSummary(note.text, 60), [
+    { label: t("decisionEdit"), run: () => decisionModal(project, note) },
+    {
+      label: t("decisionDelete"),
+      danger: true,
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        showModal({
+          title: t("decisionDeleteTitle"),
+          bodyHtml: `<p>${escapeHtml(decisionSummary(note.text, 200))}</p>`,
+          okLabel: t("delete"),
+          onOk: async () => {
+            const ok = await organizeAction(
+              before,
+              t("decisionDeleted"),
+              () =>
+                invoke("delete_decision_note", {
+                  projectId: project.id,
+                  noteId: note.id,
+                }),
+            );
+            if (!ok) throw t("somethingWrong");
+          },
+        });
+      },
+    },
+  ]);
+}
+
 function chatMenu(project: Project, chat: SavedChat, index: number) {
   const snap = snapshot;
   if (!snap) return;
   const items: MenuItem[] = [
     { label: t("editSideChat"), run: () => sideChatModal(project, chat) },
+    { label: t("chatStatusMenu"), run: () => statusMenu(project, chat) },
+    { label: t("chatTagAdd"), run: () => addTagModal(project, chat) },
+    ...((chat.tags ?? []).length > 0
+      ? [{ label: t("chatTagRemove"), run: () => removeTagMenu(project, chat) }]
+      : []),
     {
       label: t("moveEarlier"),
       disabled: index <= 0,
@@ -3373,6 +3592,11 @@ interface NewChatEvent {
 }
 
 let projectQuery = "";
+/** Active tag filter (tagKey) / status filter; "" = all. */
+let projectTagFilter = "";
+let projectStatusFilter: ChatStatus = "";
+/** Projects whose decision notes are fully expanded. */
+const expandedDecisions = new Set<string>();
 let lastProjectsSig = "";
 
 function initProjectsUi() {
@@ -3423,6 +3647,7 @@ function initProjectsUi() {
     <div class="projects-toolbar">
       <input id="projects-search" class="projects-search" type="search"
         autocomplete="off" spellcheck="false">
+      <div id="projects-filters" class="proj-filters"></div>
     </div>
     <div id="projects-list" class="projects-list"></div>`;
   $("sidebar").appendChild(page);
@@ -3591,13 +3816,80 @@ function buildProjectChatRow(project: Project, chat: SavedChat): HTMLDivElement 
     t("openSideChat", { title: chat.title, account: accountLabel }),
   );
   row.title = `${chat.title} — ${accountLabel}\n${chat.url}`;
+  const status = normalizeChatStatus(chat.status);
+  const tags = (chat.tags ?? [])
+    .map((tag) => cleanTagInput(tag))
+    .filter((tag): tag is string => tag !== null);
+  // Radar is an account-level signal: it may suggest a status
+  // for this chat, labelled as a suggestion, only while the
+  // user has not set one. Tapping applies it as their choice.
+  const suggestion = account
+    ? radarSuggestion(agentStatusFor(snap, account)?.kind, status)
+    : null;
+  const meta =
+    status || tags.length > 0 || suggestion
+      ? `<span class="proj-chat-meta">${
+          status
+            ? `<button class="proj-status proj-status-${status}" type="button"
+                title="${escapeHtml(t("chatStatusMenu"))}">${escapeHtml(chatStatusLabel(status))}</button>`
+            : ""
+        }${tags
+          .map(
+            (tag) =>
+              `<button class="proj-tag${projectTagFilter === tagKey(tag) ? " active" : ""}" type="button"
+                style="--tag-hue:${tagHue(tag)}"
+                title="${escapeHtml(t("chatTagFilter", { tag }))}">#${escapeHtml(tag)}</button>`,
+          )
+          .join("")}${
+          suggestion
+            ? `<button class="proj-suggest" type="button">${escapeHtml(
+                t("radarSuggest", { status: chatStatusLabel(suggestion) }),
+              )} <strong>${escapeHtml(
+                t("radarSuggestApply", { status: chatStatusLabel(suggestion) }),
+              )}</strong></button>`
+            : ""
+        }</span>`
+      : "";
   row.innerHTML = `
     <span class="org-icon" aria-hidden="true">💬</span>
-    <span class="proj-chat-title">${escapeHtml(chat.title)}</span>
+    <span class="proj-chat-main">
+      <span class="proj-chat-title">${escapeHtml(chat.title)}</span>
+      ${meta}
+    </span>
     <span class="proj-chat-account">${escapeHtml(accountLabel)}</span>
     <button class="proj-menu-btn" type="button" aria-haspopup="dialog"
       aria-label="${escapeHtml(t("sideChatMenu"))}" title="${escapeHtml(t("sideChatMenu"))}"
       ${organizeBusy ? "disabled" : ""}>…</button>`;
+  row.querySelector(".proj-status")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    statusMenu(project, chat);
+  });
+  row.querySelectorAll<HTMLButtonElement>(".proj-tag").forEach((chip, i) => {
+    chip.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const key = tagKey(tags[i]);
+      projectTagFilter = projectTagFilter === key ? "" : key;
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+  });
+  row.querySelector(".proj-suggest")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!suggestion) return;
+    const before = snapshot ? captureOrganize(snapshot) : null;
+    void organizeAction(
+      before,
+      t("chatStatusSet", {
+        title: chat.title,
+        status: chatStatusLabel(suggestion),
+      }),
+      () =>
+        invoke("set_chat_status", {
+          projectId: project.id,
+          chatId: chat.id,
+          status: suggestion,
+        }),
+    );
+  });
   row.addEventListener("click", (event) => {
     if ((event.target as HTMLElement).closest("button")) return;
     void openSavedChat(project, chat);
@@ -3644,11 +3936,92 @@ function buildProjectChatRow(project: Project, chat: SavedChat): HTMLDivElement 
   return row;
 }
 
+/** Decision notes on the project card: header + add button
+ *  always visible (empty state explains itself), newest first,
+ *  three shown until expanded. A note is a compact summary;
+ *  tapping it (or its menu) edits the full text. */
+function buildDecisionsSection(project: Project, box: HTMLElement) {
+  const notes = [...(project.decisions ?? [])].reverse();
+  const expanded = expandedDecisions.has(project.id);
+  const q = projectQuery.trim().toLowerCase();
+  const matching = q
+    ? notes.filter((d) => d.text.toLowerCase().includes(q))
+    : [];
+  // Searching: show the notes that actually match, even when
+  // they are older than the newest three.
+  const shown = matching.length > 0
+    ? matching
+    : expanded ? notes : notes.slice(0, 3);
+  box.innerHTML = `
+    <div class="proj-decisions-head">
+      <span class="proj-decisions-title">📌 ${escapeHtml(t("decisionsTitle"))}${
+        notes.length ? ` (${notes.length})` : ""
+      }</span>
+      <button class="btn btn-secondary proj-decision-add" type="button"
+        ${organizeBusy ? "disabled" : ""}>${escapeHtml(t("decisionAdd"))}</button>
+    </div>
+    ${
+      notes.length === 0
+        ? `<p class="note proj-empty">${escapeHtml(t("decisionsEmpty"))}</p>`
+        : shown
+            .map((note) => {
+              const date = decisionDate(note.createdAt);
+              const edited =
+                note.updatedAt > note.createdAt
+                  ? ` · ${t("decisionEdited", { date: decisionDate(note.updatedAt) })}`
+                  : "";
+              return `<div class="proj-decision" data-note="${escapeHtml(note.id)}">
+                <span class="proj-decision-main">
+                  <span class="proj-decision-text">${escapeHtml(decisionSummary(note.text))}</span>
+                  ${date ? `<span class="proj-decision-date">${escapeHtml(date + edited)}</span>` : ""}
+                </span>
+                <button class="proj-menu-btn" type="button" aria-haspopup="dialog"
+                  aria-label="${escapeHtml(t("decisionMenu"))}" title="${escapeHtml(t("decisionMenu"))}"
+                  ${organizeBusy ? "disabled" : ""}>…</button>
+              </div>`;
+            })
+            .join("")
+    }
+    ${
+      notes.length > 3 && matching.length === 0
+        ? `<button class="proj-decisions-toggle" type="button">${escapeHtml(
+            expanded
+              ? t("decisionsShowLess")
+              : t("decisionsShowAll", { n: notes.length }),
+          )}</button>`
+        : ""
+    }`;
+  box
+    .querySelector(".proj-decision-add")
+    ?.addEventListener("click", () => decisionModal(project, null));
+  box.querySelectorAll<HTMLElement>(".proj-decision").forEach((row, i) => {
+    const note = shown[i];
+    row.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest("button")) return;
+      decisionModal(project, note);
+    });
+    row
+      .querySelector(".proj-menu-btn")
+      ?.addEventListener("click", (event) => {
+        event.stopPropagation();
+        decisionMenu(project, note);
+      });
+  });
+  box
+    .querySelector(".proj-decisions-toggle")
+    ?.addEventListener("click", () => {
+      if (expanded) expandedDecisions.delete(project.id);
+      else expandedDecisions.add(project.id);
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+}
+
 function buildProjectCard(
   project: Project,
   index: number,
   total: number,
   visibleChats: SavedChat[],
+  filtering = false,
 ): HTMLElement {
   const snap = snapshot as Snapshot;
   const card = document.createElement("section");
@@ -3673,6 +4046,15 @@ function buildProjectCard(
       <span class="org-icon" aria-hidden="true">🗂</span>
       <h3 class="proj-name">${escapeHtml(project.name)}</h3>
       <span class="org-count" aria-hidden="true">${project.chats.length}</span>
+      ${(() => {
+        const counts = statusCounts(project.chats);
+        const parts = (["running", "done", "stuck"] as const)
+          .filter((k) => counts[k] > 0)
+          .map((k) => `${counts[k]} ${chatStatusLabel(k)}`);
+        return parts.length
+          ? `<span class="proj-status-counts">${escapeHtml(parts.join(" · "))}</span>`
+          : "";
+      })()}
       <button class="proj-menu-btn" type="button" aria-haspopup="dialog"
         aria-label="${escapeHtml(t("projectMenu"))}" title="${escapeHtml(t("projectMenu"))}"
         ${organizeBusy ? "disabled" : ""}>…</button>
@@ -3682,6 +4064,7 @@ function buildProjectCard(
       <button class="btn btn-secondary proj-paste" type="button" ${organizeBusy || noAccounts ? "disabled" : ""}>${escapeHtml(t("pasteLink"))}</button>
       ${hint ? `<span class="proj-hint">${escapeHtml(hint)}</span>` : ""}
     </div>
+    <div class="proj-decisions"></div>
     <div class="proj-chats"></div>`;
   const toggle = () =>
     void organizeAction(null, null, () =>
@@ -3705,17 +4088,25 @@ function buildProjectCard(
   card.querySelector(".proj-paste")?.addEventListener("click", () => {
     sideChatModal(project, null);
   });
+  const decisionsBox = card.querySelector<HTMLElement>(
+    ".proj-decisions",
+  ) as HTMLElement;
   const chatsBox = card.querySelector<HTMLElement>(".proj-chats") as HTMLElement;
-  if (project.collapsed && !projectQuery.trim()) {
+  if (project.collapsed && !filtering) {
+    decisionsBox.classList.add("hidden");
     chatsBox.classList.add("hidden");
-  } else if (visibleChats.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "note proj-empty";
-    empty.textContent = t("projectEmpty");
-    chatsBox.appendChild(empty);
   } else {
-    for (const chat of visibleChats) {
-      chatsBox.appendChild(buildProjectChatRow(project, chat));
+    buildDecisionsSection(project, decisionsBox);
+    if (visibleChats.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "note proj-empty";
+      empty.textContent =
+        project.chats.length === 0 ? t("projectEmpty") : t("projectNoChatMatch");
+      chatsBox.appendChild(empty);
+    } else {
+      for (const chat of visibleChats) {
+        chatsBox.appendChild(buildProjectChatRow(project, chat));
+      }
     }
   }
   wireDragSource(head, { type: "project", id: project.id });
@@ -3752,6 +4143,44 @@ function buildProjectCard(
   return card;
 }
 
+/** Status + label filter chips under the Projects search.
+ *  Status chips always show (the three states are the point);
+ *  label chips show the most-used labels, tapping toggles. */
+function renderProjectFilters(snap: Snapshot) {
+  const box = document.getElementById("projects-filters");
+  if (!box) return;
+  const tags = collectTags(projectsOf(snap)).slice(0, 24);
+  const statusChip = (status: ChatStatus, label: string) =>
+    `<button class="proj-filter-chip${projectStatusFilter === status ? " active" : ""}"
+      type="button" data-status="${status}">${escapeHtml(label)}</button>`;
+  box.innerHTML =
+    statusChip("", t("chatStatusFilterAll")) +
+    statusChip("running", chatStatusLabel("running")) +
+    statusChip("done", chatStatusLabel("done")) +
+    statusChip("stuck", chatStatusLabel("stuck")) +
+    tags
+      .map(
+        ({ tag, key, count }) =>
+          `<button class="proj-tag${projectTagFilter === key ? " active" : ""}" type="button"
+            style="--tag-hue:${tagHue(tag)}" data-tag="${escapeHtml(key)}"
+            title="${escapeHtml(t("chatTagFilter", { tag }))}">#${escapeHtml(tag)} ${count}</button>`,
+      )
+      .join("");
+  box.querySelectorAll<HTMLButtonElement>("[data-status]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      projectStatusFilter = normalizeChatStatus(chip.dataset.status);
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+  });
+  box.querySelectorAll<HTMLButtonElement>("[data-tag]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const key = chip.dataset.tag ?? "";
+      projectTagFilter = projectTagFilter === key ? "" : key;
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+  });
+}
+
 function renderProjectsPage(snap: Snapshot) {
   renderTrackingBanner(snap);
   const page = document.getElementById("panel-projects");
@@ -3768,13 +4197,31 @@ function renderProjectsPage(snap: Snapshot) {
   search.placeholder = t("projectsSearch");
   search.setAttribute("aria-label", t("projectsSearch"));
 
+  // A tag filter whose label was deleted everywhere must not
+  // strand the list empty with no chip left to untap.
+  if (
+    projectTagFilter &&
+    !collectTags(projectsOf(snap)).some((t) => t.key === projectTagFilter)
+  ) {
+    projectTagFilter = "";
+  }
   const sig = JSON.stringify([
     uiLanguage(),
     projectQuery,
+    projectTagFilter,
+    projectStatusFilter,
+    [...expandedDecisions].sort(),
     organizeBusy,
     snap.newChatTracking?.projectId ?? null,
     projectsOf(snap),
-    snap.accounts.map((a) => [a.id, a.name, a.sleeping]),
+    // Radar kinds ride the signature: a fresh suggestion chip
+    // appears/disappears without waiting for another change.
+    snap.accounts.map((a) => [
+      a.id,
+      a.name,
+      a.sleeping,
+      agentStatusFor(snap, a)?.kind ?? null,
+    ]),
   ]);
   // Never rebuild mid-drag: replacing the drop target node
   // kills the drag (same rule as the account list).
@@ -3784,7 +4231,10 @@ function renderProjectsPage(snap: Snapshot) {
   const list = $("projects-list");
   list.innerHTML = "";
   const projects = projectsOf(snap);
+  renderProjectFilters(snap);
   const q = projectQuery.trim().toLowerCase();
+  const filtering =
+    q.length > 0 || projectTagFilter !== "" || projectStatusFilter !== "";
   if (projects.length === 0) {
     const empty = document.createElement("div");
     empty.className = "proj-empty-page";
@@ -3799,18 +4249,35 @@ function renderProjectsPage(snap: Snapshot) {
     snap.accounts.find((a) => a.id === id)?.name ?? "";
   let shown = 0;
   projects.forEach((project, index) => {
-    const projectMatches = q.length > 0 && project.name.toLowerCase().includes(q);
-    const chats = project.chats.filter(
-      (chat) =>
-        !q ||
-        projectMatches ||
-        chat.title.toLowerCase().includes(q) ||
-        chat.url.toLowerCase().includes(q) ||
-        accountName(chat.accountId).toLowerCase().includes(q),
+    const nameMatches = q.length > 0 && project.name.toLowerCase().includes(q);
+    const decisionMatches =
+      q.length > 0 &&
+      (project.decisions ?? []).some((d) =>
+        d.text.toLowerCase().includes(q),
+      );
+    const chats = project.chats.filter((chat) =>
+      chatMatchesFilter(
+        chat,
+        accountName(chat.accountId),
+        chatStatusLabel(normalizeChatStatus(chat.status)),
+        {
+          query: projectQuery,
+          tagKey: projectTagFilter,
+          status: projectStatusFilter,
+        },
+        nameMatches,
+      ),
     );
-    if (q && !projectMatches && chats.length === 0) return;
+    // A decision-text match keeps the project visible for a
+    // plain search, but must not bypass an active tag/status
+    // chat filter.
+    const decisionKeepsVisible = decisionMatches &&
+      projectTagFilter === "" && projectStatusFilter === "";
+    if (filtering && chats.length === 0 && !decisionKeepsVisible) return;
     shown += 1;
-    list.appendChild(buildProjectCard(project, index, projects.length, chats));
+    list.appendChild(
+      buildProjectCard(project, index, projects.length, chats, filtering),
+    );
   });
   if (shown === 0) {
     const empty = document.createElement("div");
@@ -3820,6 +4287,8 @@ function renderProjectsPage(snap: Snapshot) {
       <button class="btn btn-secondary" type="button">${escapeHtml(t("projectsClearSearch"))}</button>`;
     empty.querySelector("button")?.addEventListener("click", () => {
       projectQuery = "";
+      projectTagFilter = "";
+      projectStatusFilter = "";
       search.value = "";
       search.focus();
       if (snapshot) renderProjectsPage(snapshot);
@@ -5308,6 +5777,7 @@ const WHATS_NEW_STEPS: TourStep[] = [
     panel: "settings",
   },
   { target: "#rail-room", titleKey: "whatsNewRoomTitle", bodyKey: "whatsNewRoomBody", panel: "accounts" },
+  { target: "#rail-room", titleKey: "whatsNewNotifyTitle", bodyKey: "whatsNewNotifyBody", panel: "accounts" },
   { target: null, titleKey: "whatsNewFinishTitle", bodyKey: "whatsNewFinishBody" },
 ];
 
@@ -5562,23 +6032,20 @@ async function main() {
     promptMediaPermission(event.payload),
   );
   await listen("notification-sound", () => {
-    // Short two-tone chime, generated locally; no audio asset and
-    // nothing about chat content.
-    try {
-      const ctx = new AudioContext();
-      [880, 1320].forEach((freq, i) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.frequency.value = freq;
-        gain.gain.setValueAtTime(0.08, ctx.currentTime + i * 0.12);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.12 + 0.18);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(ctx.currentTime + i * 0.12);
-        osc.stop(ctx.currentTime + i * 0.12 + 0.2);
-      });
-    } catch {
-      // Sound is optional decoration; never break the app for it.
-    }
+    // Premium chime (harmonic partials, soft attack, ringing decay),
+    // generated locally; no audio asset and nothing about chat
+    // content. Rust only emits this when notifications + sound are
+    // both on, and the room page's mute choices gate room messages
+    // before they ever reach Rust.
+    playChime(chimeChoiceFromStorage());
+  });
+  // Clicking a room notification: Rust focused the window and
+  // emitted the room key; show the room page and let roomchat open
+  // exactly that room.
+  await listen<string>("room-notification-open", (event) => {
+    showPanel("room");
+    document.dispatchEvent(
+      new CustomEvent("musedeck-open-room", { detail: event.payload }));
   });
   const initial = await invoke<Snapshot>("get_snapshot");
   render(initial);

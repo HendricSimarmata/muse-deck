@@ -372,4 +372,212 @@ class OrganizeTest {
         assertEquals(80, cleanOrgName("x".repeat(200))!!.length)
         assertNull(cleanChatTitle(""))
     }
+
+    @Test
+    fun tagsCleanedUnicodeSafeAndCapped() {
+        assertEquals("Penting", cleanTag("  #Penting  "))
+        assertEquals("riset pasar", cleanTag("riset   pasar"))
+        assertEquals("日本語メモ", cleanTag("日本語\u200Bメモ"))
+        assertEquals("ab", cleanTag("a\u202Eb"))
+        assertNull(cleanTag("   "))
+        assertNull(cleanTag("#"))
+        assertNull(cleanTag("\u200B\uFEFF"))
+        assertEquals(
+            MAX_TAG_CHARS,
+            cleanTag("x".repeat(MAX_TAG_CHARS))!!.length
+        )
+        assertNull(cleanTag("x".repeat(MAX_TAG_CHARS + 1)))
+        // Emoji counts as one character, not two UTF-16 units.
+        assertEquals(
+            "🔥".repeat(MAX_TAG_CHARS),
+            cleanTag("🔥".repeat(MAX_TAG_CHARS))
+        )
+        assertEquals(tagKey("PENTING"), tagKey("penting"))
+        // Same label, same colour, any casing.
+        assertEquals(tagHue("Penting"), tagHue("penting"))
+        assertTrue(tagHue("riset") in 0 until 360)
+    }
+
+    @Test
+    fun decisionsCleanedAndCapped() {
+        assertEquals(
+            "Pakai harga X.\nAlasan: Y.",
+            cleanDecision("  Pakai harga X.\nAlasan: Y.  ")
+        )
+        assertNull(cleanDecision("  \n "))
+        assertEquals(
+            MAX_DECISION_CHARS,
+            cleanDecision("x".repeat(MAX_DECISION_CHARS))!!.length
+        )
+        assertNull(
+            cleanDecision("x".repeat(MAX_DECISION_CHARS + 1))
+        )
+        assertEquals(
+            "satu dua",
+            decisionSummary("satu\n  dua")
+        )
+        assertTrue(
+            decisionSummary("x".repeat(500)).length <= 140
+        )
+    }
+
+    @Test
+    fun sanitizeRepairsTagsStatusAndDecisions() {
+        val chat = SavedChat(
+            "c1", "Plan", "https://muse.ai/chat/1", "a1",
+            tags = mutableListOf(
+                "Penting", "penting", "  #riset ", "",
+                "x".repeat(MAX_TAG_CHARS + 5)
+            ),
+            status = "invented"
+        )
+        val project = Project(
+            "p1", "Launch",
+            chats = mutableListOf(chat),
+            decisions = mutableListOf(
+                DecisionNote("d1", "  Keputusan A  ", -5L, Long.MAX_VALUE),
+                DecisionNote("d1", "dupe id", 1L, 1L),
+                DecisionNote("d2", "   ", 1L, 1L)
+            )
+        )
+        val (_, projects) = sanitizeOrganize(
+            emptyList(), listOf(project), setOf("a1")
+        )
+        val clean = projects[0].chats[0]
+        assertEquals(listOf("Penting", "riset"), clean.tags)
+        assertEquals("", clean.status)
+        assertEquals(1, projects[0].decisions.size)
+        val note = projects[0].decisions[0]
+        assertEquals("Keputusan A", note.text)
+        assertEquals(0L, note.createdAt)
+        assertEquals(MAX_DECISION_TS, note.updatedAt)
+    }
+
+    @Test
+    fun radarOnlySuggestsWhileStatusUnset() {
+        assertEquals(
+            "running",
+            radarSuggestion(AgentStatus.WORKING, "")
+        )
+        assertEquals(
+            "done", radarSuggestion(AgentStatus.DONE, "")
+        )
+        assertEquals(
+            "stuck",
+            radarSuggestion(AgentStatus.STUCK_SUSPECTED, "")
+        )
+        // Waiting for approval is its own state, not "stuck".
+        assertNull(
+            radarSuggestion(AgentStatus.WAITING_APPROVAL, "")
+        )
+        assertNull(radarSuggestion(AgentStatus.IDLE, ""))
+        assertNull(radarSuggestion(null, ""))
+        // A manual decision is never nagged.
+        assertNull(
+            radarSuggestion(AgentStatus.WORKING, "done")
+        )
+    }
+
+    @Test
+    fun projectRowsFilterByTagStatusAndDecisionSearch() {
+        val project = Project(
+            "p1", "Launch",
+            chats = mutableListOf(
+                SavedChat(
+                    "c1", "Plan", "https://muse.ai/chat/1",
+                    "a1",
+                    tags = mutableListOf("penting"),
+                    status = "running"
+                ),
+                SavedChat(
+                    "c2", "Riset", "https://muse.ai/chat/2",
+                    "a1",
+                    tags = mutableListOf("riset"),
+                    status = "stuck"
+                )
+            ),
+            decisions = mutableListOf(
+                DecisionNote("d1", "Pakai harga X", 100L, 100L),
+                DecisionNote("d2", "Tunda iklan", 200L, 200L),
+                DecisionNote("d3", "Catatan tiga", 300L, 300L),
+                DecisionNote("d4", "Catatan empat", 400L, 400L)
+            )
+        )
+        val accounts = listOf(account("a1", "Alpha"))
+        fun chatIds(rows: List<OrgRow>) = rows
+            .filterIsInstance<OrgRow.ChatRow>()
+            .map { it.chat.id }
+        // Tag + status filters.
+        assertEquals(
+            listOf("c1"),
+            chatIds(
+                buildProjectRows(
+                    listOf(project), accounts, "",
+                    tagFilter = "penting"
+                )
+            )
+        )
+        assertEquals(
+            listOf("c2"),
+            chatIds(
+                buildProjectRows(
+                    listOf(project), accounts, "",
+                    statusFilter = "stuck"
+                )
+            )
+        )
+        // Search covers tags and decision text; a decision
+        // match keeps the project visible.
+        assertEquals(
+            listOf("c1"),
+            chatIds(
+                buildProjectRows(
+                    listOf(project), accounts, "penting"
+                )
+            )
+        )
+        val byDecision = buildProjectRows(
+            listOf(project), accounts, "harga x"
+        )
+        assertTrue(byDecision.any { it is OrgRow.ProjectRow })
+        // The matching note itself is shown, even though it is
+        // older than the newest three.
+        assertEquals(
+            listOf("d1"),
+            byDecision.filterIsInstance<OrgRow.DecisionRow>()
+                .map { it.note.id }
+        )
+        // A decision match must not bypass a tag filter.
+        assertTrue(
+            buildProjectRows(
+                listOf(project), accounts, "harga x",
+                tagFilter = "tidak-ada"
+            ).isEmpty()
+        )
+        // Decisions: newest first, three until expanded.
+        val rows = buildProjectRows(
+            listOf(project), accounts, ""
+        )
+        assertTrue(
+            rows.any { it is OrgRow.DecisionsHeaderRow }
+        )
+        assertEquals(
+            listOf("d4", "d3", "d2"),
+            rows.filterIsInstance<OrgRow.DecisionRow>()
+                .map { it.note.id }
+        )
+        val expanded = buildProjectRows(
+            listOf(project), accounts, "",
+            expandedDecisions = setOf("p1")
+        )
+        assertEquals(
+            4,
+            expanded.filterIsInstance<OrgRow.DecisionRow>().size
+        )
+        // Collect tags: most-used first.
+        val tags = collectTags(listOf(project))
+        assertEquals(
+            listOf("penting", "riset"), tags.map { it.second }
+        )
+    }
 }

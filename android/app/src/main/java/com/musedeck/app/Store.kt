@@ -506,6 +506,26 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY_AGENT, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_AGENT, value).apply()
 
+    /**
+     * Notifikasi pesan room (global): ALL / MENTIONS / MUTED,
+     * bawaan ALL. Per-room override tersimpan di state notifikasi
+     * room (RoomNotify.kt); lihat RoomNotifyEngine.
+     */
+    var roomNotifyModeRaw: String?
+        get() = prefs.getString(KEY_ROOM_NOTIFY_MODE, null)
+        set(value) = prefs.edit()
+            .putString(KEY_ROOM_NOTIFY_MODE, value).apply()
+
+    /**
+     * Nada notifikasi pesan room: PREMIUM (nada bawaan aplikasi) /
+     * DEFAULT (nada HP) / SILENT. Saklar suara global
+     * [notifySound] tetap menang atas pilihan ini.
+     */
+    var roomNotifyToneRaw: String?
+        get() = prefs.getString(KEY_ROOM_NOTIFY_TONE, null)
+        set(value) = prefs.edit()
+            .putString(KEY_ROOM_NOTIFY_TONE, value).apply()
+
     // ---------- hub akun + tour "Yang baru" ----------
     // Baris hub hanya ultra-compact: tidak ada preferensi
     // kepadatan. Kunci lama "hubDensity" di prefs pengguna
@@ -715,12 +735,43 @@ class Store(context: Context) {
                         val c = chatArr.optJSONObject(j) ?: continue
                         val chatId = c.optString("id", "")
                         if (chatId.isBlank()) continue
+                        // Data lama tanpa tags/status tetap
+                        // masuk (default kosong); nilai rusak
+                        // dibersihkan sanitizeOrganize di UI.
+                        val tags = mutableListOf<String>()
+                        val tagArr = c.optJSONArray("tags")
+                        if (tagArr != null) {
+                            for (k in 0 until tagArr.length()) {
+                                val tag = tagArr.optString(k, "")
+                                if (tag.isNotEmpty()) tags.add(tag)
+                            }
+                        }
                         chats.add(
                             SavedChat(
                                 chatId,
                                 c.optString("title", ""),
                                 c.optString("url", ""),
-                                c.optString("accountId", "")
+                                c.optString("accountId", ""),
+                                tags,
+                                c.optString("status", "")
+                            )
+                        )
+                    }
+                }
+                val decisions = mutableListOf<DecisionNote>()
+                val decisionArr = o.optJSONArray("decisions")
+                if (decisionArr != null) {
+                    for (j in 0 until decisionArr.length()) {
+                        val d = decisionArr.optJSONObject(j)
+                            ?: continue
+                        val noteId = d.optString("id", "")
+                        if (noteId.isBlank()) continue
+                        decisions.add(
+                            DecisionNote(
+                                noteId,
+                                d.optString("text", ""),
+                                d.optLong("createdAt", 0L),
+                                d.optLong("updatedAt", 0L)
                             )
                         )
                     }
@@ -730,7 +781,8 @@ class Store(context: Context) {
                         id,
                         o.optString("name", ""),
                         o.optBoolean("collapsed", false),
-                        chats
+                        chats,
+                        decisions
                     )
                 )
             }
@@ -751,6 +803,18 @@ class Store(context: Context) {
                         .put("title", chat.title)
                         .put("url", chat.url)
                         .put("accountId", chat.accountId)
+                        .put("tags", JSONArray(chat.tags))
+                        .put("status", chat.status)
+                )
+            }
+            val decisions = JSONArray()
+            for (note in project.decisions) {
+                decisions.put(
+                    JSONObject()
+                        .put("id", note.id)
+                        .put("text", note.text)
+                        .put("createdAt", note.createdAt)
+                        .put("updatedAt", note.updatedAt)
                 )
             }
             arr.put(
@@ -759,6 +823,7 @@ class Store(context: Context) {
                     .put("name", project.name)
                     .put("collapsed", project.collapsed)
                     .put("chats", chats)
+                    .put("decisions", decisions)
             )
         }
         prefs.edit().putString(KEY_PROJECTS, arr.toString()).commit()
@@ -787,6 +852,8 @@ class Store(context: Context) {
         private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
         private const val KEY_NOTIFY_SOUND = "notifySound"
         private const val KEY_NOTIFY_AGENT = "notifyAgentEvents"
+        private const val KEY_ROOM_NOTIFY_MODE = "roomNotifyMode"
+        private const val KEY_ROOM_NOTIFY_TONE = "roomNotifyTone"
         private const val KEY_HUB_SORT = "hubSort"
         private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
         private const val KEY_ACTIVITY_LOG = "activityLog"

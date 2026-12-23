@@ -77,7 +77,11 @@ assert.match(main, /folderAggregate/);
 assert.match(main, /waiting-approval.*stuck.*working.*done/s);
 assert.match(kotlin, /folderAggregateStatus/);
 assert.match(androidMain, /moveAccountToFolderDialog/);
-assert.match(main, /chat\.title\.toLowerCase\(\)\.includes\(q\)/);
+// Search matching lives in the pure project-meta module now
+// (title/link/account/tags/status), wired from the shell.
+const projectMeta = read("src/project-meta.ts");
+assert.match(projectMeta, /chat\.title\.toLowerCase\(\)\.includes\(q\)/);
+assert.match(main, /chatMatchesFilter\(/);
 assert.match(kotlin, /chat\.title\.lowercase\(\)\.contains\(q\)/);
 ok("drag + menu move, aggregate badge, search coverage");
 

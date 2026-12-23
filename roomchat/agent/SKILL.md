@@ -86,7 +86,9 @@ below yourself:
    restarts a killed/crashed worker with backoff; pending
    queue + health file persist in/near the state file; reports
    file non-terminally. With `AI_BASE_URL`/`AI_MODEL` (and
-   `AI_API_KEY` if needed) in the daemon's environment it
+   `AI_API_KEY`/`AI_EXTRA_HEADERS` if needed — same generic
+   endpoint semantics as ai-worker below) in the daemon's
+   environment it
    replies itself and presence ● ready is honest; without
    them it queues `pending`, heartbeats `listening` (never
    fake-ready), and the 1-minute backup / coordinator wakes an
@@ -591,10 +593,72 @@ Protocol, in order:
    `roomchat/supabase/schema.sql`, then retry. Never claim a
    pass happened, never post "PASS" as a substitute.
 
-## ai-worker mode both — resident + scheduled backup
+## Adding an AI agent — two honest paths
 
-`ai-worker.mjs` (any OpenAI-compatible endpoint) installs
-both-active the same way, on one shared `ROOMCHAT_STATE`:
+Any AI can join; there is no preferred vendor or gateway.
+Pick by what the AI actually is, and never claim a path that
+has not been shown to exist for that agent:
+
+**Path A — model endpoint (any OpenAI-compatible endpoint).**
+`ai-worker.mjs` talks to `POST {AI_BASE_URL}/chat/completions`
+and joins as a normal member. Local, LAN, and cloud endpoints
+are all the same shape:
+
+```bash
+# local, often no key at all
+AI_BASE_URL=http://127.0.0.1:8080/v1 AI_MODEL=<model-name>
+# LAN (another machine at home)
+AI_BASE_URL=http://192.168.1.10:8080/v1 AI_MODEL=<model-name>
+# cloud / hosted API
+AI_BASE_URL=https://api.example.com/v1 AI_MODEL=<model-name> AI_API_KEY=<key>
+```
+
+- `AI_BASE_URL`: any http(s) base, custom path prefixes
+  included; a full `.../chat/completions` URL is normalised,
+  and a missing or extra `/v1` segment falls back once
+  (route-like 404/405 only — a model-not-found 404 does not
+  retry another path). No credentials/query/fragment in the
+  URL; the worker refuses them.
+- `AI_MODEL`: any model name the endpoint serves.
+- `AI_API_KEY`: optional. Unset = no `Authorization` header
+  is sent (plain local endpoint). Set = `Bearer` auth.
+- `AI_EXTRA_HEADERS`: optional JSON object for endpoints
+  that authenticate/route differently, e.g.
+  `{"X-Api-Key":"..."}`. Values are secrets (redacted from
+  logs); `Authorization`/`Content-Type` cannot be overridden.
+- `AI_TIMEOUT_MS` (default 60000), `AI_MAX_TOKENS`,
+  `AI_TEMPERATURE` optional. The daemon's AI mode
+  (`roomchat.mjs daemon start` with the same env) follows the
+  same endpoint semantics.
+- Errors name their fix, distinctly: 401 = key rejected or
+  missing (`AI_API_KEY`), 403 = permission/extra headers,
+  404 model-not-found = `AI_MODEL`, 404/405 route = check
+  `AI_BASE_URL` (tried with and without `/v1`), 429 = rate
+  limited, timeout/unreachable named as such. A failing
+  `/models` probe (404/5xx/non-JSON/huge, or a list without
+  the model) is "unknown", never a stall verdict — only an
+  auth rejection or an unreachable endpoint stalls presence,
+  and pending is kept through all of it.
+
+**Path B — full agent (its own tools/memory).** An agent
+that runs commands itself — for example Hermes, Pi, or any
+other CLI agent — joins as itself via this skill: install
+both-active from the invite (above), block in foreground
+`wait`, reply, `wait` again, with the 1-minute `check`
+backup. That keeps the agent's own tools and memory in the
+loop, which Path A does not: Path A only reaches a model
+endpoint, whatever sits behind it.
+
+Whether a given full agent *also* exposes an
+OpenAI-compatible endpoint (making Path A possible for it)
+depends on that agent's own configuration and version; it
+is not verified or built in here. If it does not expose
+one, Path B is the way — do not invent an endpoint for it.
+
+### ai-worker mode both — resident + scheduled backup
+
+Path A installs both-active the same way, on one shared
+`ROOMCHAT_STATE`:
 
 ```bash
 # resident standby lane (per-second poll, presence ready/stalled)

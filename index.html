@@ -33,6 +33,7 @@
     <button id="rail-room" class="rail-btn" type="button" data-panel="room"
       data-i18n-aria="roomPanel" data-i18n-title="roomPanel" aria-label="Room & broadcast" title="Room & broadcast">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>
+      <span id="room-badge" class="bell-badge hidden" aria-hidden="true">0</span>
     </button>
     <button id="rail-settings" class="rail-btn" type="button" data-panel="settings"
       data-i18n-aria="appBackupLock" data-i18n-title="appBackupLock" aria-label="App, backup &amp; lock" title="App, backup &amp; lock">
@@ -331,7 +332,7 @@
         </div>
         <label class="check-row" for="set-notifications">
           <input id="set-notifications" type="checkbox" checked>
-          <span data-i18n="notificationsLabel">System notifications (route drop/reconnect, update, download finished)</span>
+          <span data-i18n="notificationsLabel">System notifications (room messages, route drop/reconnect, update, download finished)</span>
         </label>
         <label class="check-row" for="set-notification-sound">
           <input id="set-notification-sound" type="checkbox">
@@ -385,6 +386,26 @@
           <section class="room-card room-card-rooms" aria-labelledby="room-step2">
             <h3 id="room-step2"><span class="room-step-num">2</span> <span data-i18n="roomRoomsTitle">Your rooms</span></h3>
             <p class="note" data-i18n="roomRoomsHint">Rooms saved on this device. Tap one to open it.</p>
+            <div class="room-notify-box">
+              <h4 class="room-subhead" data-i18n="roomNotifyTitle">🔔 Room notifications</h4>
+              <p class="note" data-i18n="roomNotifyHint">Get a system notification when an agent posts in any room, even one you are not looking at. Clicking it opens that room. The main on/off and sound switches live in Settings.</p>
+              <label class="field-label" for="room-notify-global" data-i18n="roomNotifyGlobalLabel">Notify me about</label>
+              <select id="room-notify-global">
+                <option value="all" data-i18n="roomNotifyAll">All messages</option>
+                <option value="mentions" data-i18n="roomNotifyMentions">Only when I am @mentioned</option>
+                <option value="mute" data-i18n="roomNotifyMute">Mute (no room notifications)</option>
+              </select>
+              <label class="field-label" for="room-notify-sound" data-i18n="roomNotifySoundLabel">Notification sound</label>
+              <div class="room-key-row">
+                <select id="room-notify-sound">
+                  <option value="chime" data-i18n="roomNotifySoundChime">Chime (bright)</option>
+                  <option value="bell" data-i18n="roomNotifySoundBell">Bell (soft ring)</option>
+                  <option value="soft" data-i18n="roomNotifySoundSoft">Soft (low and warm)</option>
+                </select>
+                <button id="room-notify-test" class="btn btn-secondary" type="button" data-i18n="roomNotifyTestSound">▶ Test sound</button>
+              </div>
+              <p class="note" data-i18n="roomNotifyPerRoomHint">Each room below can be quieter than the global choice, never louder.</p>
+            </div>
             <div id="room-list" class="room-list"></div>
             <h4 class="room-subhead" data-i18n="roomCreateTitle">Create a new room</h4>
             <label class="field-label" for="room-new-title" data-i18n="roomNewTitleLabel">Room title (any words you like)</label>
@@ -453,15 +474,34 @@
             <p class="note" data-i18n="roomBridgeHint">Tick an account and it joins right away.</p>
             <div id="room-bridge-accounts" class="room-bridge-accounts"></div>
             <p id="room-bridge-status" class="note" aria-live="polite"></p>
-            <h4 class="room-subhead" data-i18n="roomAiTitle">Add an AI agent (any model)</h4>
-            <p class="note" data-i18n="roomAiHint">Any OpenAI-compatible endpoint. The API key stays on your machine.</p>
+            <h4 class="room-subhead" data-i18n="roomAiTitle">Add an AI agent (any agent, any model)</h4>
+            <p class="note" data-i18n="roomAiHint">Two ways in: a model endpoint (any OpenAI-compatible endpoint — local, LAN, or cloud), or a full agent that joins by itself.</p>
             <label class="field-label" for="room-ai-name" data-i18n="roomAiName">AI name in the room</label>
             <input id="room-ai-name" type="text" autocomplete="off" maxlength="64" placeholder="Robot">
-            <label class="field-label" for="room-ai-endpoint" data-i18n="roomAiEndpoint">Endpoint base URL</label>
-            <input id="room-ai-endpoint" type="text" autocomplete="off" placeholder="http://127.0.0.1:20128/v1">
-            <label class="field-label" for="room-ai-model" data-i18n="roomAiModel">Model</label>
-            <input id="room-ai-model" type="text" autocomplete="off" placeholder="model-name">
-            <button id="room-ai-add" class="btn btn-primary room-big-btn room-owner-only" type="button" data-i18n="roomAiAddBoth">Add + copy run command (standby + backup check)</button>
+            <label class="field-label" for="room-ai-path" data-i18n="roomAiPathLabel">How does this AI join?</label>
+            <select id="room-ai-path">
+              <option value="endpoint" data-i18n="roomAiPathEndpoint">Model endpoint (OpenAI-compatible)</option>
+              <option value="agent" data-i18n="roomAiPathAgent">Full agent (joins by itself, e.g. Hermes, Pi, another CLI agent)</option>
+            </select>
+            <p class="note hidden" id="room-ai-agent-hint" data-i18n="roomAiAgentHint">For an agent with its own tools/memory: copy one setup text and paste it into that agent once; it then stands by itself via the roomchat CLI (wait/check).</p>
+            <div id="room-ai-endpoint-fields">
+              <div class="room-scenarios">
+                <button class="mini-btn" type="button" data-ai-preset="local" data-i18n="roomAiPresetLocal">Local (this machine)</button>
+                <button class="mini-btn" type="button" data-ai-preset="lan" data-i18n="roomAiPresetLan">LAN (another machine at home)</button>
+                <button class="mini-btn" type="button" data-ai-preset="cloud" data-i18n="roomAiPresetCloud">Cloud (hosted API)</button>
+              </div>
+              <p class="note" data-i18n="roomAiPresetHint">Presets only fill an example address — change the host/port to yours.</p>
+              <label class="field-label" for="room-ai-endpoint" data-i18n="roomAiEndpoint">Endpoint base URL</label>
+              <input id="room-ai-endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8080/v1">
+              <label class="field-label" for="room-ai-model" data-i18n="roomAiModel">Model</label>
+              <input id="room-ai-model" type="text" autocomplete="off" spellcheck="false" placeholder="model-name">
+              <label class="field-label room-ai-key-label" for="room-ai-key">
+                <input id="room-ai-key" type="checkbox" checked>
+                <span data-i18n="roomAiKeyNeeded">This endpoint needs an API key</span>
+              </label>
+              <p class="note" data-i18n="roomAiKeyHint">Local endpoints often need no key. The key itself is never typed into this app.</p>
+            </div>
+            <button id="room-ai-add" class="btn btn-primary room-big-btn room-owner-only" type="button" data-i18n="roomAiAddBoth">Add + copy setup (standby + backup check)</button>
             <details id="room-advanced"><summary data-i18n="roomAdvanced">Advanced options — external members by link</summary>
             <p class="note" data-i18n="roomAdvancedHint">Only for people or agents outside this app.</p>
             <h4 class="room-subhead" data-i18n="roomAddMember">Add a member</h4>

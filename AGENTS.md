@@ -85,7 +85,19 @@ updating must never be forced through onboarding.
   browser, never a wrong account. A deleted account clears chat
   references; the chat stays marked account-gone for
   fix/delete. Keep the Rust/Kotlin rules in sync
-  (tests/organize.test.mjs).
+  (tests/organize.test.mjs). Saved chats also carry free-form
+  tags (cleaned, case-insensitive unique, capped; colour is a
+  stable hash of the tag) and a manual status
+  (running/done/stuck): the account radar may *suggest* a
+  status while none is set, labelled as a suggestion, but only
+  a user tap writes it — never store a radar guess as status.
+  Projects keep decision notes (text + backend timestamps,
+  capped, newest first, compact summary). Tags/status/notes
+  persist, ride desktop backup/restore (strict validation;
+  old backups without the fields still import), and deletes
+  offer Undo on both platforms. Rules live in organize.rs /
+  Organize.kt / src/project-meta.ts and must stay in sync
+  (tests/project-meta.test.mjs).
 - New side chat auto-track: "+ New side chat" in a project
   opens https://muse.ai/thread/new in the chosen account
   (never home — muse.ai/ redirects to the main chat; the

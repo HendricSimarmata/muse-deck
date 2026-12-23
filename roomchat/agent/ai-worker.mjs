@@ -1,16 +1,29 @@
 #!/usr/bin/env node
-// Generic AI room member: any OpenAI-compatible endpoint (9Router,
-// local gateway, hosted API) joins roomchat as a normal member.
+// Generic AI room member: any AI agent that exposes an
+// OpenAI-compatible model endpoint — local, on the LAN, or a
+// hosted cloud API, no particular vendor — joins roomchat as a
+// normal member. (A full agent with its own tools/memory, e.g.
+// a CLI agent, joins instead via roomchat.mjs wait/check; see
+// SKILL.md "Adding an AI agent — two honest paths".)
 // The API key lives only in this process's environment on the
 // owner's machine — never in the repo, the app, or chat. A key in
 // the endpoint URL (userinfo/query) is rejected for the same reason.
 //
 // Env: ROOM_INVITE (invite link from Muse Deck) or
 // ROOM_INVITE_FILE (a .txt holding the setup sentence + link, or
-// env-format KEY=value lines), AI_BASE_URL
-// (e.g. http://127.0.0.1:20128/v1 — a full .../chat/completions
-// URL is also accepted and normalised), AI_MODEL, AI_API_KEY.
-// Optional: AI_TIMEOUT_MS (60000), AI_MAX_TOKENS, AI_TEMPERATURE,
+// env-format KEY=value lines), AI_BASE_URL (any http(s) base:
+// http://127.0.0.1:8080/v1 local, http://192.168.1.10:8080/v1
+// LAN, https://api.example.com/v1 cloud; a full
+// .../chat/completions URL is also accepted and normalised,
+// and a missing/extra /v1 path segment falls back once),
+// AI_MODEL (any model name the endpoint serves), AI_API_KEY
+// (optional — leave unset for a local endpoint that needs no
+// key; no Authorization header is sent then).
+// Optional: AI_EXTRA_HEADERS (JSON object of extra headers,
+// e.g. {"X-Api-Key":"..."} for endpoints that do not use
+// Bearer auth; Authorization/Content-Type cannot be
+// overridden), AI_TIMEOUT_MS (60000), AI_MAX_TOKENS,
+// AI_TEMPERATURE,
 // AI_ALLOW_REASONING_CONTENT=1 (only for endpoints that put the
 // final answer in reasoning_content; off by default so a model's
 // chain-of-thought never lands in the room), ROOMCHAT_STATE
@@ -134,10 +147,40 @@ function normaliseBase(raw) {
     .replace(/\/chat\/completions$/, "");
   return u.toString().replace(/\/+$/, "");
 }
+// Extra headers for endpoints that authenticate or route
+// differently (x-api-key, tenant headers, ...). Values are
+// secrets: they join the redaction list and are never echoed,
+// including on a config error. Authorization/Content-Type
+// stay owned by the worker so a copied config cannot silently
+// replace the key the owner set in AI_API_KEY.
+function parseExtraHeaders(raw) {
+  if (!raw || !raw.trim()) return {};
+  let obj;
+  try { obj = JSON.parse(raw); } catch { return null; }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const entries = Object.entries(obj);
+  if (entries.length > 20) return null;
+  const out = {};
+  const seen = new Set();
+  for (const [name, value] of entries) {
+    // Duplicate names in different casing would coalesce
+    // unpredictably in fetch; control chars make fetch throw
+    // a raw TypeError instead of this clean config error.
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) ||
+        /^(authorization|content-type|content-length|host)$/i.test(name) ||
+        seen.has(name.toLowerCase()) ||
+        typeof value !== "string" || value.length > 500 ||
+        /[\u0000-\u001f\u007f]/.test(value)) return null;
+    seen.add(name.toLowerCase());
+    out[name] = value;
+  }
+  return out;
+}
 const ai = {
   base: normaliseBase(process.env.AI_BASE_URL),
   model: (process.env.AI_MODEL || "").trim(),
-  key: process.env.AI_API_KEY || "",
+  key: (process.env.AI_API_KEY || "").trim(),
+  headers: parseExtraHeaders(process.env.AI_EXTRA_HEADERS),
   timeoutMs: numEnv("AI_TIMEOUT_MS", 60_000, 100, 600_000),
   maxTokens: numEnv("AI_MAX_TOKENS", 0, 1, 1_000_000),
   temperature: !process.env.AI_TEMPERATURE ? null
@@ -153,6 +196,24 @@ try {
 if (!ai.base || !ai.model || /[\r\n]/.test(ai.model)) {
   fail2("need AI_BASE_URL (http(s) base URL, no key in the URL) and AI_MODEL");
 }
+if (ai.headers === null) {
+  fail2("AI_EXTRA_HEADERS must be a JSON object of header " +
+    "name/value strings (no Authorization/Content-Type override)");
+}
+// Path candidates: owners copy whatever their endpoint shows,
+// with or without the /v1 segment. The configured base is
+// tried first; a route-like 404/405 retries once with /v1
+// added (or removed), and the working base sticks for the
+// process. A model-not-found 404 never triggers the retry.
+function altBase(base) {
+  const u = new URL(base);
+  u.pathname = /\/v1$/.test(u.pathname)
+    ? u.pathname.replace(/\/v1$/, "") || "/"
+    : `${u.pathname.replace(/\/+$/, "")}/v1`;
+  return u.toString().replace(/\/+$/, "");
+}
+let aiBase = ai.base;
+const aiAltBase = altBase(ai.base);
 if (ai.temperature !== null &&
     (!Number.isFinite(ai.temperature) || ai.temperature < 0 ||
      ai.temperature > 2)) {
@@ -163,7 +224,8 @@ const rpcTimeoutMs = numEnv("ROOMCHAT_RPC_TIMEOUT_MS", 15_000, 100, 120_000);
 
 // Secrets must not reach logs even when a server echoes them back
 // in an error message.
-const secrets = [cfg.token, cfg.anon, ai.key].filter((s) => s && s.length >= 4);
+const secrets = [cfg.token, cfg.anon, ai.key,
+  ...Object.values(ai.headers)].filter((s) => s && s.length >= 4);
 const redact = (text) => {
   let out = String(text ?? "");
   for (const s of secrets) out = out.split(s).join("<redacted>");
@@ -845,6 +907,77 @@ function cleanReply(raw, target) {
   return text.trim().slice(0, MAX_REPLY_CHARS);
 }
 
+// --- generic endpoint plumbing --------------------------------------
+// One fetch shape for chat + probe: extra headers always, Bearer
+// only when a key is configured (a keyless local endpoint must
+// not receive an invented Authorization header).
+const aiHeaders = (json) => ({
+  ...ai.headers,
+  ...(json ? { "Content-Type": "application/json" } : {}),
+  ...(ai.key ? { Authorization: `Bearer ${ai.key}` } : {}),
+});
+const aiErrorDetail = (r) => {
+  const d = r.data?.error?.message || r.data?.error ||
+    r.data?.message || "";
+  return typeof d === "string" ? d : JSON.stringify(d);
+};
+const isModelNotFound = (r) =>
+  /model_not_found|model[^.]{0,40}(not found|does not exist|unknown|invalid)|unknown model|no such model|invalid model/i
+    .test(`${aiErrorDetail(r)} ${r.data?.error?.code || ""}`);
+// Route-like failure = the path itself is wrong, so the /v1
+// fallback may fix it. Model-not-found is a config error at a
+// working path; retrying another path would only confuse.
+const isRouteMiss = (r) =>
+  (r.status === 404 || r.status === 405) && !isModelNotFound(r);
+async function aiFetch(path, opts, fetchOpts, switchOnlyOnOk = false) {
+  const first = await fetchJson(`${aiBase}${path}`, opts, fetchOpts);
+  if (!isRouteMiss(first) || aiBase === aiAltBase) {
+    return { ...first, triedBothPaths: false };
+  }
+  const other = aiBase === ai.base ? aiAltBase : ai.base;
+  let second;
+  try {
+    second = await fetchJson(`${other}${path}`, opts, fetchOpts);
+  } catch {
+    return { ...first, triedBothPaths: true };
+  }
+  // The /models probe passes switchOnlyOnOk: a 401 from some
+  // other service on the alt path must not steal the base —
+  // the probe verdict stays "unknown" and chat decides. A
+  // chat call keeps the looser rule so a wrong key at the
+  // correct path is named as a key error, not a path error.
+  if (!isRouteMiss(second) && (!switchOnlyOnOk || second.ok)) {
+    // The other path answers: stick to it for this process.
+    console.error(`AI endpoint path adjusted: using ${other} ` +
+      `(configured AI_BASE_URL was ${ai.base})`);
+    aiBase = other;
+    return { ...second, triedBothPaths: true };
+  }
+  return { ...first, triedBothPaths: true };
+}
+// Honest, distinct config errors: a wrong key, a wrong path,
+// and a wrong model need different fixes from the owner, so
+// they must not collapse into one "AI HTTP 404".
+function aiHttpHint(r) {
+  if (r.status === 401) return "API key rejected or missing — " +
+    "check AI_API_KEY (leave it unset only if the endpoint " +
+    "needs no key)";
+  if (r.status === 403) return "forbidden — the key lacks " +
+    "permission for this model/endpoint, or extra headers " +
+    "are required (AI_EXTRA_HEADERS)";
+  if (r.status === 404 && isModelNotFound(r)) {
+    return "model not found at this endpoint — check AI_MODEL";
+  }
+  if (r.status === 404 || r.status === 405) return "endpoint " +
+    "path not found — check AI_BASE_URL" +
+    (r.triedBothPaths ? " (tried with and without /v1)" : "");
+  if (r.status === 400 || r.status === 422) return "request " +
+    "or model rejected — check AI_MODEL and parameters";
+  if (r.status === 429) return "rate limited by the endpoint";
+  if (r.status >= 500) return "endpoint server error";
+  return "endpoint rejected the request";
+}
+
 async function askAi(target) {
   // Bounded prompt: last messages, each truncated, target always
   // present and named — a 50-message batch of 8000-char posts
@@ -855,10 +988,9 @@ async function askAi(target) {
     .slice(0, m.id === target.id ? 2000 : 1000);
   let r;
   try {
-    r = await fetchJson(`${ai.base}/chat/completions`, {
+    r = await aiFetch("/chat/completions", {
       method: "POST",
-      headers: { "Content-Type": "application/json",
-        ...(ai.key ? { Authorization: `Bearer ${ai.key}` } : {}) },
+      headers: aiHeaders(true),
       body: JSON.stringify({
         model: ai.model,
         stream: false,
@@ -887,14 +1019,21 @@ async function askAi(target) {
       signal: shutdown.signal });
   } catch (e) {
     if (!e.stopping) aiHealthy = false;
+    if (!e.stopping && e.network &&
+        !/timed out/.test(e.message)) {
+      e.message += " — check AI_BASE_URL host/port and that " +
+        "the endpoint is reachable from this machine " +
+        "(LAN address / firewall)";
+    }
     throw Object.assign(e, { ai: true });
   }
   if (!r.ok) {
     aiHealthy = false;
-    const detail = r.data.error?.message || r.data.error ||
-      r.data.message || (r.nonJson ? "non-JSON response" : "");
+    const detail = aiErrorDetail(r) ||
+      (r.nonJson ? "non-JSON response" : "");
     throw Object.assign(new Error(redact(
-      `AI HTTP ${r.status}${detail ? `: ${detail}` : ""}`)), {
+      `AI HTTP ${r.status}: ${aiHttpHint(r)}` +
+      `${detail ? ` (${detail})` : ""}`)), {
       ai: true, status: r.status, retryAfterMs: retryAfterMs(r.headers),
       // 401/403 (bad key), 404/400/422 (bad model/base): retrying
       // every poll just hammers the gateway; back off long and
@@ -904,7 +1043,7 @@ async function askAi(target) {
       target: r.status === 413 ||
         /context|token.*(limit|exceed|too)|(?:prompt|input|request) too (?:large|long)|payload/i
           .test(detail),
-      config: [400, 401, 403, 404, 422].includes(r.status) &&
+      config: [400, 401, 403, 404, 405, 422].includes(r.status) &&
         !(r.status === 413 ||
           /context|token.*(limit|exceed|too)|(?:prompt|input|request) too (?:large|long)|payload/i
             .test(detail)),
@@ -922,24 +1061,43 @@ async function askAi(target) {
 }
 // Startup probe (fast mode): a wrong key/base should read
 // "stalled" from the start, not "ready" until the owner speaks.
-// /models is near-universal on OpenAI-compatible gateways; a
-// 404/405 means "unknown", never a failure verdict.
+// /models is common but not universal on OpenAI-compatible
+// endpoints; any non-auth failure means "unknown", never a
+// failure verdict, and a route-miss here also settles the /v1
+// fallback before the first chat call.
 async function probeAi() {
   try {
-    const r = await fetchJson(`${ai.base}/models`, {
-      headers: { ...(ai.key
-        ? { Authorization: `Bearer ${ai.key}` } : {}) },
-    }, { timeoutMs: Math.min(ai.timeoutMs, 5000), maxBytes: 262_144,
-      signal: shutdown.signal });
+    const r = await aiFetch("/models", { headers: aiHeaders(false) },
+      { timeoutMs: Math.min(ai.timeoutMs, 5000), maxBytes: 262_144,
+        signal: shutdown.signal }, true);
     if (r.status === 401 || r.status === 403) {
       aiHealthy = false;
       console.error(`AI endpoint rejected the key (HTTP ${r.status}); ` +
         "check AI_API_KEY — presence stalled, pending kept");
-    } else if (r.ok) {
+    } else if (r.ok && !r.nonJson) {
       aiHealthy = true;
+      const ids = Array.isArray(r.data?.data)
+        ? r.data.data.map((m) => m?.id).filter(Boolean) : [];
+      if (ids.length && !ids.includes(ai.model)) {
+        // Warning only: some endpoints serve aliases they do
+        // not list. The chat path is the real verdict.
+        console.error(`warning: AI_MODEL "${ai.model}" is not ` +
+          "in the endpoint's model list; continuing — the " +
+          "first reply is the real test");
+      }
+    } else {
+      // Model list unavailable (404/405/5xx/non-JSON): unknown,
+      // never a failure verdict — many endpoints serve chat
+      // without a usable /models.
+      console.error(`AI model list unavailable (HTTP ${r.status}); ` +
+        "continuing — the chat path will decide");
     }
   } catch (e) {
-    if (!e.stopping) {
+    if (e.tooLarge) {
+      // A huge model list is a healthy endpoint, not a stall.
+      console.error("AI model list too large to probe; " +
+        "continuing — the chat path will decide");
+    } else if (!e.stopping) {
       aiHealthy = false;
       console.error(`AI endpoint unreachable at startup (${redact(e.message)}); ` +
         "presence stalled until it answers");

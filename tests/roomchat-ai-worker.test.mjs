@@ -50,6 +50,9 @@ let aiCalls = [];
 let aiHandler = () => ({ body: { choices: [{ message:
   { content: "jawaban." } }] } });
 let probeStatus = 200;
+let probeBody = null;      // override /models body (string = raw)
+let aiRoutePrefix = null;  // strict route: only "<prefix>/chat/completions"
+let aiPaths = [];          // every AI request path, in order
 const rpcDelays = new Map(); // fn -> [ms,...]
 const server = createServer((req, res) => {
   let raw = ""; req.on("data", (c) => raw += c);
@@ -60,12 +63,24 @@ const server = createServer((req, res) => {
       res.end(typeof out === "string" ? out : JSON.stringify(out));
     };
     if (req.url.endsWith("/models")) {
+      aiPaths.push(req.url);
+      if (aiRoutePrefix !== null &&
+          req.url !== `${aiRoutePrefix}/models`) {
+        return send(404, { error: { message: "Not Found" } });
+      }
+      if (probeBody !== null) return send(probeStatus, probeBody);
       return send(probeStatus, probeStatus === 200
         ? { data: [{ id: "test-model" }] } : { error: "nope" });
     }
     if (req.url.endsWith("/chat/completions")) {
+      aiPaths.push(req.url);
+      if (aiRoutePrefix !== null &&
+          req.url !== `${aiRoutePrefix}/chat/completions`) {
+        return send(404, { error: { message: "Not Found" } });
+      }
       const a = JSON.parse(raw || "{}");
-      aiCalls.push({ auth: req.headers.authorization, ...a });
+      aiCalls.push({ auth: req.headers.authorization,
+        headers: req.headers, path: req.url, ...a });
       const out = aiHandler(a, aiCalls.length) || {};
       if (out.destroy) return req.socket.destroy();
       if (out.delay) await sleep(out.delay);
@@ -496,7 +511,7 @@ ok("SIGTERM: offline heartbeat, clean exit");
   const invite = `musedeck://room?room=x&name=Robot&token=t` +
     `&url=${encodeURIComponent(base)}&anon=a`;
   res = await bad({ ROOM_INVITE: invite,
-    AI_BASE_URL: "http://user:pass@127.0.0.1:20128/v1", AI_MODEL: "m" });
+    AI_BASE_URL: "http://user:pass@127.0.0.1:8080/v1", AI_MODEL: "m" });
   assert.equal(res.code, 2, "credentials in endpoint URL rejected");
   res = await bad({ ROOM_INVITE: invite,
     AI_BASE_URL: `${base}/v1?api_key=supersecret`, AI_MODEL: "m" });
@@ -582,6 +597,180 @@ if (process.platform === "linux") {
   assert.ok(!res.err.includes(`tok-${slug}`), "invite token not logged");
   ok("ROOM_INVITE_FILE: setup-text invite parsed, token not echoed");
 }
+
+// --- 17. generic endpoint shapes: path fallback, no key, headers -----
+{
+  // Base without /v1, endpoint only serves /v1, no API key at all
+  // (plain local endpoint): chat path falls back to /v1, no auth
+  // header is invented.
+  const slug = "gen-nokey";
+  post(slug, "dre", "halo lokal");
+  aiRoutePrefix = "/v1"; aiPaths = [];
+  aiHandler = () => ({ body: { choices: [{ message:
+    { content: "lokal jawab." } }] } });
+  let res = await runOnce(slug,
+    { AI_BASE_URL: base, AI_API_KEY: "" });
+  assert.equal(res.code, 0, res.err);
+  assert.equal(robotPosts(slug).length, 1);
+  assert.deepEqual(aiPaths,
+    ["/chat/completions", "/v1/chat/completions"],
+    "missing /v1 falls back once");
+  assert.equal(aiCalls.at(-1).auth, undefined,
+    "no key configured -> no Authorization header");
+  // Base with /v1, endpoint only serves the root path: strip.
+  const slug2 = "gen-strip";
+  post(slug2, "dre", "halo root");
+  aiRoutePrefix = ""; aiPaths = [];
+  res = await runOnce(slug2,
+    { AI_BASE_URL: `${base}/v1`, AI_API_KEY: "" });
+  assert.equal(res.code, 0, res.err);
+  assert.equal(robotPosts(slug2).length, 1);
+  assert.deepEqual(aiPaths,
+    ["/v1/chat/completions", "/chat/completions"],
+    "extra /v1 falls back once");
+  // Custom prefix: /api base -> /api/v1 endpoint.
+  const slug3 = "gen-prefix";
+  post(slug3, "dre", "halo prefix");
+  aiRoutePrefix = "/api/v1"; aiPaths = [];
+  res = await runOnce(slug3,
+    { AI_BASE_URL: `${base}/api`, AI_API_KEY: "" });
+  assert.equal(res.code, 0, res.err);
+  assert.equal(robotPosts(slug3).length, 1);
+  assert.deepEqual(aiPaths,
+    ["/api/chat/completions", "/api/v1/chat/completions"]);
+  aiRoutePrefix = null;
+  ok("generic paths: /v1 fallback both ways + custom prefix, no-key");
+}
+{
+  // Model-not-found 404 is NOT a path problem: no fallback retry,
+  // error names the model, pending kept.
+  const slug = "gen-model404";
+  const state = join(tmp, "gen-model404.json");
+  post(slug, "dre", "model apa?");
+  aiPaths = [];
+  aiHandler = () => ({ status: 404, body: { error: {
+    message: "model 'test-model' not found", code: "model_not_found" } } });
+  const res = await runOnce(slug, { ROOMCHAT_STATE: state });
+  assert.equal(res.code, 1, res.err);
+  assert.deepEqual(aiPaths, ["/v1/chat/completions"],
+    "model 404 must not trigger path fallback");
+  assert.match(res.err, /model not found/i);
+  assert.match(res.err, /AI_MODEL/);
+  assert.equal(stateOf(state, slug)?.pending?.length, 1);
+  // Route 404 on both paths: error names the base URL, not model.
+  const slug2 = "gen-route404";
+  post(slug2, "dre", "path apa?");
+  aiRoutePrefix = "/elsewhere"; aiPaths = [];
+  const res2 = await runOnce(slug2, { AI_BASE_URL: base });
+  aiRoutePrefix = null;
+  assert.equal(res2.code, 1, res2.err);
+  assert.deepEqual(aiPaths,
+    ["/chat/completions", "/v1/chat/completions"]);
+  assert.match(res2.err, /AI_BASE_URL/);
+  assert.doesNotMatch(res2.err, /model not found/i);
+  // 401 names the key (and the no-key possibility), 403 differs.
+  const slug3 = "gen-401";
+  post(slug3, "dre", "kunci?");
+  aiHandler = () => ({ status: 401, body: { error:
+    { message: "unauthorized" } } });
+  const res3 = await runOnce(slug3, { AI_API_KEY: "" });
+  assert.equal(res3.code, 1, res3.err);
+  assert.match(res3.err, /AI_API_KEY/);
+  const slug4 = "gen-403";
+  post(slug4, "dre", "izin?");
+  aiHandler = () => ({ status: 403, body: { error:
+    { message: "forbidden" } } });
+  const res4 = await runOnce(slug4);
+  assert.equal(res4.code, 1, res4.err);
+  assert.match(res4.err, /403/);
+  assert.match(res4.err, /permission|forbidden/i);
+  ok("honest errors: model 404 vs route 404 vs 401 vs 403 differ");
+}
+{
+  // Extra headers (e.g. x-api-key style auth) are sent, their
+  // values are redacted from logs even when echoed back, and a
+  // malformed/overriding header config is refused up front.
+  const slug = "gen-headers";
+  post(slug, "dre", "header?");
+  aiHandler = () => ({ body: { choices: [{ message:
+    { content: "header ok." } }] } });
+  let res = await runOnce(slug, { AI_API_KEY: "",
+    AI_EXTRA_HEADERS: JSON.stringify(
+      { "X-Api-Key": "hdr-secret-123", "X-Team": "blue" }) });
+  assert.equal(res.code, 0, res.err);
+  assert.equal(aiCalls.at(-1).headers["x-api-key"], "hdr-secret-123");
+  assert.equal(aiCalls.at(-1).headers["x-team"], "blue");
+  assert.equal(aiCalls.at(-1).auth, undefined);
+  const slug2 = "gen-headers-echo";
+  post(slug2, "dre", "echo?");
+  aiHandler = () => ({ status: 400, body: { error:
+    { message: "bad header hdr-secret-123" } } });
+  res = await runOnce(slug2, { AI_API_KEY: "",
+    AI_EXTRA_HEADERS: JSON.stringify({ "X-Api-Key": "hdr-secret-123" }) });
+  assert.equal(res.code, 1, res.err);
+  assert.ok(!res.err.includes("hdr-secret-123"),
+    "extra-header value redacted from logs");
+  const bad = (env) => new Promise((resolve) => {
+    const p = spawn("node", [worker, "--once"],
+      { env: { ...process.env, ...env } });
+    let err = ""; p.stderr.on("data", (c) => err += c);
+    p.on("close", (code) => resolve({ code, err }));
+  });
+  const invite = `musedeck://room?room=x&name=Robot&token=t` +
+    `&url=${encodeURIComponent(base)}&anon=a`;
+  for (const [label, val] of [
+    ["not JSON", "{nope"],
+    ["array", "[]"],
+    ["Authorization override", JSON.stringify(
+      { Authorization: "Bearer hdr-secret-123" })],
+    ["CRLF value", JSON.stringify({ "X-A": "a\r\nInjected: 1" })],
+    ["control value", JSON.stringify({ "X-A": "a\u0000b" })],
+    ["duplicate name casing", JSON.stringify(
+      { "X-Api-Key": "one", "x-api-key": "two" })],
+    ["bad name", JSON.stringify({ "X A": "v" })],
+  ]) {
+    const r = await bad({ ROOM_INVITE: invite,
+      AI_BASE_URL: `${base}/v1`, AI_MODEL: "m",
+      AI_EXTRA_HEADERS: val });
+    assert.equal(r.code, 2, `${label}: ${r.err}`);
+    assert.ok(!r.err.includes("hdr-secret-123"), label);
+  }
+  ok("extra headers: sent, redacted, invalid config refused");
+}
+{
+  // /models probe failures never block replies: 500, non-JSON,
+  // and a list without our model all stay "unknown", not stalled.
+  aiHandler = () => ({ body: { choices: [{ message:
+    { content: "tetap jawab." } }] } });
+  for (const [slug, status, body] of [
+    ["gen-probe500", 500, { error: "boom" }],
+    ["gen-probehtml", 200, "<html>not json</html>"],
+    ["gen-probelist", 200, { data: [{ id: "other-model" }] }],
+  ]) {
+    probeStatus = status; probeBody = body;
+    w = spawnWorker(slug);
+    await until(() => room(slug).notes.includes("ready"),
+      `${slug} ready despite probe`);
+    post(slug, "dre", "probe gagal tapi jawab?");
+    await until(() => robotPosts(slug)[0], `${slug} reply`);
+    await kill(w);
+  }
+  probeStatus = 200; probeBody = null;
+  ok("probe: model-list failure is unknown, replies still work");
+}
+{
+  // Timeout is named as a timeout (not a generic failure).
+  const slug = "gen-timeout";
+  post(slug, "dre", "lambat?");
+  aiHandler = () => ({ delay: 1500, body: { choices: [{ message:
+    { content: "telat" } }] } });
+  const res = await runOnce(slug, { AI_TIMEOUT_MS: "300" });
+  assert.equal(res.code, 1, res.err);
+  assert.match(res.err, /timed out/i);
+  assert.equal(robotPosts(slug).length, 0);
+  ok("timeout: named honestly, nothing posted");
+}
+
 
 for (const p of [...children]) p.kill("SIGKILL");
 server.close();

@@ -29,14 +29,30 @@ data class SavedChat(
     var title: String,
     var url: String,
     /** Kosong = akun terkait sudah hilang. */
-    var accountId: String = ""
+    var accountId: String = "",
+    /** Label bebas (dibersihkan cleanTag), unik per chat
+     *  tanpa peduli huruf besar/kecil. Data lama = kosong. */
+    val tags: MutableList<String> = mutableListOf(),
+    /** Status manual: "", "running", "done", "stuck".
+     *  Hanya pengguna yang mengisi; radar hanya menyarankan. */
+    var status: String = ""
+)
+
+/** Satu catatan keputusan di project; waktu unix detik. */
+data class DecisionNote(
+    val id: String,
+    var text: String,
+    var createdAt: Long = 0L,
+    var updatedAt: Long = 0L
 )
 
 data class Project(
     val id: String,
     var name: String,
     var collapsed: Boolean = false,
-    val chats: MutableList<SavedChat> = mutableListOf()
+    val chats: MutableList<SavedChat> = mutableListOf(),
+    /** Catatan keputusan, tersimpan terlama dulu. */
+    val decisions: MutableList<DecisionNote> = mutableListOf()
 )
 
 const val MAX_FOLDERS = 100
@@ -44,6 +60,13 @@ const val MAX_PROJECTS = 100
 const val MAX_CHATS_PER_PROJECT = 500
 const val MAX_ORG_NAME_CHARS = 80
 const val MAX_CHAT_TITLE_CHARS = 120
+const val MAX_TAGS_PER_CHAT = 12
+const val MAX_TAG_CHARS = 32
+const val MAX_DECISIONS_PER_PROJECT = 200
+const val MAX_DECISION_CHARS = 2000
+/** Status manual yang sah; "" = belum diisi. */
+val CHAT_STATUSES = listOf("running", "done", "stuck")
+const val MAX_DECISION_TS = 4_102_444_800L
 
 /** Nama folder/project bersih, atau null bila kosong. */
 fun cleanOrgName(raw: String): String? {
@@ -56,6 +79,109 @@ fun cleanChatTitle(raw: String): String? {
     val title = raw.filterNot { it.isISOControl() }
         .trim().take(MAX_CHAT_TITLE_CHARS)
     return title.ifEmpty { null }
+}
+
+/** Karakter format tak terlihat (zero-width, bidi override,
+ *  BOM, soft hyphen): dibuang supaya tidak bisa memalsukan
+ *  label duplikat. Sama dengan organize.rs/project-meta.ts. */
+private fun isFormatChar(c: Char): Boolean =
+    c in '\u200B'..'\u200F' || c in '\u202A'..'\u202E' ||
+        c in '\u2060'..'\u2064' || c == '\uFEFF' || c == '\u00AD'
+
+/** Bersihkan satu label bebas, atau null bila kosong/kepanjangan
+ *  (kepanjangan ditolak, bukan dipotong diam-diam sampai dua
+ *  label berbeda menyatu). "#" di depan dibuang; huruf unicode
+ *  selamat, hanya yang tak terlihat dibuang. */
+fun cleanTag(raw: String): String? {
+    val tag = raw.filterNot { it.isISOControl() || isFormatChar(it) }
+        .replace(Regex("\\s+"), " ")
+        .trim().trimStart('#').trim()
+    if (tag.isEmpty()) return null
+    // Hitung code point, bukan unit UTF-16 (emoji = 1).
+    if (tag.codePointCount(0, tag.length) > MAX_TAG_CHARS) return null
+    return tag
+}
+
+fun tagKey(tag: String): String = tag.lowercase()
+
+/** Warna otomatis label: label sama = hue sama, sesudah
+ *  restart juga (hash FNV dari label huruf kecil). */
+fun tagHue(tag: String): Int {
+    var hash = 0x811c9dc5.toInt()
+    // Per code point, sama dengan project-meta.ts.
+    for (point in tagKey(tag).codePoints().toArray()) {
+        hash = hash xor point
+        hash *= 0x01000193
+    }
+    return (hash.toLong() and 0xFFFFFFFFL).rem(360).toInt()
+}
+
+fun cleanDecision(raw: String): String? {
+    val text = raw.filter {
+        it == '\n' || (!it.isISOControl() && !isFormatChar(it))
+    }.trim()
+    if (text.isEmpty()) return null
+    if (text.codePointCount(0, text.length) > MAX_DECISION_CHARS) {
+        return null
+    }
+    return text
+}
+
+fun validChatStatus(status: String): Boolean =
+    status.isEmpty() || status in CHAT_STATUSES
+
+fun normalizeChatStatus(status: String?): String =
+    if (status != null && status in CHAT_STATUSES) status else ""
+
+/** Saran status dari radar akun. Hanya selagi status manual
+ *  kosong (keputusan pengguna tidak diganggu), dan menunggu
+ *  persetujuan tidak menyarankan apa pun. Menerapkan saran
+ *  selalu ketukan pengguna; fungsi ini tidak menulis apa pun. */
+fun radarSuggestion(
+    radar: AgentStatus?,
+    current: String
+): String? {
+    if (current.isNotEmpty()) return null
+    return when (radar) {
+        AgentStatus.WORKING -> "running"
+        AgentStatus.DONE -> "done"
+        AgentStatus.STUCK_SUSPECTED -> "stuck"
+        else -> null
+    }
+}
+
+/** Ringkasan satu baris catatan keputusan untuk kartu. */
+fun decisionSummary(text: String, maxChars: Int = 140): String {
+    val flat = text.replace(Regex("\\s+"), " ").trim()
+    val points = flat.codePoints().toArray()
+    if (points.size <= maxChars) return flat
+    return String(points, 0, maxOf(0, maxChars - 1)).trimEnd() + "…"
+}
+
+/** Semua label yang dipakai: tersering dulu, ejaan pertama
+ *  dipertahankan. Pasangan (label tampil, kunci, jumlah). */
+fun collectTags(
+    projects: List<Project>
+): List<Triple<String, String, Int>> {
+    val byKey = linkedMapOf<String, Triple<String, String, Int>>()
+    for (project in projects) {
+        for (chat in project.chats) {
+            for (raw in chat.tags) {
+                val tag = cleanTag(raw) ?: continue
+                val key = tagKey(tag)
+                val entry = byKey[key]
+                byKey[key] = if (entry == null) {
+                    Triple(tag, key, 1)
+                } else {
+                    Triple(entry.first, key, entry.third + 1)
+                }
+            }
+        }
+    }
+    return byKey.values.sortedWith(
+        compareByDescending<Triple<String, String, Int>> { it.third }
+            .thenBy { it.second }
+    )
 }
 
 /** Satu-satunya aturan link side chat: https di muse.ai. */
@@ -113,6 +239,13 @@ fun sanitizeOrganize(
             ) {
                 null
             } else {
+                // Label/status hiasan di chat, bukan alasan
+                // membuangnya: label kotor dibersihkan/dibuang,
+                // duplikat menyatu, status tak dikenal kosong.
+                val seenTags = mutableSetOf<String>()
+                val tags = chat.tags.mapNotNull { cleanTag(it) }
+                    .filter { seenTags.add(tagKey(it)) }
+                    .take(MAX_TAGS_PER_CHAT)
                 chat.copy(
                     title = title,
                     url = chat.url.trim(),
@@ -120,13 +253,33 @@ fun sanitizeOrganize(
                         chat.accountId
                     } else {
                         ""
-                    }
+                    },
+                    tags = tags.toMutableList(),
+                    status = normalizeChatStatus(chat.status)
                 )
             }
         }.take(MAX_CHATS_PER_PROJECT)
+        val decisions = project.decisions.mapNotNull { note ->
+            val text = cleanDecision(note.text)
+            if (!validOrgId(note.id) || !seen.add(note.id) ||
+                text == null
+            ) {
+                null
+            } else {
+                val created = note.createdAt
+                    .coerceIn(0L, MAX_DECISION_TS)
+                DecisionNote(
+                    note.id, text, created,
+                    note.updatedAt.coerceIn(0L, MAX_DECISION_TS)
+                        .coerceAtLeast(created)
+                )
+            }
+        // Stored oldest first: over the cap, keep the newest
+        // decisions, not the oldest.
+        }.takeLast(MAX_DECISIONS_PER_PROJECT)
         Project(
             project.id, name, project.collapsed,
-            chats.toMutableList()
+            chats.toMutableList(), decisions.toMutableList()
         )
     }.take(MAX_PROJECTS)
     return cleanFolders to cleanProjects
@@ -169,6 +322,15 @@ sealed interface OrgRow {
 
     /** Tombol "+ Side chat baru" + "Tempel link…" per project. */
     data class ProjectActionsRow(val project: Project) : OrgRow
+
+    /** Kepala catatan keputusan + tombol "+ Catatan". */
+    data class DecisionsHeaderRow(val project: Project) : OrgRow
+
+    /** Satu catatan keputusan (ringkas; ketuk = edit). */
+    data class DecisionRow(
+        val project: Project,
+        val note: DecisionNote
+    ) : OrgRow
     data class ChatRow(
         val project: Project,
         val chat: SavedChat
@@ -281,36 +443,74 @@ fun buildAccountRows(
 fun buildProjectRows(
     projects: List<Project>,
     accounts: List<HubAccount>,
-    query: String
+    query: String,
+    tagFilter: String = "",
+    statusFilter: String = "",
+    expandedDecisions: Set<String> = emptySet(),
+    statusText: (String) -> String = { it }
 ): List<OrgRow> {
     val q = query.trim().lowercase()
-    val searching = q.isNotEmpty()
+    val filtering = q.isNotEmpty() || tagFilter.isNotEmpty() ||
+        statusFilter.isNotEmpty()
     val accountName = accounts.associate { it.id to it.name }
     val rows = mutableListOf<OrgRow>()
     for (project in projects) {
-        val projectMatches = searching &&
+        val nameMatches = q.isNotEmpty() &&
             project.name.lowercase().contains(q)
+        val decisionMatches = q.isNotEmpty() &&
+            project.decisions.any {
+                it.text.lowercase().contains(q)
+            }
         val chats = project.chats.filter { chat ->
-            !searching || projectMatches ||
-                chat.title.lowercase().contains(q) ||
-                chat.url.lowercase().contains(q) ||
-                (accountName[chat.accountId]?.lowercase()
-                    ?.contains(q) ?: false)
+            val status = normalizeChatStatus(chat.status)
+            val tags = chat.tags.mapNotNull { cleanTag(it) }
+            (statusFilter.isEmpty() || status == statusFilter) &&
+                (tagFilter.isEmpty() ||
+                    tags.any { tagKey(it) == tagFilter }) &&
+                (q.isEmpty() || nameMatches ||
+                    chat.title.lowercase().contains(q) ||
+                    chat.url.lowercase().contains(q) ||
+                    (accountName[chat.accountId]?.lowercase()
+                        ?.contains(q) ?: false) ||
+                    tags.any { it.lowercase().contains(q) } ||
+                    (status.isNotEmpty() &&
+                        statusText(status).lowercase().contains(q)))
         }
-        if (searching && !projectMatches && chats.isEmpty()) {
+        // A decision-text match keeps the project visible for
+        // a plain search, but must not bypass an active
+        // tag/status chat filter.
+        val decisionKeepsVisible = decisionMatches &&
+            tagFilter.isEmpty() && statusFilter.isEmpty()
+        if (filtering && chats.isEmpty() &&
+            !decisionKeepsVisible
+        ) {
             continue
         }
         rows.add(OrgRow.ProjectRow(project))
-        if (project.collapsed && !searching) continue
+        if (project.collapsed && !filtering) continue
         rows.add(OrgRow.ProjectActionsRow(project))
+        rows.add(OrgRow.DecisionsHeaderRow(project))
+        val notes = project.decisions.asReversed()
+        val shownNotes = when {
+            // Searching: show the notes that actually match,
+            // even when they are older than the newest three.
+            q.isNotEmpty() && decisionMatches -> notes.filter {
+                it.text.lowercase().contains(q)
+            }
+            project.id in expandedDecisions -> notes
+            else -> notes.take(3)
+        }
+        shownNotes.forEach {
+            rows.add(OrgRow.DecisionRow(project, it))
+        }
         chats.forEach {
             rows.add(OrgRow.ChatRow(project, it))
         }
-        if (chats.isEmpty() && !searching) {
+        if (chats.isEmpty() && !filtering) {
             rows.add(OrgRow.EmptyRow(OrgEmptyKind.PROJECT))
         }
     }
-    if (!searching && projects.isEmpty()) {
+    if (!filtering && projects.isEmpty()) {
         rows.add(OrgRow.EmptyRow(OrgEmptyKind.PROJECTS))
     }
     return rows

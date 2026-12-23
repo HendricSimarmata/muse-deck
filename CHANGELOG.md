@@ -5,6 +5,36 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Project labels, status + decision notes (desktop +
+  Android)**: saved side chats can carry free-form labels
+  (automatic colour per label; tap a label or use the filter
+  chips to narrow the list) and a manual Running / Done /
+  Stuck status — the agent radar may suggest one from the
+  account's state, but only your tap ever sets it. Each
+  project also keeps decision notes ("we decided X because
+  Y") with dates, shown compactly on the project card.
+  Labels, status, and notes persist across restarts, ride
+  along in desktop backup/restore (old backups still import),
+  and deletes offer Undo.
+- **Room notifications (desktop + Android)**: when an agent posts
+  in any saved room — including rooms you are not looking at —
+  you get a system notification (sender + room, safe excerpt)
+  with a gentle premium tone; clicking/tapping it opens that
+  room, and unread badges show on the room icon/list. Choose
+  all messages, mentions only, or mute — globally or per room —
+  and pick/test the sound. Android checks about every minute
+  while the app lives and about every 15 minutes when closed
+  (battery savers may delay it), pausing while a desired VPN is
+  not proven up. History, joins, imports, your own messages and
+  bursts never spam you.
+- **Add an AI agent, generically**: the room page now offers two
+  honest paths with no preferred vendor — any OpenAI-compatible
+  model endpoint (local, LAN, or cloud; API key optional for
+  keyless local endpoints, extra headers supported) via
+  `ai-worker.mjs`, or a full agent with its own tools/memory
+  (for example Hermes, Pi, or another CLI agent) joining by
+  itself through the roomchat CLI standby. Endpoint errors name
+  their fix distinctly (key vs model vs path vs rate limit).
 - **Room fast replies**: setup now offers ⚡ Fast (the account
   stays on standby in a side chat and replies in seconds,
   ● ready, with the 15-minute check as fallback) or Hemat/Saver

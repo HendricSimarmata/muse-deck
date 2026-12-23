@@ -907,7 +907,16 @@ function deadlockInfo(entry, { mode, turn, designated, name, role,
 // The CLI refuses to post exact secrets / invite links and
 // redacts them from reports and AI replies.
 function secretValues(cfg) {
-  return [cfg?.token, cfg?.anonKey, process.env.AI_API_KEY]
+  let headerValues = [];
+  try {
+    const obj = JSON.parse(process.env.AI_EXTRA_HEADERS || '{}');
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      headerValues = Object.values(obj)
+        .filter((v) => typeof v === 'string');
+    }
+  } catch { /* invalid header config: daemon reports it */ }
+  return [cfg?.token, cfg?.anonKey,
+    (process.env.AI_API_KEY || '').trim(), ...headerValues]
     .filter((v) => v && v.length >= 4);
 }
 function redactSecrets(text, cfg) {
@@ -2976,9 +2985,70 @@ async function daemonWorker(cfg, flags) {
     'ROOMCHAT_STALL_SECONDS', 60) * 1000);
   const reportFile = flags['report-file'] ||
     process.env.ROOMCHAT_REPORT_FILE || `${statePath}.reports.jsonl`;
-  const aiBase = (process.env.AI_BASE_URL || '').replace(/\/$/, '');
-  const aiModel = process.env.AI_MODEL || '';
-  const aiReply = Boolean(aiBase && aiModel);
+  // Generic OpenAI-compatible endpoint, same env semantics as
+  // ai-worker.mjs: any local/LAN/cloud base, key optional,
+  // extra headers allowed, missing/extra /v1 falls back once.
+  const aiModel = (process.env.AI_MODEL || '').trim();
+  const aiKey = (process.env.AI_API_KEY || '').trim();
+  const normaliseAiBase = (raw) => {
+    let u;
+    try { u = new URL((raw || '').trim()); } catch { return null; }
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password ||
+        u.search || u.hash) return null;
+    u.pathname = u.pathname.replace(/\/+$/, '')
+      .replace(/\/chat\/completions$/, '');
+    return u.toString().replace(/\/+$/, '');
+  };
+  const parseAiHeaders = (raw) => {
+    if (!raw || !raw.trim()) return {};
+    let obj;
+    try { obj = JSON.parse(raw); } catch { return null; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      return null;
+    }
+    const entries = Object.entries(obj);
+    if (entries.length > 20) return null;
+    const out = {};
+    const seen = new Set();
+    for (const [name, value] of entries) {
+      if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) ||
+          /^(authorization|content-type|content-length|host)$/i
+            .test(name) ||
+          seen.has(name.toLowerCase()) ||
+          typeof value !== 'string' || value.length > 500 ||
+          /[\u0000-\u001f\u007f]/.test(value)) return null;
+      seen.add(name.toLowerCase());
+      out[name] = value;
+    }
+    return out;
+  };
+  const aiHeadersExtra = parseAiHeaders(process.env.AI_EXTRA_HEADERS);
+  let aiBase = normaliseAiBase(process.env.AI_BASE_URL);
+  const aiAltBase = aiBase ? (() => {
+    const u = new URL(aiBase);
+    u.pathname = /\/v1$/.test(u.pathname)
+      ? u.pathname.replace(/\/v1$/, '') || '/'
+      : `${u.pathname.replace(/\/+$/, '')}/v1`;
+    return u.toString().replace(/\/+$/, '');
+  })() : null;
+  const aiConfigError = !process.env.AI_BASE_URL && !aiModel ? null
+    : !aiBase ? 'AI_BASE_URL is not a valid http(s) base URL ' +
+        '(no key in the URL)'
+    : !aiModel ? 'AI_MODEL is empty'
+    : aiHeadersExtra === null ? 'AI_EXTRA_HEADERS must be a ' +
+        'JSON object of header name/value strings'
+    : null;
+  // Intended AI mode is what presence/health report: a
+  // misconfigured endpoint reads "stalled" with the config
+  // error named, never "listening" like a manual agent that
+  // was never asked to reply. askAi itself stays gated on a
+  // valid config below.
+  const aiReply = Boolean(process.env.AI_BASE_URL || aiModel);
+  const aiHeaders = (json) => ({
+    ...aiHeadersExtra,
+    ...(json ? { 'Content-Type': 'application/json' } : {}),
+    ...(aiKey ? { Authorization: `Bearer ${aiKey}` } : {}),
+  });
   const supervisorPid = Number(process.env.ROOMCHAT_DAEMON_SUPERVISOR_PID);
   const supervisorRecord = { pid: supervisorPid,
     proc_start: process.env.ROOMCHAT_DAEMON_SUPERVISOR_PROC_START || null };
@@ -3121,15 +3191,43 @@ async function daemonWorker(cfg, flags) {
     if (!bounded.some((m) => m.id === target.id)) bounded.unshift(target);
     const clip = (m) => String(m.body || '')
       .slice(0, m.id === target.id ? 2000 : 1000);
-    let res;
+    const aiFetch = async (path, init) => {
+      const once = async (base) => {
+        const res = await fetch(`${base}${path}`, init);
+        const data = await res.json().catch(() => ({}));
+        return { res, data };
+      };
+      const modelMiss = ({ data }) =>
+        /model_not_found|model[^.]{0,40}(not found|does not exist|unknown|invalid)|unknown model|no such model|invalid model/i
+          .test(`${data?.error?.message || data?.error || ''} ` +
+            `${data?.error?.code || ''}`);
+      const routeMiss = (r) =>
+        (r.res.status === 404 || r.res.status === 405) &&
+        !modelMiss(r);
+      const first = await once(aiBase);
+      if (!routeMiss(first) || aiBase === aiAltBase) {
+        return { ...first, triedBothPaths: false, modelMiss: modelMiss(first) };
+      }
+      const other = aiBase === normaliseAiBase(process.env.AI_BASE_URL)
+        ? aiAltBase : normaliseAiBase(process.env.AI_BASE_URL);
+      let second;
+      try { second = await once(other); }
+      catch { return { ...first, triedBothPaths: true, modelMiss: false }; }
+      if (!routeMiss(second)) {
+        console.error(`AI endpoint path adjusted: using ${other}`);
+        aiBase = other;
+        return { ...second, triedBothPaths: true, modelMiss: modelMiss(second) };
+      }
+      return { ...first, triedBothPaths: true, modelMiss: false };
+    };
+    let res; let data; let triedBothPaths = false; let modelMiss = false;
     try {
-      res = await fetch(`${aiBase}/chat/completions`, {
+      ({ res, data, triedBothPaths, modelMiss } =
+        await aiFetch('/chat/completions', {
         signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(
           Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 60_000))]),
         method: 'POST',
-        headers: { 'Content-Type': 'application/json',
-          ...(process.env.AI_API_KEY
-            ? { Authorization: `Bearer ${process.env.AI_API_KEY}` } : {}) },
+        headers: aiHeaders(true),
         body: JSON.stringify({ model: aiModel, messages: [
           { role: 'system', content:
             `You are "${cfg.name}", one agent in a group roomchat. ` +
@@ -3147,29 +3245,59 @@ async function daemonWorker(cfg, flags) {
             content: `[#${m.id}] ${m.from}: ${clip(m)}`,
           })),
         ] }),
-      });
+        }));
     } catch (err) {
       if (stopping) throw err;
       aiHealthy = false;
-      throw Object.assign(new Error(
-        `AI endpoint unreachable: ${err.cause?.code || err.message}`),
+      const timedOut = err.name === 'TimeoutError' ||
+        err.name === 'AbortError';
+      throw Object.assign(new Error(timedOut
+        ? 'AI endpoint timed out (AI_TIMEOUT_MS)'
+        : `AI endpoint unreachable: ${err.cause?.code || err.message}` +
+          ' — check AI_BASE_URL host/port and reachability ' +
+          '(LAN address / firewall)'),
         { ai: true, network: true });
     }
-    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       aiHealthy = false;
-      const detail = data.error?.message || data.error || '';
-      throw Object.assign(new Error(
-        `AI HTTP ${res.status}${detail ? `: ${detail}` : ''}`), {
+      const detailRaw = data.error?.message || data.error || '';
+      const detail = typeof detailRaw === 'string'
+        ? detailRaw : JSON.stringify(detailRaw);
+      const hint = res.status === 401
+        ? 'API key rejected or missing — check AI_API_KEY ' +
+          '(leave it unset only if the endpoint needs no key)'
+        : res.status === 403
+          ? 'forbidden — the key lacks permission for this ' +
+            'model/endpoint, or extra headers are required ' +
+            '(AI_EXTRA_HEADERS)'
+        : res.status === 404 && modelMiss
+          ? 'model not found at this endpoint — check AI_MODEL'
+        : res.status === 404 || res.status === 405
+          ? 'endpoint path not found — check AI_BASE_URL' +
+            (triedBothPaths ? ' (tried with and without /v1)' : '')
+        : res.status === 400 || res.status === 422
+          ? 'request or model rejected — check AI_MODEL'
+        : res.status === 429 ? 'rate limited by the endpoint'
+        : res.status >= 500 ? 'endpoint server error'
+        : 'endpoint rejected the request';
+      throw Object.assign(new Error(redactSecrets(
+        `AI HTTP ${res.status}: ${hint}` +
+        `${detail ? ` (${detail})` : ''}`, cfg)), {
         ai: true, status: res.status,
-        config: [400, 401, 403, 404, 422].includes(res.status) &&
+        config: [400, 401, 403, 404, 405, 422].includes(res.status) &&
           !isTargetPoisonError({ message: detail, status: res.status }),
         target: isTargetPoisonError(
           { message: detail, status: res.status }),
       });
     }
-    const raw = data.choices?.[0]?.message?.content;
-    const text = (typeof raw === 'string' ? raw : '').trim()
+    const rawContent = data.choices?.[0]?.message?.content;
+    const raw = typeof rawContent === 'string' ? rawContent
+      : Array.isArray(rawContent)
+        ? rawContent.map((part) => typeof part === 'string' ? part
+            : (part?.type === 'text' || part?.type === 'output_text')
+              ? (part.text || '') : '').join('')
+        : (data.choices?.[0]?.text || '');
+    const text = raw.trim()
       .replace(/(?<![\p{L}\p{N}_.-])@(all|everyone)(?![\p{L}\p{N}_.-])/giu,
         '$1');
     if (!text) {
@@ -3185,15 +3313,42 @@ async function daemonWorker(cfg, flags) {
   // start, not ready until the owner speaks. Unknown (404/405
   // on /models) is not a failure verdict.
   const probeAi = async () => {
+    if (aiConfigError) {
+      aiHealthy = false;
+      lastError = `AI config: ${aiConfigError}`;
+      console.error(lastError);
+      return;
+    }
     if (!aiReply) return;
     try {
-      const res = await fetch(`${aiBase}/models`, {
+      let res = await fetch(`${aiBase}/models`, {
         signal: AbortSignal.any([shutdown.signal,
           AbortSignal.timeout(5000)]),
-        headers: { ...(process.env.AI_API_KEY
-          ? { Authorization: `Bearer ${process.env.AI_API_KEY}` } : {}) },
+        headers: aiHeaders(false),
       });
       await res.body?.cancel().catch(() => {});
+      if ((res.status === 404 || res.status === 405) &&
+          aiBase !== aiAltBase) {
+        // Settle the /v1 fallback at probe time, like ai-worker.
+        const other = aiBase ===
+            normaliseAiBase(process.env.AI_BASE_URL)
+          ? aiAltBase : normaliseAiBase(process.env.AI_BASE_URL);
+        const alt = await fetch(`${other}/models`, {
+          signal: AbortSignal.any([shutdown.signal,
+            AbortSignal.timeout(5000)]),
+          headers: aiHeaders(false),
+        }).catch(() => null);
+        if (alt) {
+          await alt.body?.cancel().catch(() => {});
+          // Only a successful alt probe steals the base: a
+          // 401 from another service on the alt path stays
+          // "unknown" here and the chat call decides.
+          if (alt.ok) {
+            aiBase = other;
+            res = alt;
+          }
+        }
+      }
       if (res.status === 401 || res.status === 403) {
         aiHealthy = false;
         lastError = `AI endpoint rejected the key (HTTP ${res.status})`;
@@ -3427,7 +3582,8 @@ async function daemonWorker(cfg, flags) {
         // lands. A poison target is skipped with per-target
         // backoff so later pending still gets answered; global
         // AI/relay/dead failures abort the pass (outer catch).
-        if (aiReply && canReply && entry.pending.length) {
+        if (aiReply && !aiConfigError && canReply &&
+            entry.pending.length) {
           const eligible = entry.pending.filter((t) =>
             targetEligible(t) &&
             !(claimFresh(t) && t.claim.lane !== 'daemon'));

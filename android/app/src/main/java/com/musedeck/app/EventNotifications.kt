@@ -26,9 +26,16 @@ object EventNotifications {
     private const val ID_VPN = 3001
     private const val ID_DOWNLOAD = 3002
     private const val ID_AGENT_BASE = 4000
+    private const val ID_ROOM_SUMMARY = 6100
+    private const val ROOM_GROUP = "musedeck_roomchat"
 
     /** Extra intent: buka akun ini (dari notifikasi radar). */
     const val EXTRA_OPEN_ACCOUNT_ID = "openAccountId"
+
+    /** Extra intent: buka room ini (dari notifikasi pesan room). */
+    const val EXTRA_OPEN_ROOM_SLUG = "openRoomSlug"
+
+    private var previewRingtone: android.media.Ringtone? = null
 
     fun notifyVpnDropped(context: Context, store: Store) {
         if (!store.notifyVpnEvents) return
@@ -336,6 +343,272 @@ object EventNotifications {
             importance = NotificationManager.IMPORTANCE_HIGH,
             contentIntent = intent
         )
+    }
+
+    /**
+     * Pesan room baru (Discord-style): judul pengirim + room,
+     * cuplikan pesan, ketuk membuka room itu. Satu notifikasi
+     * per room yang diperbarui di tempat; [alert] false berarti
+     * pembaruan burst dalam masa cooldown — tampil tanpa bunyi
+     * ulang. Nada: premium (nada bawaan aplikasi), nada HP, atau
+     * senyap; saklar suara global tetap menang. Channel dipisah
+     * per nada karena suara channel tidak bisa diubah sesudah
+     * dibuat.
+     */
+    fun notifyRoomMessages(
+        context: Context,
+        store: Store,
+        slug: String,
+        roomTitle: String,
+        messages: List<RoomNotifyMessage>,
+        unread: Int,
+        totalUnread: Int,
+        alert: Boolean
+    ) {
+        if (messages.isEmpty()) return
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val id = indonesian(store)
+        val tone = if (store.notifySound) {
+            parseRoomNotifyTone(store.roomNotifyToneRaw)
+        } else {
+            RoomNotifyTone.SILENT
+        }
+        val channelId = when (tone) {
+            RoomNotifyTone.PREMIUM -> "room_messages_premium"
+            RoomNotifyTone.DEFAULT -> "room_messages_default"
+            RoomNotifyTone.SILENT -> "room_messages_silent"
+        }
+        val manager = NotificationManagerCompat.from(context)
+        val channel = NotificationChannel(
+            channelId,
+            if (id) "Pesan room" else "Room messages",
+            NotificationManager.IMPORTANCE_DEFAULT
+        )
+        channel.description = if (id) {
+            "Pesan baru dari agent/anggota di room kamu"
+        } else {
+            "New messages from agents/members in your rooms"
+        }
+        when (tone) {
+            RoomNotifyTone.PREMIUM -> {
+                channel.setSound(
+                    roomChimeUri(context),
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(
+                            AudioAttributes.CONTENT_TYPE_SONIFICATION
+                        )
+                        .build()
+                )
+                channel.enableVibration(true)
+                channel.vibrationPattern =
+                    longArrayOf(0, 35, 50, 35)
+            }
+            RoomNotifyTone.DEFAULT -> {
+                channel.setSound(
+                    RingtoneManager.getDefaultUri(
+                        RingtoneManager.TYPE_NOTIFICATION
+                    ),
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(
+                            AudioAttributes.CONTENT_TYPE_SONIFICATION
+                        )
+                        .build()
+                )
+                channel.enableVibration(true)
+                channel.vibrationPattern =
+                    longArrayOf(0, 35, 50, 35)
+            }
+            RoomNotifyTone.SILENT -> {
+                channel.setSound(null, null)
+                channel.enableVibration(false)
+            }
+        }
+        manager.createNotificationChannel(channel)
+        val title = roomNotifyTitle(roomTitle, messages, id)
+        val lines = roomNotifyBodyLines(messages, id)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            // Data unik per room: PendingIntent tidak boleh
+            // tertukar antar-room hanya karena extra berbeda.
+            data = android.net.Uri.parse(
+                "musedeck://room-open/" +
+                    android.net.Uri.encode(slug)
+            )
+            putExtra(EXTRA_OPEN_ROOM_SLUG, slug)
+        }
+        val notificationId = roomNotificationId(slug)
+        val pending = PendingIntent.getActivity(
+            context, notificationId, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+        val style = NotificationCompat.InboxStyle()
+            .setBigContentTitle(title)
+            .setSummaryText(
+                roomNotifySafeText(roomTitle).ifBlank { "Room" }
+            )
+        for (line in lines) style.addLine(line)
+        val notification =
+            NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.sym_action_chat)
+                .setContentTitle(title)
+                .setContentText(lines.lastOrNull().orEmpty())
+                .setStyle(style)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setGroup(ROOM_GROUP)
+                .setNumber(unread.coerceAtLeast(0))
+                .setOnlyAlertOnce(!alert)
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .build()
+        try {
+            manager.notify(notificationId, notification)
+        } catch (e: SecurityException) {
+            // Izin dicabut di tengah jalan: diam saja.
+            return
+        }
+        updateRoomGroupSummary(context, store, totalUnread)
+    }
+
+    /**
+     * Ringkasan grup notifikasi room: total belum dibaca di
+     * semua room. Senyap selalu (bunyi hanya dari notifikasi
+     * roomnya sendiri); hilang saat tidak ada yang belum dibaca.
+     */
+    fun updateRoomGroupSummary(
+        context: Context,
+        store: Store,
+        totalUnread: Int
+    ) {
+        val manager = NotificationManagerCompat.from(context)
+        if (totalUnread <= 0) {
+            try {
+                manager.cancel(ID_ROOM_SUMMARY)
+            } catch (_: Exception) {
+            }
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val id = indonesian(store)
+        val channelId = "room_messages_summary"
+        val channel = NotificationChannel(
+            channelId,
+            if (id) "Pesan room" else "Room messages",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        channel.setSound(null, null)
+        channel.enableVibration(false)
+        manager.createNotificationChannel(channel)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            context, ID_ROOM_SUMMARY, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+        val text = if (id) {
+            "$totalUnread pesan room belum dibaca"
+        } else {
+            "$totalUnread unread room messages"
+        }
+        val notification =
+            NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.sym_action_chat)
+                .setContentTitle(
+                    if (id) "Pesan room" else "Room messages"
+                )
+                .setContentText(text)
+                .setGroup(ROOM_GROUP)
+                .setGroupSummary(true)
+                .setNumber(totalUnread)
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .build()
+        try {
+            manager.notify(ID_ROOM_SUMMARY, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    /** Cabut notifikasi room ini (sudah dibaca/dihapus/dikeluar). */
+    fun cancelRoomNotification(context: Context, slug: String) {
+        try {
+            NotificationManagerCompat.from(context)
+                .cancel(roomNotificationId(slug))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun roomChimeUri(context: Context): android.net.Uri =
+        android.net.Uri.parse(
+            "android.resource://${context.packageName}/" +
+                R.raw.room_chime
+        )
+
+    /**
+     * Putar contoh nada room sekali (tombol Dengar nada).
+     * Mengembalikan false bila nada senyap/tidak bisa diputar,
+     * supaya UI bisa jujur, bukan diam seolah berhasil.
+     */
+    fun previewRoomTone(
+        context: Context,
+        tone: RoomNotifyTone
+    ): Boolean {
+        val uri = when (tone) {
+            RoomNotifyTone.PREMIUM -> roomChimeUri(context)
+            RoomNotifyTone.DEFAULT -> RingtoneManager.getDefaultUri(
+                RingtoneManager.TYPE_NOTIFICATION
+            )
+            RoomNotifyTone.SILENT -> return false
+        } ?: return false
+        // Do Not Disturb would swallow the preview; reporting
+        // success then would be a lie the user can hear.
+        val manager = context.getSystemService(
+            NotificationManager::class.java
+        )
+        if (manager != null &&
+            manager.currentInterruptionFilter !=
+            NotificationManager.INTERRUPTION_FILTER_ALL &&
+            manager.currentInterruptionFilter !=
+            NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+        ) {
+            return false
+        }
+        return try {
+            previewRingtone?.stop()
+            val ringtone = RingtoneManager.getRingtone(context, uri)
+                ?: return false
+            ringtone.audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(
+                    AudioAttributes.CONTENT_TYPE_SONIFICATION
+                )
+                .build()
+            previewRingtone = ringtone
+            ringtone.play()
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun indonesian(store: Store): Boolean =

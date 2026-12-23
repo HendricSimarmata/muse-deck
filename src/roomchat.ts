@@ -321,6 +321,7 @@ export function safeDownloadName(name: string): string {
 interface RoomMessage {
   id: number; from: string; body: string; created_at?: string;
   reply_to?: number | null;
+  reply_to_from?: string | null;
   media?: RoomMedia | null;
 }
 
@@ -1133,6 +1134,586 @@ function rand(n = 24) {
   return [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// ---- room notifications: pure decision logic ---------------------
+// Discord-like rules, exported for tests/room-notify.test.mjs:
+// - First sight of a room is a silent baseline (history, join and
+//   import never notify); only messages after the baseline can.
+// - Own messages never notify. Stale messages (app was closed) add
+//   unread but no system notification. Viewing the room clears it.
+// - A per-room mode can only tighten the global mode, never loosen
+//   it, so "mentions only" globally cannot be undone by one room.
+// - Bursts coalesce per room and flushes are globally cooled down.
+// Kept in this module (like the other pure room helpers) so the
+// existing test harnesses transpile one file with no new imports.
+
+export type RoomNotifyMode = "all" | "mentions" | "mute";
+export type ChimeId = "chime" | "bell" | "soft";
+
+export interface RoomNotifyPrefs {
+  globalMode: RoomNotifyMode;
+  perRoom: Record<string, RoomNotifyMode>;
+  chime: ChimeId;
+}
+
+export interface RoomNotifyState {
+  /** Highest message id already accounted for (dedupe cursor). */
+  cursor: number;
+  /** True once history up to the cursor was seen silently. */
+  baselined: boolean;
+  unread: number;
+}
+
+export interface RoomNotifyStore {
+  prefs: RoomNotifyPrefs;
+  rooms: Record<string, RoomNotifyState>;
+}
+
+/** localStorage key for prefs + per-room cursor/unread state. */
+export const ROOM_NOTIFY_LS_KEY = "muse-deck.roomNotify.v1";
+
+const MODES: RoomNotifyMode[] = ["all", "mentions", "mute"];
+const CHIMES: ChimeId[] = ["chime", "bell", "soft"];
+const MAX_ROOMS = 200;
+const MAX_UNREAD = 999;
+/** Older than this at detection = arrived while the app was away. */
+export const STALE_MS = 10 * 60 * 1000;
+export const BURST_QUIET_MS = 2000;
+export const BURST_MAX_WAIT_MS = 9000;
+export const NOTIFY_COOLDOWN_MS = 3500;
+
+const isMode = (v: unknown): v is RoomNotifyMode =>
+  typeof v === "string" && (MODES as string[]).includes(v);
+const isChime = (v: unknown): v is ChimeId =>
+  typeof v === "string" && (CHIMES as string[]).includes(v);
+const saneKey = (k: unknown): k is string =>
+  typeof k === "string" && k.length > 0 && k.length <= 300;
+
+export function normalizeRoomNotifyPrefs(raw: unknown): RoomNotifyPrefs {
+  const prefs: RoomNotifyPrefs = { globalMode: "all", perRoom: {}, chime: "chime" };
+  if (!raw || typeof raw !== "object") return prefs;
+  const r = raw as Record<string, unknown>;
+  if (isMode(r.globalMode)) prefs.globalMode = r.globalMode;
+  if (isChime(r.chime)) prefs.chime = r.chime;
+  if (r.perRoom && typeof r.perRoom === "object") {
+    for (const [key, value] of Object.entries(r.perRoom as Record<string, unknown>)) {
+      if (Object.keys(prefs.perRoom).length >= MAX_ROOMS) break;
+      if (saneKey(key) && isMode(value)) prefs.perRoom[key] = value;
+    }
+  }
+  return prefs;
+}
+
+export function normalizeRoomNotifyStore(raw: unknown): RoomNotifyStore {
+  const store: RoomNotifyStore = {
+    prefs: normalizeRoomNotifyPrefs(null), rooms: {},
+  };
+  if (!raw || typeof raw !== "object") return store;
+  const r = raw as Record<string, unknown>;
+  store.prefs = normalizeRoomNotifyPrefs(r.prefs);
+  if (r.rooms && typeof r.rooms === "object") {
+    for (const [key, value] of Object.entries(r.rooms as Record<string, unknown>)) {
+      if (Object.keys(store.rooms).length >= MAX_ROOMS) break;
+      if (!saneKey(key) || !value || typeof value !== "object") continue;
+      const s = value as Record<string, unknown>;
+      const cursor = Number(s.cursor);
+      const unread = Number(s.unread);
+      store.rooms[key] = {
+        cursor: Number.isFinite(cursor) && cursor > 0 ? Math.floor(cursor) : 0,
+        baselined: s.baselined === true,
+        unread: Number.isFinite(unread) && unread > 0
+          ? Math.min(MAX_UNREAD, Math.floor(unread)) : 0,
+      };
+    }
+  }
+  return store;
+}
+
+/** Stricter of global and per-room wins (mute > mentions > all). */
+export function effectiveRoomNotifyMode(
+  prefs: RoomNotifyPrefs, roomKey: string,
+): RoomNotifyMode {
+  const rank = (m: RoomNotifyMode) => MODES.indexOf(m);
+  const perRoom = prefs.perRoom[roomKey];
+  if (!perRoom) return prefs.globalMode;
+  return rank(perRoom) > rank(prefs.globalMode) ? perRoom : prefs.globalMode;
+}
+
+/** Self-rename changes the entry key; cursor/unread/mute follow. */
+export function migrateRoomNotifyKey(
+  store: RoomNotifyStore, oldKey: string, newKey: string,
+): void {
+  if (oldKey === newKey) return;
+  if (store.rooms[oldKey]) {
+    store.rooms[newKey] = store.rooms[oldKey];
+    delete store.rooms[oldKey];
+  }
+  if (store.prefs.perRoom[oldKey]) {
+    store.prefs.perRoom[newKey] = store.prefs.perRoom[oldKey];
+    delete store.prefs.perRoom[oldKey];
+  }
+}
+
+/** Baseline a just-created (cursor 0) or just-joined room
+ *  (cursor = join's last_message_id) so its first new message
+ *  can notify and its history never does. Existing baselined
+ *  state wins: re-joining must not reset dedupe/unread. Returns
+ *  true when state changed. An unknown/invalid join cursor is
+ *  not seeded; the first poll then baselines silently instead. */
+export function seedRoomNotifyBaseline(
+  store: RoomNotifyStore, key: string, cursor: unknown,
+): boolean {
+  if (!saneKey(key)) return false;
+  const existing = store.rooms[key];
+  if (existing?.baselined) return false;
+  const n = Number(cursor);
+  if (!Number.isFinite(n) || n < 0) return false;
+  store.rooms[key] = {
+    cursor: Math.floor(n),
+    baselined: true,
+    unread: 0,
+  };
+  return true;
+}
+
+/** Left/deleted rooms must not keep notifying from beyond the grave. */
+export function pruneRoomNotifyStore(
+  store: RoomNotifyStore, validKeys: Iterable<string>,
+): void {
+  const valid = new Set(validKeys);
+  for (const key of Object.keys(store.rooms)) {
+    if (!valid.has(key)) delete store.rooms[key];
+  }
+  for (const key of Object.keys(store.prefs.perRoom)) {
+    if (!valid.has(key)) delete store.prefs.perRoom[key];
+  }
+}
+
+export function totalUnread(rooms: Record<string, RoomNotifyState>): number {
+  return Object.values(rooms).reduce((n, s) => n + (s?.unread || 0), 0);
+}
+
+export function badgeLabel(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "";
+  return n > 99 ? "99+" : String(Math.floor(n));
+}
+
+/** @me / @all / @everyone / @here, with real boundaries: an e-mail
+ *  (a@Dre.com) and a longer member name (@Dre-2) are not mentions. */
+export function mentionsMe(body: unknown, myName: string): boolean {
+  if (typeof body !== "string" || !myName) return false;
+  const targets = [myName.toLowerCase(), "all", "everyone", "here"];
+  const nameChar = /[A-Za-z0-9_-]/;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] !== "@") continue;
+    // A mention starts a word: preceding char may not be part of one
+    // (that is what makes a@Dre.com an address, not a mention).
+    if (i > 0 && /[A-Za-z0-9_@.]/.test(body[i - 1])) continue;
+    const rest = body.slice(i + 1).toLowerCase();
+    for (const target of targets) {
+      if (!rest.startsWith(target)) continue;
+      const after = rest[target.length];
+      // "@Dre." ends a sentence; "@Dre-2"/"@Drex" is another member.
+      if (after === undefined || !nameChar.test(after)) return true;
+    }
+  }
+  return false;
+}
+
+/** One-line, length-capped excerpt that cannot leak an invite link,
+ *  URL or token into the OS notification shade. */
+export function safeNotificationSnippet(
+  body: unknown, mediaName?: unknown,
+): string {
+  let text = typeof body === "string" ? body : "";
+  text = text
+    .replace(/musedeck:\/\/\S+/gi, "…")
+    .replace(/https?:\/\/\S+/gi, "…")
+    .replace(/\b(?:sb_(?:publishable|secret)_|eyJ)[A-Za-z0-9._-]{8,}/g, "…")
+    .replace(/\b(token|key|password|secret)\s*[:=]\s*\S+/gi, "$1=…")
+    // Long opaque blobs (hex/base64-ish) are credentials until proven
+    // otherwise; ordinary words never look like this.
+    .replace(/\b[A-Za-z0-9_-]{28,}\b/g, "…")
+    // Control + bidi-override characters can disguise the sender line.
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text && typeof mediaName === "string" && mediaName.trim()) {
+    // A file name is sender-controlled text too: run it through
+    // the same redaction, or "musedeck://…token=…" as a name
+    // would leak straight into the OS shade.
+    const name = safeNotificationSnippet(mediaName).slice(0, 80);
+    if (name) text = `📎 ${name}`;
+  }
+  return text.length > 120 ? `${text.slice(0, 119).trimEnd()}…` : text;
+}
+
+export interface NotifyMessage {
+  id: number;
+  from: string;
+  body: string;
+  createdAt?: string | null;
+  mediaName?: string | null;
+  /** Sender of the quoted message, when this is a quote-reply. */
+  replyToFrom?: string | null;
+}
+
+export interface NotifiedMessage extends NotifyMessage {
+  mentioned: boolean;
+  snippet: string;
+}
+
+export interface IngestContext {
+  myName: string;
+  mode: RoomNotifyMode;
+  /** The room is open on screen and the window has focus. */
+  viewing: boolean;
+  now: number;
+  /** This batch reached the head (short page), ending a baseline. */
+  caughtUp: boolean;
+  /** Import-in-progress style suppression: silent, no unread. */
+  suppress?: boolean;
+}
+
+export interface IngestResult {
+  state: RoomNotifyState;
+  notify: NotifiedMessage[];
+}
+
+export function ingestRoomMessages(
+  prev: RoomNotifyState | undefined,
+  messages: Array<NotifyMessage | null | undefined>,
+  ctx: IngestContext,
+): IngestResult {
+  const state: RoomNotifyState = prev
+    ? { ...prev } : { cursor: 0, baselined: false, unread: 0 };
+  const notify: NotifiedMessage[] = [];
+  // Sort + dedupe by id: pages can repeat or arrive out of order,
+  // and the cursor is the one source of "already accounted for".
+  const sorted = (messages || [])
+    .filter((m): m is NotifyMessage =>
+      !!m && Number.isFinite(Number(m.id)) && Number(m.id) > 0)
+    .map((m) => ({ ...m, id: Math.floor(Number(m.id)) }))
+    .sort((a, b) => a.id - b.id);
+  const seen = new Set<number>();
+  for (const m of sorted) {
+    if (m.id <= state.cursor || seen.has(m.id)) continue;
+    seen.add(m.id);
+    state.cursor = Math.max(state.cursor, m.id);
+    if (!state.baselined) continue; // history: silent by design
+    const from = typeof m.from === "string" ? m.from : "";
+    if (from === ctx.myName) continue; // never notify my own words
+    if (ctx.viewing || ctx.suppress) continue;
+    // A quote-reply to my message is a mention even without an
+    // @tag (Discord parity, and the Android engine already does
+    // this). Exact name match: member names are case-sensitive
+    // on the server, so "dre" replying to "Dre" is someone else.
+    const mentioned = mentionsMe(m.body, ctx.myName) ||
+      (typeof m.replyToFrom === "string" && m.replyToFrom !== "" &&
+        m.replyToFrom === ctx.myName);
+    // Badge follows the same filter as the notification: a muted or
+    // mentions-only room must not nag through the badge instead.
+    if (ctx.mode === "mute") continue;
+    if (ctx.mode === "mentions" && !mentioned) continue;
+    state.unread = Math.min(MAX_UNREAD, state.unread + 1);
+    const created = m.createdAt ? Date.parse(m.createdAt) : NaN;
+    const stale = Number.isFinite(created) && ctx.now - created > STALE_MS;
+    if (stale) continue; // unread yes, system notification no
+    notify.push({
+      ...m, from, mentioned,
+      snippet: safeNotificationSnippet(m.body, m.mediaName),
+    });
+  }
+  if (!state.baselined && ctx.caughtUp) state.baselined = true;
+  if (ctx.viewing) state.unread = 0;
+  return { state, notify };
+}
+
+export interface PendingItem {
+  from: string;
+  snippet: string;
+  mentioned: boolean;
+}
+
+export interface PendingNotification {
+  roomKey: string;
+  roomTitle: string;
+  count: number;
+  items: PendingItem[];
+}
+
+interface PendingRoom extends PendingNotification {
+  firstAt: number;
+  lastAt: number;
+}
+
+/** Coalesces bursts per room (quiet window + max wait) and spaces
+ *  flushes globally, so ten agent messages become one notification
+ *  and three busy rooms cannot stack three shades at once. Rooms
+ *  with a mention flush first. */
+export class NotificationCoalescer {
+  private rooms = new Map<string, PendingRoom>();
+  private lastFlushAt = -Infinity;
+
+  push(roomKey: string, roomTitle: string, items: PendingItem[], now: number): void {
+    if (!items.length) return;
+    const existing = this.rooms.get(roomKey);
+    if (existing) {
+      existing.roomTitle = roomTitle || existing.roomTitle;
+      existing.count += items.length;
+      existing.items.push(...items);
+      // Keep the tail: the format shows the latest sender/snippet.
+      if (existing.items.length > 20) {
+        existing.items.splice(0, existing.items.length - 20);
+      }
+      existing.lastAt = now;
+    } else {
+      this.rooms.set(roomKey, {
+        roomKey, roomTitle, count: items.length,
+        items: items.slice(-20), firstAt: now, lastAt: now,
+      });
+    }
+  }
+
+  /** Milliseconds until collect() may return something, or null. */
+  nextDueIn(now: number): number | null {
+    if (!this.rooms.size) return null;
+    let due = Infinity;
+    for (const room of this.rooms.values()) {
+      due = Math.min(due,
+        Math.min(room.lastAt + BURST_QUIET_MS, room.firstAt + BURST_MAX_WAIT_MS));
+    }
+    due = Math.max(due, this.lastFlushAt + NOTIFY_COOLDOWN_MS);
+    return Math.max(0, due - now);
+  }
+
+  collect(now: number): PendingNotification[] {
+    if (now - this.lastFlushAt < NOTIFY_COOLDOWN_MS) return [];
+    const due = [...this.rooms.values()].filter((room) =>
+      now - room.lastAt >= BURST_QUIET_MS ||
+      now - room.firstAt >= BURST_MAX_WAIT_MS);
+    if (!due.length) return [];
+    due.sort((a, b) => {
+      const mention = (r: PendingRoom) => (r.items.some((i) => i.mentioned) ? 0 : 1);
+      return mention(a) - mention(b) || a.firstAt - b.firstAt;
+    });
+    const room = due[0];
+    this.rooms.delete(room.roomKey);
+    this.lastFlushAt = now;
+    return [{
+      roomKey: room.roomKey, roomTitle: room.roomTitle,
+      count: room.count, items: room.items,
+    }];
+  }
+
+  /** Drop a room's pending burst (room left, or opened meanwhile). */
+  drop(roomKey: string): void {
+    this.rooms.delete(roomKey);
+  }
+}
+
+const cap = (s: string, n: number) =>
+  (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
+
+/** Sender/room names reach the OS shade too: one line, no control
+ *  or bidi-override characters that could disguise the title. */
+const cleanName = (s: string) => (s || "")
+  .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ")
+  .replace(/\s+/g, " ").trim();
+
+/** Title = sender + room (single) or count + room (burst); body is
+ *  the safe snippet. Caps match the Rust send_notification limits. */
+export function formatRoomNotification(
+  pending: PendingNotification,
+  labels: { manyTitle: string; attachment: string },
+): { title: string; body: string } {
+  const last = pending.items[pending.items.length - 1];
+  const snippet = last?.snippet || labels.attachment;
+  const from = cleanName(last?.from || "") || "?";
+  const room = cleanName(pending.roomTitle);
+  if (pending.count <= 1) {
+    return {
+      title: cap(`${from} · ${room}`, 80),
+      body: cap(snippet, 200),
+    };
+  }
+  return {
+    title: cap(labels.manyTitle
+      .replace("{count}", String(pending.count))
+      .replace("{room}", room), 80),
+    body: cap(`${from}: ${snippet}`, 200),
+  };
+}
+
+// ---------------------------------------------------------- chimes
+// Premium = soft attack, harmonic partials, long exponential decay
+// and a whisper of feedback-delay space — never a square beep. The
+// specs are data so tests can pin the character without audio.
+
+export interface ChimeNote {
+  freq: number;
+  /** Seconds after the phrase starts. */
+  at: number;
+  dur: number;
+  gain: number;
+  /** Harmonic multipliers above the fundamental (1 = fundamental). */
+  partials: number[];
+}
+
+export const CHIME_SPECS: Record<ChimeId, { notes: ChimeNote[] }> = {
+  // Bright two-note marimba-ish chime (E6 -> B6 sparkle).
+  chime: { notes: [
+    { freq: 1318.5, at: 0, dur: 0.9, gain: 0.16, partials: [1, 2, 3.01] },
+    { freq: 1975.5, at: 0.14, dur: 1.1, gain: 0.11, partials: [1, 2, 2.99] },
+  ] },
+  // Single struck bell with inharmonic partials, slower ring.
+  bell: { notes: [
+    { freq: 1046.5, at: 0, dur: 1.8, gain: 0.15, partials: [1, 2.02, 2.74, 3.76] },
+    { freq: 1568, at: 0.22, dur: 1.4, gain: 0.07, partials: [1, 2.02, 2.74] },
+  ] },
+  // Low, warm two-note for quiet rooms (E5 -> B5).
+  soft: { notes: [
+    { freq: 659.3, at: 0, dur: 1.0, gain: 0.14, partials: [1, 2] },
+    { freq: 987.8, at: 0.18, dur: 1.2, gain: 0.1, partials: [1, 2, 3] },
+  ] },
+};
+
+interface AudioLike {
+  currentTime: number;
+  state?: string;
+  destination: unknown;
+  resume?: () => Promise<void>;
+  createOscillator: () => {
+    type: string;
+    frequency: { value: number };
+    connect: (n: unknown) => unknown;
+    start: (t: number) => void;
+    stop: (t: number) => void;
+  };
+  createGain: () => {
+    gain: {
+      value: number;
+      setValueAtTime: (v: number, t: number) => void;
+      linearRampToValueAtTime: (v: number, t: number) => void;
+      exponentialRampToValueAtTime: (v: number, t: number) => void;
+    };
+    connect: (n: unknown) => unknown;
+  };
+  createBiquadFilter?: () => {
+    type: string;
+    frequency: { value: number };
+    Q: { value: number };
+    connect: (n: unknown) => unknown;
+  };
+  createDelay?: () => {
+    delayTime: { value: number };
+    connect: (n: unknown) => unknown;
+  };
+}
+
+/** The user's chosen chime, read from the shared notify store so
+ *  the shell's notification-sound listener and the room page's
+ *  test button always agree. */
+export function chimeChoiceFromStorage(): ChimeId {
+  try {
+    const raw = JSON.parse(
+      localStorage.getItem(ROOM_NOTIFY_LS_KEY) || "{}") as
+      { prefs?: { chime?: unknown } };
+    return isChime(raw.prefs?.chime) ? raw.prefs.chime : "chime";
+  } catch {
+    return "chime";
+  }
+}
+
+let sharedCtx: AudioLike | null = null;
+
+/** Play a chime. Returns false (never throws) when audio is
+ *  unavailable — sound is decoration, not a failure mode. */
+export function playChime(id: string, ctx?: AudioLike | null): boolean {
+  try {
+    let audio = ctx;
+    if (audio === undefined) {
+      if (!sharedCtx) {
+        const Ctor = (globalThis as { AudioContext?: new () => AudioLike })
+          .AudioContext;
+        if (!Ctor) return false;
+        sharedCtx = new Ctor();
+      }
+      audio = sharedCtx;
+    }
+    if (!audio) return false;
+    if (audio.state === "suspended") {
+      // Scheduling into a suspended context queues the chime
+      // until the next user gesture — a stale ding minutes
+      // later, detached from its notification. Resume first and
+      // only play if it actually starts promptly.
+      const target = audio;
+      const resumed = target.resume?.();
+      if (!resumed) return false;
+      const askedAt = Date.now();
+      void resumed.then(() => {
+        if (target.state === "running" &&
+            Date.now() - askedAt < 2000) {
+          playChime(id, target);
+        }
+      }).catch(() => {});
+      return true;
+    }
+    if (audio.state === "closed") return false;
+    const spec = CHIME_SPECS[isChime(id) ? id : "chime"];
+    const t0 = audio.currentTime + 0.01;
+
+    const master = audio.createGain();
+    master.gain.value = 0.9;
+    // Gentle lowpass keeps partials silky instead of glassy.
+    let head: unknown = master;
+    if (audio.createBiquadFilter) {
+      const filter = audio.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.value = 5200;
+      filter.Q.value = 0.4;
+      master.connect(filter);
+      head = filter;
+    }
+    (head as { connect: (n: unknown) => unknown }).connect(audio.destination);
+    // A short feedback delay reads as room space, not echo.
+    if (audio.createDelay) {
+      const delay = audio.createDelay();
+      delay.delayTime.value = 0.16;
+      const feedback = audio.createGain();
+      feedback.gain.value = 0.18;
+      const wet = audio.createGain();
+      wet.gain.value = 0.12;
+      master.connect(delay);
+      delay.connect(feedback);
+      feedback.connect(delay);
+      delay.connect(wet);
+      wet.connect(audio.destination);
+    }
+
+    for (const note of spec.notes) {
+      note.partials.forEach((partial, index) => {
+        const osc = audio.createOscillator();
+        osc.type = "sine";
+        osc.frequency.value = note.freq * partial;
+        const gain = audio.createGain();
+        const start = t0 + note.at;
+        const peak = note.gain / (index + 1) ** 1.6;
+        // Soft attack (no click), exponential ring-out.
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(peak, start + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + note.dur);
+        osc.connect(gain);
+        gain.connect(master);
+        osc.start(start);
+        osc.stop(start + note.dur + 0.05);
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function initRoomchat(getAccounts: () => Array<{ id: string; name: string; sleeping: boolean; active?: boolean }>, toast: (m: string) => void) {
   const store = loadStore();
   let members: MemberInfo[] = [];
@@ -1201,6 +1782,197 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const cfg = bridgeCfg(entry);
     return getAccounts().filter((a) => cfg.accountIds.includes(a.id));
   };
+  // ---- room notifications ------------------------------------------
+  // Every saved room is background-polled (not just the open one) so
+  // an agent posting anywhere can notify, Discord-style. Decision
+  // logic (baseline/mute/mention/dedupe/burst) is pure in
+  // the pure helpers above; here we own persistence, polling and UI.
+  // Cursors/unread/prefs persist locally so a restart neither
+  // re-notifies history nor loses the badge.
+  const LS_NOTIFY = ROOM_NOTIFY_LS_KEY;
+  const loadNotifyStore = (): RoomNotifyStore => {
+    try {
+      return normalizeRoomNotifyStore(
+        JSON.parse(localStorage.getItem(LS_NOTIFY) || "{}"));
+    } catch { return normalizeRoomNotifyStore(null); }
+  };
+  const notifyStore = loadNotifyStore();
+  const persistNotify = () => {
+    try { localStorage.setItem(LS_NOTIFY, JSON.stringify(notifyStore)); }
+    catch { /* storage full/blocked: state stays in memory */ }
+  };
+  const coalescer = new NotificationCoalescer();
+  let notifyFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  // While an import posts into a room, its echo must stay silent
+  // even if another member name ends up on the rows.
+  let suppressNotifyKey = "";
+  let suppressNotifyUntil = 0;
+
+  /** Notification title room name: the human title only — the room
+   *  slug is a secret and must never reach the OS shade. */
+  const notifyRoomTitle = (entry: RoomEntry) =>
+    entry.title.trim() || t("roomPanel");
+
+  function renderRoomBadge() {
+    const badge = document.getElementById("room-badge");
+    if (!badge) return;
+    const unread = totalUnread(notifyStore.rooms);
+    const label = badgeLabel(unread);
+    badge.textContent = label || "0";
+    badge.classList.toggle("hidden", !label);
+    // The badge itself is aria-hidden decoration; the rail button
+    // carries the unread count for screen readers and tooltips.
+    const rail = document.getElementById("rail-room");
+    if (rail) {
+      const text = unread > 0
+        ? `${t("roomPanel")} · ${t("roomNotifyUnread", { count: unread })}`
+        : t("roomPanel");
+      rail.setAttribute("aria-label", text);
+      rail.title = text;
+    }
+  }
+
+  function flushNotifications() {
+    notifyFlushTimer = undefined;
+    for (const pending of coalescer.collect(Date.now())) {
+      // Re-check at flush time: the user may have opened the room
+      // or tightened its mode during the burst quiet window, and a
+      // notification for what they are already looking at (or just
+      // muted) is exactly the spam this feature must not produce.
+      const entry = store.rooms.find((e) => entryKey(e) === pending.roomKey);
+      if (!entry || viewingRoom(entry)) continue;
+      const mode = effectiveRoomNotifyMode(notifyStore.prefs, pending.roomKey);
+      if (mode === "mute") continue;
+      if (mode === "mentions") {
+        pending.items = pending.items.filter((i) => i.mentioned);
+        pending.count = pending.items.length;
+        if (!pending.count) continue;
+      }
+      const { title, body } = formatRoomNotification(pending, {
+        manyTitle: t("roomNotifyManyTitle"),
+        attachment: t("roomNotifyAttachment"),
+      });
+      // Rust still applies the global notifications/sound switches;
+      // roomKey lets a click reopen exactly this room.
+      void invoke("send_notification",
+        { title, body, roomKey: pending.roomKey }).catch(() => {});
+    }
+    scheduleNotifyFlush();
+  }
+  function scheduleNotifyFlush() {
+    if (notifyFlushTimer !== undefined) return;
+    const due = coalescer.nextDueIn(Date.now());
+    if (due === null) return;
+    notifyFlushTimer = setTimeout(flushNotifications, due + 25);
+  }
+
+  const viewingRoom = (entry: RoomEntry): boolean =>
+    entryKey(entry) === store.active &&
+    !$("panel-room").classList.contains("hidden") &&
+    document.visibilityState !== "hidden" &&
+    (typeof document.hasFocus !== "function" || document.hasFocus());
+
+  function markRoomRead(entry: RoomEntry) {
+    const key = entryKey(entry);
+    coalescer.drop(key);
+    const state = notifyStore.rooms[key];
+    if (state && state.unread > 0) {
+      state.unread = 0;
+      persistNotify();
+    }
+    renderRoomBadge();
+    roomListSig = "";
+  }
+
+  /** Feed one checked batch through the notify rules. Called for the
+   *  open room's poll and for every background-polled room alike, so
+   *  dedupe/baseline behaviour cannot drift between the two paths. */
+  function ingestForNotify(
+    entry: RoomEntry, messages: RoomMessage[], caughtUp: boolean,
+  ) {
+    const key = entryKey(entry);
+    const result = ingestRoomMessages(notifyStore.rooms[key],
+      (messages || []).map((m) => ({
+        id: Number(m?.id),
+        from: typeof m?.from === "string" ? m.from : "",
+        body: typeof m?.body === "string" ? m.body : "",
+        createdAt: typeof m?.created_at === "string" ? m.created_at : null,
+        mediaName: normalizeMedia(m?.media)?.name || null,
+        replyToFrom: typeof m?.reply_to_from === "string"
+          ? m.reply_to_from : null,
+      })),
+      {
+        myName: entry.name,
+        mode: effectiveRoomNotifyMode(notifyStore.prefs, key),
+        viewing: viewingRoom(entry),
+        now: Date.now(),
+        caughtUp,
+        suppress: key === suppressNotifyKey &&
+          Date.now() < suppressNotifyUntil,
+      });
+    notifyStore.rooms[key] = result.state;
+    persistNotify();
+    renderRoomBadge();
+    if (result.notify.length) {
+      coalescer.push(key, notifyRoomTitle(entry),
+        result.notify.map((m) => ({
+          from: m.from || t("roomUnknownSender"),
+          snippet: m.snippet, mentioned: m.mentioned,
+        })), Date.now());
+      scheduleNotifyFlush();
+    }
+  }
+
+  let bgBusy = false;
+  let bgRotate = 0;
+  /** Background check of saved rooms the open-room poll does not
+   *  cover. Sequential and capped per cycle (round-robin past the
+   *  cap) so many rooms stay cheap; one dead room never blocks the
+   *  rest. Baseline rooms page deeper, silently, until caught up. */
+  async function backgroundPollRooms() {
+    if (bgBusy || !store.url || !store.anon || !store.rooms.length) return;
+    bgBusy = true;
+    try {
+      const panelVisible = !$("panel-room").classList.contains("hidden");
+      const targets = store.rooms.filter((entry) =>
+        !(entryKey(entry) === store.active &&
+          (panelVisible || bridgeCfg(entry).on)));
+      if (!targets.length) return;
+      const cap = 8;
+      const start = bgRotate % targets.length;
+      const slice = [...targets.slice(start), ...targets.slice(0, start)]
+        .slice(0, cap);
+      bgRotate = start + slice.length;
+      for (const entry of slice) {
+        if (!store.rooms.includes(entry)) continue;
+        try {
+          const key = entryKey(entry);
+          let after = notifyStore.rooms[key]?.cursor ?? 0;
+          const maxPages = notifyStore.rooms[key]?.baselined ? 3 : 5;
+          for (let page = 0; page < maxPages; page++) {
+            const checked = await rpc(store, "roomchat_check",
+              { ...auth(entry), p_after_id: after, p_limit: 100 }) as
+              { messages: RoomMessage[]; mode?: string; closed?: boolean };
+            const batch = checked.messages || [];
+            ingestForNotify(entry, batch, batch.length < 100);
+            if (checked.mode && checked.mode !== entry.mode) {
+              entry.mode = checked.mode; persist(); roomListSig = "";
+            }
+            if (checked.closed !== undefined &&
+                checked.closed !== entry.closed) {
+              entry.closed = checked.closed; persist(); roomListSig = "";
+            }
+            const maxId = batch.reduce(
+              (n, m) => Math.max(n, Number(m?.id) || 0), after);
+            if (batch.length < 100 || maxId === after) break;
+            after = maxId;
+          }
+        } catch { /* this room retries next cycle; others continue */ }
+      }
+      renderRoomList();
+    } finally { bgBusy = false; }
+  }
+
   const auth = (e: RoomEntry) => ({ p_room: e.room, p_name: e.name, p_token: e.token });
   const role = () => info?.role || active()?.role || "";
   const isClosed = () => info?.closed ?? active()?.closed ?? false;
@@ -1398,33 +2170,137 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   }
 
   function renderRoomList() {
-    const sig = JSON.stringify(store.rooms.map((e) => [entryKey(e), e.title, e.role, e.mode, e.closed])) + store.active;
+    const sig = JSON.stringify(store.rooms.map((e) => {
+      const key = entryKey(e);
+      return [key, e.title, e.role, e.mode, e.closed,
+        notifyStore.rooms[key]?.unread ?? 0,
+        notifyStore.prefs.perRoom[key] ?? "",
+        effectiveRoomNotifyMode(notifyStore.prefs, key)];
+    })) + store.active + notifyStore.prefs.globalMode;
     if (sig === roomListSig) return;
+    // Never rebuild the list under an open per-room select: the
+    // dropdown would slam shut mid-choice. The next poll re-renders.
+    const focused = document.activeElement as HTMLElement | null;
+    if (focused?.classList?.contains("room-item-notify")) return;
     roomListSig = sig;
     const box = $("room-list");
     if (!store.rooms.length) {
       box.innerHTML = `<p class="note room-empty-note">${esc(t("roomNoRooms"))}</p>`;
       return;
     }
+    const modeOptions = (selected: string) =>
+      `<option value=""${selected === "" ? " selected" : ""}>${esc(t("roomNotifySameAsGlobal"))}</option>` +
+      (["all", "mentions", "mute"] as RoomNotifyMode[]).map((mode) =>
+        `<option value="${mode}"${selected === mode ? " selected" : ""}>` +
+        `${esc(t(mode === "all" ? "roomNotifyAll"
+          : mode === "mentions" ? "roomNotifyMentions" : "roomNotifyMute"))}</option>`,
+      ).join("");
     box.innerHTML = store.rooms.map((e) => {
-      const isActive = entryKey(e) === store.active;
-      return `<button class="room-item${isActive ? " active" : ""}" type="button" data-room-key="${esc(entryKey(e))}" aria-current="${isActive}">` +
-        `<span class="room-item-title">${esc(displayTitle(e))}</span>` +
+      const key = entryKey(e);
+      const isActive = key === store.active;
+      const unread = notifyStore.rooms[key]?.unread ?? 0;
+      const muted = effectiveRoomNotifyMode(notifyStore.prefs, key) === "mute";
+      return `<div class="room-item-wrap">` +
+        `<button class="room-item${isActive ? " active" : ""}" type="button" data-room-key="${esc(key)}" aria-current="${isActive}">` +
+        `<span class="room-item-title">${esc(displayTitle(e))}` +
+        `${unread > 0 ? ` <span class="room-badge room-badge-unread">${esc(badgeLabel(unread))}</span>` : ""}` +
+        `${muted ? ` <span class="room-badge room-badge-muted">${esc(t("roomNotifyMutedBadge"))}</span>` : ""}</span>` +
         `<span class="room-item-meta">${esc(t("roomYouAre", { name: e.name }))}` +
         `${e.role ? ` · ${esc(roleLabel(e.role))}` : ""} · ${esc(modeLabel(e.mode).split(" — ")[0])}` +
+        `${unread > 0 ? ` · ${esc(t("roomNotifyUnread", { count: unread }))}` : ""}` +
         `${e.closed ? ` · <span class="room-badge room-badge-closed">${esc(t("roomClosedBadge"))}</span>` : ""}` +
-        `${isActive ? ` · <span class="room-badge">${esc(t("roomOpenNow"))}</span>` : ""}</span></button>`;
+        `${isActive ? ` · <span class="room-badge">${esc(t("roomOpenNow"))}</span>` : ""}</span></button>` +
+        `<select class="room-item-notify" data-room-notify="${esc(key)}" ` +
+        `aria-label="${esc(t("roomNotifyPerRoomLabel", { room: displayTitle(e) }))}">` +
+        `${modeOptions(notifyStore.prefs.perRoom[key] ?? "")}</select></div>`;
     }).join("");
     box.querySelectorAll<HTMLButtonElement>("[data-room-key]").forEach((b) =>
       b.addEventListener("click", () => {
         if (b.dataset.roomKey === store.active) return;
         store.active = b.dataset.roomKey ?? "";
         persist();
+        const entry = active();
+        if (entry) markRoomRead(entry);
         resetRoomView();
         renderAll();
         void poll(true);
       }));
+    box.querySelectorAll<HTMLSelectElement>("[data-room-notify]").forEach((sel) =>
+      sel.addEventListener("change", () => {
+        const key = sel.dataset.roomNotify ?? "";
+        if (!key) return;
+        if (sel.value === "") delete notifyStore.prefs.perRoom[key];
+        else notifyStore.prefs.perRoom[key] = sel.value as RoomNotifyMode;
+        if (effectiveRoomNotifyMode(notifyStore.prefs, key) === "mute") {
+          coalescer.drop(key);
+        }
+        persistNotify();
+        roomListSig = "";
+        renderRoomList();
+      }));
   }
+
+  /** Sync the global notification controls with saved prefs (also
+   *  after a language switch re-renders the room page). */
+  function renderNotifyControls() {
+    const global = document.getElementById("room-notify-global") as
+      HTMLSelectElement | null;
+    if (global && document.activeElement !== global) {
+      global.value = notifyStore.prefs.globalMode;
+    }
+    const sound = document.getElementById("room-notify-sound") as
+      HTMLSelectElement | null;
+    if (sound && document.activeElement !== sound) {
+      sound.value = notifyStore.prefs.chime;
+    }
+    renderRoomBadge();
+  }
+
+  // Global mode / chime choice / test sound. Changes apply at once
+  // and persist; muting also drops any burst already waiting.
+  document.getElementById("room-notify-global")
+    ?.addEventListener("change", (event) => {
+      const value = (event.target as HTMLSelectElement).value;
+      if (value !== "all" && value !== "mentions" && value !== "mute") return;
+      notifyStore.prefs.globalMode = value;
+      if (value === "mute") {
+        for (const entry of store.rooms) coalescer.drop(entryKey(entry));
+      }
+      persistNotify();
+      roomListSig = "";
+      renderRoomList();
+    });
+  document.getElementById("room-notify-sound")
+    ?.addEventListener("change", (event) => {
+      const value = (event.target as HTMLSelectElement).value;
+      if (value !== "chime" && value !== "bell" && value !== "soft") return;
+      notifyStore.prefs.chime = value as ChimeId;
+      persistNotify();
+    });
+  document.getElementById("room-notify-test")
+    ?.addEventListener("click", () => {
+      // Explicit tap = explicit preview, even if notifications are
+      // muted right now; real notifications still honour every mute.
+      playChime(notifyStore.prefs.chime);
+    });
+
+  // Clicking a system notification: Rust focuses the window and
+  // emits the room key; main.ts forwards it as this document event
+  // (and shows the room page), here we open exactly that room.
+  document.addEventListener("musedeck-open-room", (event) => {
+    const key = (event as CustomEvent<unknown>).detail;
+    if (typeof key !== "string") return;
+    const entry = store.rooms.find((e) => entryKey(e) === key);
+    if (!entry) return;
+    if (entryKey(entry) !== store.active) {
+      store.active = entryKey(entry);
+      persist();
+      resetRoomView();
+    }
+    markRoomRead(entry);
+    renderAll();
+    void poll(true);
+  });
 
   function fillMemberSelect(id: string, noneLabel: string, excludeObserver: boolean) {
     const sel = select(id);
@@ -1626,6 +2502,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
 
   function renderAll() {
     renderConn();
+    renderNotifyControls();
     renderRoomList();
     renderCurrent();
     renderMembers();
@@ -1722,6 +2599,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     // are what the eye lands on. The summary reopens it any time.
     if (await testConnection()) ($("room-setup") as HTMLDetailsElement).open = false;
     void poll(true);
+    void backgroundPollRooms();
   });
   $("room-test").addEventListener("click", () => { void testConnection(); });
   $("room-show-key").addEventListener("click", () => {
@@ -1755,6 +2633,11 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       store.rooms.push(entry);
       store.active = entryKey(entry);
       store.lastName = name;
+      // New room: baseline at 0 so the first agent message can
+      // notify instead of being absorbed by first-sight history.
+      if (seedRoomNotifyBaseline(notifyStore, entryKey(entry), 0)) {
+        persistNotify();
+      }
       persist();
       input("room-new-title").value = "";
       resetRoomView();
@@ -1798,11 +2681,22 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     busy("room-join", true, t("roomWorking"));
     try {
       const joined = await rpc(store, "roomchat_join", auth(entry)) as
-        { title?: string; mode?: string; role?: string };
+        { title?: string; mode?: string; role?: string;
+          last_message_id?: number };
       if (joined?.title !== undefined) entry.title = joined.title;
       if (joined?.mode) entry.mode = joined.mode;
       if (joined?.role) entry.role = joined.role;
       entry.closed = false;
+      // Join baseline: history before joining never alerts, but
+      // a message landing right after join must not be absorbed
+      // by the first poll. Old schemas omit last_message_id;
+      // then first-sight baselining still applies. Re-joining a
+      // known room keeps its existing cursor/unread.
+      if (seedRoomNotifyBaseline(
+        notifyStore, entryKey(entry), joined?.last_message_id,
+      )) {
+        persistNotify();
+      }
       persist();
       input("room-join-link").value = "";
       connState = "ok";
@@ -1834,7 +2728,11 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     delete allBridge[entryKey(entry)];
     localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge));
     const wasActive = store.active === entryKey(entry);
+    coalescer.drop(entryKey(entry));
     store.rooms = store.rooms.filter((e) => entryKey(e) !== entryKey(entry));
+    pruneRoomNotifyStore(notifyStore, store.rooms.map(entryKey));
+    persistNotify();
+    renderRoomBadge();
     if (wasActive) store.active = store.rooms.length ? entryKey(store.rooms[0]) : "";
     persist();
     resetRoomView();
@@ -2102,12 +3000,17 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
           .map(([id, n]) => [id, n === name ? newName : n]));
         if (name === entry.name) {
           // Migrate the bridge config to the new entry key, or
-          // seated accounts/cursor vanish after self-rename.
+          // seated accounts/cursor vanish after self-rename. The
+          // notify cursor/unread/mute migrate the same way, or the
+          // room would re-baseline (and lose its mute) on rename.
           const allBridge = loadBridge();
-          delete allBridge[entryKey(entry)];
+          const oldKey = entryKey(entry);
+          delete allBridge[oldKey];
           entry.name = newName;
           allBridge[entryKey(entry)] = { ...bcfg, memberNames: renamed };
           localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge));
+          migrateRoomNotifyKey(notifyStore, oldKey, entryKey(entry));
+          persistNotify();
         } else {
           saveBridge(entry, { ...bcfg, memberNames: renamed });
         }
@@ -2879,6 +3782,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
           { messages: RoomMessage[]; mode?: string; closed?: boolean };
         if (!stillActive()) return;
         appendMessages(entry, checked.messages || []);
+        ingestForNotify(entry, checked.messages || [],
+          !checked.messages || checked.messages.length < 100);
         if (checked.mode && checked.mode !== entry.mode) { entry.mode = checked.mode; persist(); roomListSig = ""; }
         if (checked.closed !== undefined && checked.closed !== entry.closed) {
           entry.closed = checked.closed; persist(); roomListSig = "";
@@ -3324,6 +4229,11 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (yes === null || importState !== state) return;
     if (active() !== entry) { announce(t("roomImportBlocked")); return; }
     state.busy = true;
+    // Imported history echoing back through poll/background checks
+    // must never notify; suppression outlasts the import a little
+    // so a slow poll cannot race past the end of it.
+    suppressNotifyKey = entryKey(entry);
+    suppressNotifyUntil = Date.now() + 10 * 60 * 1000;
     const btn = importPreview.querySelector<HTMLButtonElement>(".room-import-go");
     if (btn) btn.disabled = true;
     try {
@@ -3362,6 +4272,10 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       }
     } finally {
       state.busy = false;
+      // Import over: keep only a short grace for in-flight polls,
+      // then real agent messages notify again as usual.
+      suppressNotifyUntil = Math.min(
+        suppressNotifyUntil, Date.now() + 30 * 1000);
     }
   }
   function showImportPreview(parsed: ChatImport, fileHash: string) {
@@ -3669,46 +4583,108 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         : t("roomSetupCopyFailed")));
   });
 
-  // Generic AI agent: creates a normal room member and copies a
-  // run command for roomchat/agent/ai-worker.mjs. One both-active
-  // mode, like account setup: resident standby plus a backup
-  // check every minute (`--both`). The API key is a placeholder
-  // the owner fills in locally — it never enters this app, the
-  // repo, or chat.
+  // Generic AI agent, two honest paths. (1) Model endpoint:
+  // any OpenAI-compatible endpoint (local/LAN/cloud) via
+  // roomchat/agent/ai-worker.mjs; the API key is an optional
+  // placeholder the owner fills in locally — it never enters
+  // this app, the repo, or chat, and keyless local endpoints
+  // get no key in the command at all. (2) Full agent: an agent
+  // with its own tools/memory (e.g. a CLI agent) copies the
+  // normal setup text and installs its own standby + backup
+  // via the roomchat CLI wait/check (SKILL.md). Neither path
+  // claims the other: an endpoint only exists if that agent
+  // really exposes one.
+  const AI_PRESETS: Record<string, { url: string; key: boolean }> = {
+    local: { url: "http://127.0.0.1:8080/v1", key: false },
+    lan: { url: "http://192.168.1.10:8080/v1", key: false },
+    cloud: { url: "https://api.example.com/v1", key: true },
+  };
+  const aiPath = () =>
+    ($("room-ai-path") as HTMLSelectElement).value === "agent"
+      ? "agent" : "endpoint";
+  const renderAiPath = () => {
+    const agent = aiPath() === "agent";
+    $("room-ai-endpoint-fields").classList.toggle("hidden", agent);
+    $("room-ai-agent-hint").classList.toggle("hidden", !agent);
+  };
+  $("room-ai-path").addEventListener("change", renderAiPath);
+  renderAiPath();
+  document.querySelectorAll<HTMLButtonElement>("[data-ai-preset]")
+    .forEach((btn) => btn.addEventListener("click", () => {
+      const preset = AI_PRESETS[btn.dataset.aiPreset ?? ""];
+      if (!preset) return;
+      // Example address only; host/port/model stay the owner's.
+      ($("room-ai-endpoint") as HTMLInputElement).value = preset.url;
+      ($("room-ai-key") as HTMLInputElement).checked = preset.key;
+      ($("room-ai-model") as HTMLInputElement).focus();
+    }));
+  let aiAdding = false;
   async function addAiAgent() {
+    if (aiAdding) return; // double click must not rotate twice
     const entry = active();
     if (!entry) { announce(t("roomNeedRoom")); return; }
     const name = ($("room-ai-name") as HTMLInputElement).value.trim();
+    const path = aiPath();
     const endpoint = ($("room-ai-endpoint") as HTMLInputElement).value.trim();
     const model = ($("room-ai-model") as HTMLInputElement).value.trim();
-    if (!NAME_RE.test(name) || !endpoint || !model ||
-        endpoint.length > 500 || model.length > 200 ||
-        /[\s\u0000-\u001f]/.test(model)) {
-      announce(t("roomAiHint")); return;
+    const keyNeeded = ($("room-ai-key") as HTMLInputElement).checked;
+    if (!NAME_RE.test(name) ||
+        (path === "endpoint" && (!endpoint || !model ||
+          endpoint.length > 500 || model.length > 200 ||
+          /[\s\u0000-\u001f]/.test(endpoint) ||
+          /[\s\u0000-\u001f]/.test(model)))) {
+      announce(t("roomAiInvalid")); return;
     }
-    try {
-      const u = new URL(endpoint);
-      if (!/^https?:$/.test(u.protocol) || u.username || u.password) throw new Error("bad endpoint");
-    } catch { announce(t("roomAiHint")); return; }
+    if (path === "endpoint") {
+      try {
+        // Mirror the worker exactly, before a member exists:
+        // a key/query/fragment in the URL would land in shell
+        // history and logs, and the worker refuses it anyway.
+        const u = new URL(endpoint);
+        if (!/^https?:$/.test(u.protocol) || u.username ||
+            u.password || u.search || u.hash) {
+          throw new Error("bad endpoint");
+        }
+      } catch { announce(t("roomAiInvalid")); return; }
+    }
     // Shell-escape every interpolated value: a quote in the form
     // must never break out of the copied command.
     const shq = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+    const btn = $("room-ai-add") as HTMLButtonElement;
+    aiAdding = true; btn.disabled = true;
     try {
       const data = await rpc(store, "roomchat_add_member",
         { ...auth(entry), p_member_name: name, p_role: "agent" }) as
         { token?: string };
       if (!data?.token) throw new Error("no token returned");
+      // Re-adding an existing name rotates its token: the old
+      // setup/worker stops working, and that must be said.
+      const rotated = Boolean(entry.links[name]);
       const link = withSetupMode(inviteLink(entry, name, data.token), "both");
       entry.links[name] = link; persist(); membersSig = "";
-      const cmd =
-        `ROOM_INVITE=${shq(link)} AI_BASE_URL=${shq(endpoint)} ` +
-        `AI_MODEL=${shq(model)} AI_API_KEY='ISI-KEY-KAMU' ` +
-        `node ai-worker.mjs --both` +
-        `  # ambil ai-worker.mjs dari roomchat/agent/ di repo Muse Deck`;
-      const ok = await copyText(cmd);
-      announce(ok ? t("roomAiCopied", { name }) : cmd);
+      const lang = getUiLanguage() === "id" ? "id" : "en";
+      const text = path === "agent"
+        ? setupInstruction(name, link, lang, "both")
+        : `ROOM_INVITE=${shq(link)} AI_BASE_URL=${shq(endpoint)} ` +
+          `AI_MODEL=${shq(model)}` +
+          (keyNeeded
+            ? ` AI_API_KEY='${lang === "id" ? "ISI-KEY-KAMU" : "YOUR-API-KEY"}'`
+            : "") +
+          ` node ai-worker.mjs --both` +
+          (lang === "id"
+            ? `  # ambil ai-worker.mjs dari roomchat/agent/ di repo Muse Deck`
+            : `  # get ai-worker.mjs from roomchat/agent/ in the Muse Deck repo`);
+      const ok = await copyText(text);
+      // Copy failure never echoes the setup: it carries the
+      // member token. A fresh Add rotates and copies again.
+      announce(ok
+        ? t(path === "agent" ? "roomAiAgentCopied" : "roomAiCopied",
+            { name }) +
+          (rotated ? ` ${t("roomSetupRotated", { name })}` : "")
+        : t("roomAiCopyFailed"));
       void poll(true);
     } catch (e) { noteActionError(e); }
+    finally { aiAdding = false; btn.disabled = false; }
   }
   $("room-ai-add").addEventListener("click", () => void addAiAgent());
 
@@ -3847,7 +4823,15 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
 
   window.setInterval(() => {
     void poll();
-    
+    void backgroundPollRooms();
+    // Returning focus to the open room clears its unread badge even
+    // if no new message arrives to trigger an ingest.
+    const entry = active();
+    if (entry && viewingRoom(entry) &&
+        (notifyStore.rooms[entryKey(entry)]?.unread ?? 0) > 0) {
+      markRoomRead(entry);
+      renderRoomList();
+    }
     updateBroadcastCount();
   }, 4000);
   // Dynamic room text must follow UI language switches (the static
@@ -3867,8 +4851,12 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (attachments.length) renderAttachments();
   }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
 
+  // Rooms that no longer exist must not keep badges or mutes.
+  pruneRoomNotifyStore(notifyStore, store.rooms.map(entryKey));
+  persistNotify();
   persist(); // write back the migrated store shape once
   resetRoomView();
   renderAll();
   if (active()) void poll(true);
+  void backgroundPollRooms();
 }

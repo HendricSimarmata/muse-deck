@@ -223,6 +223,12 @@ struct AppState {
     /// persisted — after a restart nothing is being tracked and
     /// the shell must not claim otherwise.
     new_chat_tracking: Mutex<Option<NewChatTracking>>,
+    /// Room-notification click targets: opaque id -> room entry key.
+    /// The key contains the room slug, so it never travels inside
+    /// the OS notification itself; only the id does. Memory only —
+    /// after a restart an old notification click just focuses the app.
+    room_notification_targets: Mutex<std::collections::HashMap<u64, String>>,
+    room_notification_seq: AtomicU64,
     /// Identical Windows browser args for every webview, built once
     /// at startup (includes --accept-lang from isolation settings).
     #[cfg(target_os = "windows")]
@@ -993,11 +999,36 @@ fn open_external_system(app: &AppHandle, url: &Url) {
     }
 }
 
-/// System notification for app events only (route drop/reconnect,
-/// update available, download finished) — never chat content.
-/// Respects the user's toggle; the optional sound is played by the
-/// shell on the emitted event.
+/// Register a room-notification click target and return its opaque
+/// id. Bounded: the oldest targets are evicted, so a busy room
+/// cannot grow this map forever.
+fn register_room_notification_target(
+    targets: &mut std::collections::HashMap<u64, String>,
+    id: u64,
+    room_key: String,
+) {
+    const MAX_TARGETS: usize = 64;
+    targets.insert(id, room_key);
+    while targets.len() > MAX_TARGETS {
+        if let Some(oldest) = targets.keys().min().copied() {
+            targets.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+/// System notification for app events (route drop/reconnect, update
+/// available, download finished) and room messages. Respects the
+/// user's toggle; the optional sound is played by the shell on the
+/// emitted event. Room notifications carry only an opaque target id
+/// (see AppState::room_notification_targets) so clicking one can
+/// reopen its room without the room slug entering the OS shade.
 fn notify(app: &AppHandle, title: &str, body: &str) {
+    notify_room(app, title, body, None);
+}
+
+fn notify_room(app: &AppHandle, title: &str, body: &str, room_key: Option<&str>) {
     use tauri_plugin_notification::NotificationExt;
     let (enabled, sound) = {
         let state = app.state::<AppState>();
@@ -1010,7 +1041,18 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
     if !enabled {
         return;
     }
-    let _ = app.notification().builder().title(title).body(body).show();
+    let mut builder = app.notification().builder().title(title).body(body);
+    if let Some(room_key) = room_key.filter(|key| !key.is_empty()) {
+        let state = app.state::<AppState>();
+        let id = state.room_notification_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        register_room_notification_target(
+            &mut state.room_notification_targets.lock().unwrap(),
+            id,
+            room_key.to_string(),
+        );
+        builder = builder.extra("roomNotificationId", id);
+    }
+    let _ = builder.show();
     if sound {
         let _ = app.emit("notification-sound", ());
     }
@@ -3066,6 +3108,7 @@ async fn create_project(app: AppHandle, name: String) -> Result<Snapshot, String
             name,
             collapsed: false,
             chats: Vec::new(),
+            decisions: Vec::new(),
         });
         store.save_state()?;
     }
@@ -3173,6 +3216,8 @@ async fn add_saved_chat(
             title,
             url,
             account_id,
+            tags: Vec::new(),
+            status: String::new(),
         });
         store.save_state()?;
     }
@@ -3228,6 +3273,8 @@ async fn save_current_chat(
             title,
             url,
             account_id: active_id,
+            tags: Vec::new(),
+            status: String::new(),
         });
         store.save_state()?;
     }
@@ -3279,6 +3326,172 @@ async fn delete_saved_chat(
             return Err("That saved chat no longer exists.".to_string());
         };
         project.chats.remove(index);
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+fn find_saved_chat_mut<'a>(
+    projects: &'a mut [organize::Project],
+    project_id: &str,
+    chat_id: &str,
+) -> Result<&'a mut organize::SavedChat, String> {
+    let Some(project) = projects.iter_mut().find(|p| p.id == project_id) else {
+        return Err("That project no longer exists.".to_string());
+    };
+    let Some(chat) = project.chats.iter_mut().find(|c| c.id == chat_id) else {
+        return Err("That saved chat no longer exists.".to_string());
+    };
+    Ok(chat)
+}
+
+/// Add one free-form label to a saved chat. Duplicates (any
+/// casing) are an honest error, not a silent no-op the user
+/// would read as "it did not save".
+#[tauri::command]
+async fn add_chat_tag(
+    app: AppHandle,
+    project_id: String,
+    chat_id: String,
+    tag: String,
+) -> Result<Snapshot, String> {
+    let tag = organize::clean_tag(&tag)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let chat = find_saved_chat_mut(&mut store.state.projects, &project_id, &chat_id)?;
+        if chat
+            .tags
+            .iter()
+            .any(|t| organize::tag_key(t) == organize::tag_key(&tag))
+        {
+            return Err("That chat already has this label.".to_string());
+        }
+        if chat.tags.len() >= organize::MAX_TAGS_PER_CHAT {
+            return Err("That chat already has the maximum number of labels.".to_string());
+        }
+        chat.tags.push(tag);
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn remove_chat_tag(
+    app: AppHandle,
+    project_id: String,
+    chat_id: String,
+    tag: String,
+) -> Result<Snapshot, String> {
+    let key = organize::tag_key(&organize::clean_tag(&tag)?);
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let chat = find_saved_chat_mut(&mut store.state.projects, &project_id, &chat_id)?;
+        let Some(index) = chat.tags.iter().position(|t| organize::tag_key(t) == key) else {
+            return Err("That label is no longer on this chat.".to_string());
+        };
+        chat.tags.remove(index);
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+/// Set (or clear, with "") the manual status of a saved chat.
+/// Only ever called from the user's own tap — the radar
+/// suggestion in the shell still lands here as a user action,
+/// so a stored status is never an app guess.
+#[tauri::command]
+async fn set_chat_status(
+    app: AppHandle,
+    project_id: String,
+    chat_id: String,
+    status: String,
+) -> Result<Snapshot, String> {
+    if !organize::valid_chat_status(&status) {
+        return Err("That status is not one of running, done, or stuck.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let chat = find_saved_chat_mut(&mut store.state.projects, &project_id, &chat_id)?;
+        chat.status = status;
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn add_decision_note(
+    app: AppHandle,
+    project_id: String,
+    text: String,
+) -> Result<Snapshot, String> {
+    let text = organize::clean_decision(&text)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        if project.decisions.len() >= organize::MAX_DECISIONS_PER_PROJECT {
+            return Err(
+                "That project already has the maximum number of decision notes.".to_string(),
+            );
+        }
+        let now = now_secs() as i64;
+        project.decisions.push(organize::DecisionNote {
+            id: uuid::Uuid::new_v4().to_string(),
+            text,
+            created_at: now,
+            updated_at: now,
+        });
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn update_decision_note(
+    app: AppHandle,
+    project_id: String,
+    note_id: String,
+    text: String,
+) -> Result<Snapshot, String> {
+    let text = organize::clean_decision(&text)?;
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        let Some(note) = project.decisions.iter_mut().find(|n| n.id == note_id) else {
+            return Err("That decision note no longer exists.".to_string());
+        };
+        note.text = text;
+        // Editing never rewrites when the decision was made.
+        note.updated_at = (now_secs() as i64).max(note.created_at);
+        store.save_state()?;
+    }
+    organize_save(&app)
+}
+
+#[tauri::command]
+async fn delete_decision_note(
+    app: AppHandle,
+    project_id: String,
+    note_id: String,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
+            return Err("That project no longer exists.".to_string());
+        };
+        let Some(index) = project.decisions.iter().position(|n| n.id == note_id) else {
+            return Err("That decision note no longer exists.".to_string());
+        };
+        project.decisions.remove(index);
         store.save_state()?;
     }
     organize_save(&app)
@@ -3583,6 +3796,8 @@ async fn poll_new_side_chat(app: AppHandle, id: String, mut baseline: Vec<String
                             title: tracking.title.clone(),
                             url: found,
                             account_id: tracking.account_id.clone(),
+                            tags: Vec::new(),
+                            status: String::new(),
                         });
                         match store.save_state() {
                             Ok(()) => Ok(("captured", Some(chat_id))),
@@ -4694,13 +4909,21 @@ async fn set_notification_settings(
     Ok(snapshot(&app))
 }
 
-/// Frontend-originated app-event notification (update available).
-/// Title/body are app strings, never chat content.
+/// Frontend-originated notification (update available, room
+/// message). Title/body are capped here regardless of what the
+/// frontend built; room_key, when present, makes the notification
+/// reopen that room on click.
 #[tauri::command]
-async fn send_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
+async fn send_notification(
+    app: AppHandle,
+    title: String,
+    body: String,
+    room_key: Option<String>,
+) -> Result<(), String> {
     let title: String = title.chars().take(80).collect();
     let body: String = body.chars().take(200).collect();
-    notify(&app, &title, &body);
+    let room_key: Option<String> = room_key.map(|key| key.chars().take(300).collect());
+    notify_room(&app, &title, &body, room_key.as_deref());
     Ok(())
 }
 
@@ -6574,6 +6797,8 @@ pub fn run() {
                 auto_approve_approved: Mutex::new(std::collections::HashMap::new()),
                 last_applied_route_kind: Mutex::new(None),
                 new_chat_tracking: Mutex::new(None),
+                room_notification_targets: Mutex::new(std::collections::HashMap::new()),
+                room_notification_seq: AtomicU64::new(0),
                 #[cfg(target_os = "windows")]
                 browser_args: browser_args.clone(),
             });
@@ -6722,6 +6947,28 @@ pub fn run() {
                 set_message(app.handle(), Some(e));
             }
 
+            // Room-notification clicks: focus the window and tell the
+            // shell which room to open. Notifications without a room
+            // target (route/update/download) just focus the app.
+            {
+                use tauri_plugin_notification::NotificationExt;
+                let app_handle = app.handle().clone();
+                let _ = app.notification().on_action(move |action| {
+                    show_main_window(&app_handle);
+                    let id = action
+                        .notification()
+                        .and_then(|notification| notification.extra().get("roomNotificationId"))
+                        .and_then(|value| value.as_u64());
+                    if let Some(id) = id {
+                        let state = app_handle.state::<AppState>();
+                        let room_key = state.room_notification_targets.lock().unwrap().remove(&id);
+                        if let Some(room_key) = room_key {
+                            let _ = app_handle.emit("room-notification-open", room_key);
+                        }
+                    }
+                });
+            }
+
             monitor_loop(app.handle().clone());
             request_route(app.handle().clone(), initial_route);
             Ok(())
@@ -6781,6 +7028,12 @@ pub fn run() {
             save_current_chat,
             update_saved_chat,
             delete_saved_chat,
+            add_chat_tag,
+            remove_chat_tag,
+            set_chat_status,
+            add_decision_note,
+            update_decision_note,
+            delete_decision_note,
             move_saved_chat,
             open_saved_chat,
             start_new_side_chat,
@@ -6943,6 +7196,21 @@ mod tests {
         assert!(state.ui_language.is_none());
         assert!(state.active_account_id.is_none());
         assert!(state.selected_profile_id.is_none());
+    }
+
+    #[test]
+    fn room_notification_targets_are_bounded_and_evict_oldest() {
+        let mut targets = std::collections::HashMap::new();
+        for id in 1..=70_u64 {
+            register_room_notification_target(&mut targets, id, format!("room-{id}"));
+        }
+        assert_eq!(targets.len(), 64);
+        assert!(!targets.contains_key(&1), "oldest evicted");
+        assert_eq!(targets.get(&70).map(String::as_str), Some("room-70"));
+        // Re-registering the same id replaces, never grows.
+        register_room_notification_target(&mut targets, 70, "room-x".into());
+        assert_eq!(targets.len(), 64);
+        assert_eq!(targets.get(&70).map(String::as_str), Some("room-x"));
     }
 
     #[test]

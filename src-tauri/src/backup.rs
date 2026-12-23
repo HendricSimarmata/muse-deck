@@ -532,6 +532,14 @@ mod tests {
                 title: "Plan".into(),
                 url: "https://muse.ai/chat/abc".into(),
                 account_id: "a1".into(),
+                tags: vec!["penting".into()],
+                status: "running".into(),
+            }],
+            decisions: vec![crate::organize::DecisionNote {
+                id: "d1".into(),
+                text: "Pakai harga X.".into(),
+                created_at: 100,
+                updated_at: 100,
             }],
         });
         let text = encrypt_backup(&p, "correct horse battery").unwrap();
@@ -541,6 +549,14 @@ mod tests {
         assert!(back.state.folders[0].collapsed);
         assert_eq!(back.state.accounts[0].folder_id.as_deref(), Some("f1"));
         assert_eq!(back.state.projects[0].chats[0].title, "Plan");
+        // Labels, manual status, and decision notes ride along.
+        assert_eq!(back.state.projects[0].chats[0].tags, ["penting"]);
+        assert_eq!(back.state.projects[0].chats[0].status, "running");
+        assert_eq!(back.state.projects[0].decisions[0].text, "Pakai harga X.");
+        // An invented status rejects the whole backup.
+        let mut crafted = back.clone();
+        crafted.state.projects[0].chats[0].status = "paused-ish".into();
+        assert!(validate_payload(&mut crafted).is_err());
         // A crafted non-muse.ai saved chat rejects the backup.
         back.state.projects[0].chats[0].url = "https://evil.example/".into();
         assert!(validate_payload(&mut back).is_err());
@@ -555,7 +571,10 @@ mod tests {
                 title: "Plan".into(),
                 url: "https://muse.ai/chat/abc".into(),
                 account_id: "gone".into(),
+                tags: Vec::new(),
+                status: String::new(),
             }],
+            decisions: Vec::new(),
         });
         validate_payload(&mut orphan).unwrap();
         assert_eq!(orphan.state.projects[0].chats[0].account_id, "");

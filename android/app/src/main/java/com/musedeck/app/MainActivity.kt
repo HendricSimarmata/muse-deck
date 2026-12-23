@@ -111,6 +111,9 @@ class MainActivity : AppCompatActivity() {
     // ready (cold start / onboarding): applied in startMainUi.
     private var pendingShortcutAccountId: String? = null
     private var pendingInviteLink: String? = null
+    // Room notification tapped before the main UI was ready
+    // (cold start / onboarding): applied in startMainUi.
+    private var pendingRoomSlug: String? = null
 
     /** Teks UI dalam bahasa terpilih: s(Bahasa Indonesia, English). */
     private fun s(id: String, en: String): String =
@@ -171,7 +174,14 @@ class MainActivity : AppCompatActivity() {
             projects.map { project ->
                 Project(
                     project.id, project.name, project.collapsed,
-                    project.chats.map { it.copy() }.toMutableList()
+                    // Salinan dalam: label/catatan tidak boleh
+                    // berbagi list dengan keadaan hidup, atau
+                    // Urungkan mengembalikan yang sudah berubah.
+                    project.chats.map {
+                        it.copy(tags = it.tags.toMutableList())
+                    }.toMutableList(),
+                    project.decisions.map { it.copy() }
+                        .toMutableList()
                 )
             },
             accounts.associate { it.id to it.folderId }
@@ -182,7 +192,10 @@ class MainActivity : AppCompatActivity() {
         projects = capture.projects.map { project ->
             Project(
                 project.id, project.name, project.collapsed,
-                project.chats.map { it.copy() }.toMutableList()
+                project.chats.map {
+                    it.copy(tags = it.tags.toMutableList())
+                }.toMutableList(),
+                project.decisions.map { it.copy() }.toMutableList()
             )
         }.toMutableList()
         accounts.forEach {
@@ -207,8 +220,14 @@ class MainActivity : AppCompatActivity() {
         hubUndoBar?.visibility = View.VISIBLE
         projectsUndoBar?.visibility = View.VISIBLE
         hubUndoBar?.announceForAccessibility(text)
+        // Generation guard: a second delete within the window
+        // replaces the undo; the first timer must not hide the
+        // second bar early.
+        val generation = ++hubUndoGeneration
         mainHandler.postDelayed({
-            if (hubUndoAction != null) {
+            if (generation == hubUndoGeneration &&
+                hubUndoAction != null
+            ) {
                 hideUndoBars()
                 hubUndoAction = null
             }
@@ -425,6 +444,7 @@ class MainActivity : AppCompatActivity() {
     private var hubUndoBar: LinearLayout? = null
     private var hubUndoText: TextView? = null
     private var hubUndoAction: (() -> Unit)? = null
+    private var hubUndoGeneration: Int = 0
     private var hubQuery: String = ""
     // Layar Project full-screen: daftar recycle project + chat
     // tersimpan + cari sendiri (terpisah dari cari Akun).
@@ -436,6 +456,11 @@ class MainActivity : AppCompatActivity() {
     private var projectsUndoBar: LinearLayout? = null
     private var projectsUndoText: TextView? = null
     private var projectsQuery: String = ""
+    // Filter label/status layar Project; "" = semua.
+    private var projectsTagFilter: String = ""
+    private var projectsStatusFilter: String = ""
+    private var projectsFiltersRow: LinearLayout? = null
+    private val expandedDecisions = mutableSetOf<String>()
     private var hubFilter: HubFilter = HubFilter.ALL
     private var hubSort: HubSort = HubSort.NAME_ASC
     private val agentTracker = AgentTracker()
@@ -1061,6 +1086,24 @@ class MainActivity : AppCompatActivity() {
             refreshFiles()
         }
 
+    // Permission asked from the notifications dialog returns to
+    // that dialog; asked from a room (per-room mode) it must not.
+    private var notificationPermissionReturnToDialog = true
+
+    /** Ask for POST_NOTIFICATIONS when alerts were just enabled. */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionReturnToDialog = false
+            eventNotificationPermissionLauncher.launch(
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+        }
+    }
+
     // Izin notifikasi peristiwa (VPN/download/suara).
     private val eventNotificationPermissionLauncher =
         registerForActivityResult(
@@ -1094,7 +1137,9 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             )
-            notificationsDialog()
+            if (notificationPermissionReturnToDialog) {
+                notificationsDialog()
+            }
         }
 
     // Runtime permission Android (RECORD_AUDIO/CAMERA), diminta HANYA
@@ -1133,6 +1178,9 @@ class MainActivity : AppCompatActivity() {
         pendingShortcutAccountId =
             intent?.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)
         pendingInviteLink = inviteLinkFromIntent(intent)
+        pendingRoomSlug = intent?.getStringExtra(
+            EventNotifications.EXTRA_OPEN_ROOM_SLUG
+        )
         store = Store(this)
         tunnelManager = TunnelManager(this)
         hubSort = parseHubSort(store.hubSortRaw)
@@ -1359,6 +1407,13 @@ class MainActivity : AppCompatActivity() {
         if (tourOnDone == null) maybeAutoUpdateCheck()
         // Radar status agent: probe berkala halaman akun bangun.
         mainHandler.postDelayed(agentProbeRunnable, AGENT_PROBE_MS)
+        // Notifikasi pesan room: cek berkala selagi proses hidup
+        // (60 detik, semua room) + worker 15 menit saat proses
+        // mati. Keduanya lewat engine yang sama, fail-closed.
+        RoomNotifyWorker.syncSchedule(this)
+        mainHandler.postDelayed(
+            roomNotifyRunnable, ROOM_NOTIFY_FIRST_MS
+        )
         // Ketuk notifikasi radar: lompat ke akun itu (keputusan
         // tetap diklik di halamannya sendiri, bukan dari sini).
         intent?.getStringExtra(
@@ -1375,6 +1430,10 @@ class MainActivity : AppCompatActivity() {
         pendingInviteLink?.let { link ->
             pendingInviteLink = null
             openInviteLink(link)
+        }
+        pendingRoomSlug?.let { slug ->
+            pendingRoomSlug = null
+            openRoomFromNotification(slug)
         }
         if (pendingWhatsNew && tourOnDone == null) {
             pendingWhatsNew = false
@@ -1402,6 +1461,53 @@ class MainActivity : AppCompatActivity() {
         activeRoomPage?.prefillJoin(link)
     }
 
+    /**
+     * Room message notification tapped: land directly in that
+     * room. A room deleted since the alert explains itself on
+     * the room list instead of opening nothing silently.
+     */
+    private fun openRoomFromNotification(slug: String) {
+        roomBroadcastDialog()
+        val page = activeRoomPage ?: return
+        if (!page.openRoomBySlug(slug)) {
+            toast(
+                s(
+                    "Room itu sudah tidak tersimpan di HP ini, jadi tidak bisa dibuka. Ini daftar room kamu.",
+                    "That room is no longer saved on this phone, so it cannot be opened. Here is your room list."
+                )
+            )
+        }
+    }
+
+    /**
+     * Periodic room-message check while the process lives.
+     * Runs even when the activity is backgrounded (process
+     * alive = alerts within about a minute); the 15-minute
+     * worker covers process death. Fail-closed: the engine
+     * gate is the live VPN state, checked before every RPC.
+     */
+    private val roomNotifyRunnable = object : Runnable {
+        override fun run() {
+            if (!mainUiStarted) return
+            triggerRoomNotifyCheck()
+            mainHandler.postDelayed(this, ROOM_NOTIFY_INTERVAL_MS)
+        }
+    }
+
+    /** One room check on a background thread; skips if busy. */
+    private fun triggerRoomNotifyCheck() {
+        Thread {
+            val alerted = RoomNotifyEngine.checkNow(this) {
+                vpnState.blocked
+            }
+            if (alerted >= 0) {
+                runOnUiThread {
+                    activeRoomPage?.refreshNotifyBadges()
+                }
+            }
+        }.start()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -1409,6 +1515,15 @@ class MainActivity : AppCompatActivity() {
             pendingShortcutAccountId =
                 intent.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)
             pendingInviteLink = inviteLinkFromIntent(intent)
+            pendingRoomSlug = intent.getStringExtra(
+                EventNotifications.EXTRA_OPEN_ROOM_SLUG
+            )
+            return
+        }
+        intent.getStringExtra(
+            EventNotifications.EXTRA_OPEN_ROOM_SLUG
+        )?.let { slug ->
+            openRoomFromNotification(slug)
             return
         }
         inviteLinkFromIntent(intent)?.let { link ->
@@ -1430,10 +1545,15 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        RoomNotifyRuntime.activityResumed = true
+        // Kembali ke aplikasi: cek pesan room sekarang juga,
+        // tidak menunggu tick berkala berikutnya.
+        if (mainUiStarted) triggerRoomNotifyCheck()
     }
 
     override fun onPause() {
         activityResumed = false
+        RoomNotifyRuntime.activityResumed = false
         super.onPause()
     }
 
@@ -2786,8 +2906,8 @@ class MainActivity : AppCompatActivity() {
                 "Downloads (Files tab: list + destination folder)"
             ) to { showTab(DeckTab.FILES) },
             s(
-                "Notifikasi VPN, download, agent",
-                "VPN, download, and agent notifications"
+                "Notifikasi VPN, download, agent, pesan room",
+                "VPN, download, agent, and room notifications"
             ) to { notificationsDialog() },
             s(
                 "Room & broadcast (chat room + kirim ke semua akun)",
@@ -3016,11 +3136,42 @@ class MainActivity : AppCompatActivity() {
          * list with the join form open and prefilled. Joining
          * still needs the user's own tap on Gabung room.
          */
+        /**
+         * Open a room by slug (notification tap). False when the
+         * room is no longer saved here; the caller explains.
+         */
+        fun openRoomBySlug(slug: String): Boolean {
+            val room = rooms.firstOrNull { it.slug == slug }
+                ?: return false
+            if (openSlug == slug) {
+                // Already looking at it: just mark read.
+                RoomNotifyEngine.markRoomRead(
+                    this@MainActivity, slug, lastMessageId
+                )
+                return true
+            }
+            openRoom(room)
+            return true
+        }
+
+        /**
+         * Unread badges changed under us (background check):
+         * refresh the room list, but never steal focus from a
+         * field the user is typing in, and never rebuild the
+         * open room (its poll already shows new messages).
+         */
+        fun refreshNotifyBadges() {
+            if (overlay == null || openSlug != null) return
+            if (currentFocus is EditText) return
+            render()
+        }
+
         fun prefillJoin(link: String) {
             captureDrafts()
             invalidateRefresh()
             pollHandler.removeCallbacks(pollRunnable)
             openSlug = null
+            RoomNotifyRuntime.openRoomSlug = null
             joinLink = link
             joinAdvancedOpen = true
             render(scrollTop = true)
@@ -3298,6 +3449,132 @@ class MainActivity : AppCompatActivity() {
             "blocked" -> s("Terhambat", "Blocked")
             "done" -> s("Selesai", "Done")
             else -> s("Belum mulai", "Not started")
+        }
+
+        /** Plain words for a room alert mode, no jargon. */
+        private fun roomNotifyModeLabel(
+            mode: RoomNotifyMode
+        ): String = when (mode) {
+            RoomNotifyMode.ALL -> s(
+                "Semua pesan", "All messages"
+            )
+            RoomNotifyMode.MENTIONS -> s(
+                "@mention saja", "@mentions only"
+            )
+            RoomNotifyMode.MUTED -> s(
+                "Mati (mute)", "Off (muted)"
+            )
+        }
+
+        private fun roomNotifyModeButtonText(
+            room: SavedRoom
+        ): String {
+            val global = parseRoomNotifyMode(
+                store.roomNotifyModeRaw
+            )
+            val override = RoomNotifyEngine.roomOverride(
+                this@MainActivity, room.slug
+            )
+            val effective = effectiveRoomNotifyMode(
+                global, override
+            )
+            val bell = if (effective == RoomNotifyMode.MUTED) {
+                "🔕"
+            } else {
+                "🔔"
+            }
+            return bell + " " + s(
+                "Notifikasi room ini: ",
+                "Notifications for this room: "
+            ) + roomNotifyModeLabel(effective) +
+                if (override == RoomNotifyOverride.INHERIT) {
+                    s(" (ikut global)", " (follows global)")
+                } else {
+                    ""
+                }
+        }
+
+        /**
+         * Per-room alert choice: follow global, all messages,
+         * @mentions only, or muted. Saved per room, survives
+         * restart; unread still counts while muted.
+         */
+        private fun roomNotifyModeDialog(room: SavedRoom) {
+            val global = parseRoomNotifyMode(
+                store.roomNotifyModeRaw
+            )
+            val current = RoomNotifyEngine.roomOverride(
+                this@MainActivity, room.slug
+            )
+            val options = listOf(
+                RoomNotifyOverride.INHERIT,
+                RoomNotifyOverride.ALL,
+                RoomNotifyOverride.MENTIONS,
+                RoomNotifyOverride.MUTED
+            )
+            fun mark(option: RoomNotifyOverride): String =
+                if (option == current) " ✓" else ""
+            choiceDialog(
+                title = s(
+                    "Notifikasi room \"${room.displayTitle()}\"",
+                    "Notifications for \"${room.displayTitle()}\""
+                ),
+                message = s(
+                    "Pilih kapan HP memberi tahu pesan baru di " +
+                        "room ini. Pesanmu sendiri tidak pernah " +
+                        "memberi notifikasi. Saat mute, tanda " +
+                        "belum-dibaca tetap dihitung.",
+                    "Choose when this phone alerts you about " +
+                        "new messages in this room. Your own " +
+                        "messages never alert. While muted, " +
+                        "unread still counts."
+                ),
+                choices = listOf(
+                    s(
+                        "Ikut global (${roomNotifyModeLabel(global)})",
+                        "Follow global (${roomNotifyModeLabel(global)})"
+                    ) + mark(RoomNotifyOverride.INHERIT),
+                    s(
+                        "Semua pesan — bunyi tiap pesan baru",
+                        "All messages — alert on every new message"
+                    ) + mark(RoomNotifyOverride.ALL),
+                    s(
+                        "@mention saja — hanya @namamu, @all, " +
+                            "atau balasan untukmu",
+                        "@mentions only — only @yourname, @all, " +
+                            "or replies to you"
+                    ) + mark(RoomNotifyOverride.MENTIONS),
+                    s(
+                        "Mati (mute) — tanpa bunyi/getar",
+                        "Off (muted) — no sound or vibration"
+                    ) + mark(RoomNotifyOverride.MUTED)
+                ),
+                negativeLabel = s("Batal", "Cancel")
+            ) { which ->
+                val picked = options[which]
+                RoomNotifyEngine.setRoomOverride(
+                    this@MainActivity, room.slug, picked
+                )
+                // A per-room un-mute needs the background
+                // worker even while the global mode is muted.
+                RoomNotifyWorker.syncSchedule(this@MainActivity)
+                val effective = effectiveRoomNotifyMode(
+                    global, picked
+                )
+                toast(
+                    s(
+                        "Notifikasi room \"${room.displayTitle()}\": " +
+                            roomNotifyModeLabel(effective) + ".",
+                        "Notifications for " +
+                            "\"${room.displayTitle()}\": " +
+                            roomNotifyModeLabel(effective) + "."
+                    )
+                )
+                if (effective != RoomNotifyMode.MUTED) {
+                    requestNotificationPermissionIfNeeded()
+                }
+                render()
+            }
         }
 
         private var lastErrorToastMsg: String = ""
@@ -4030,6 +4307,13 @@ class MainActivity : AppCompatActivity() {
             captureDrafts()
             invalidateRefresh()
             openSlug = room.slug
+            // Looking at this room: background checks advance
+            // its cursor silently instead of alerting, and any
+            // pending alert/unread for it is cleared now. The
+            // cursor itself catches up when the load lands
+            // (refreshDetail marks read up to lastMessageId).
+            RoomNotifyRuntime.openRoomSlug = room.slug
+            RoomNotifyEngine.markRoomRead(this@MainActivity, room.slug)
             room.lastOpenedMs = System.currentTimeMillis()
             modeChoice = room.mode
             info = null
@@ -4080,6 +4364,7 @@ class MainActivity : AppCompatActivity() {
             invalidateRefresh()
             pollHandler.removeCallbacks(pollRunnable)
             openSlug = null
+            RoomNotifyRuntime.openRoomSlug = null
             persistAll()
             render(scrollTop = true)
         }
@@ -4092,6 +4377,7 @@ class MainActivity : AppCompatActivity() {
             // rewritten for older builds.
             persistAll()
             pollHandler.removeCallbacks(pollRunnable)
+            RoomNotifyRuntime.openRoomSlug = null
             if (activeRoomPage === this) activeRoomPage = null
             backCallback?.remove()
             backCallback = null
@@ -4184,11 +4470,47 @@ class MainActivity : AppCompatActivity() {
                 }
                 meta.append("\n").append(room.slug)
                 box.addView(wrapLabel(meta.toString()))
+                val unread = RoomNotifyEngine.unreadFor(
+                    this@MainActivity, room.slug
+                )
+                if (unread > 0) {
+                    box.addView(
+                        wrapLabel(
+                            s(
+                                "🔴 ${roomNotifyBadgeText(unread)} " +
+                                    "pesan belum dibaca",
+                                "🔴 ${roomNotifyBadgeText(unread)} " +
+                                    "unread messages"
+                            ),
+                            color = ink, bold = true
+                        )
+                    )
+                }
                 box.addView(
                     fullButton(
                         s("Buka room", "Open room"), primary = true
                     ) { openRoom(room) }
                 )
+                box.addView(
+                    fullButton(roomNotifyModeButtonText(room)) {
+                        roomNotifyModeDialog(room)
+                    }
+                )
+                if (unread > 0) {
+                    box.addView(
+                        fullButton(
+                            s(
+                                "✓ Tandai sudah dibaca",
+                                "✓ Mark as read"
+                            )
+                        ) {
+                            RoomNotifyEngine.markRoomRead(
+                                this@MainActivity, room.slug
+                            )
+                            render()
+                        }
+                    )
+                }
                 content.addView(box)
             }
         }
@@ -4645,6 +4967,11 @@ class MainActivity : AppCompatActivity() {
                             )
                             rooms.add(room)
                             createTitle = ""
+                            // New room: baseline at 0 so the
+                            // first agent message alerts.
+                            RoomNotifyEngine.baselineRoomIfNew(
+                                this@MainActivity, slug, 0L
+                            )
                             persistAll()
                             setStatus(
                                 s(
@@ -4760,6 +5087,17 @@ class MainActivity : AppCompatActivity() {
                     room.anon = invite.anon
                     joinLink = ""
                     joinName = ""
+                    // Join baseline: history before joining
+                    // never alerts; without last_message_id the
+                    // engine baselines on its first check.
+                    val joinedLastId =
+                        json?.optLong("last_message_id", -1L) ?: -1L
+                    if (joinedLastId >= 0L) {
+                        RoomNotifyEngine.baselineRoomIfNew(
+                            this@MainActivity, room.slug,
+                            joinedLastId
+                        )
+                    }
                     persistAll()
                     setStatus(
                         s(
@@ -4935,6 +5273,11 @@ class MainActivity : AppCompatActivity() {
                         )
                         field.requestFocus()
                     }
+                }
+            )
+            content.addView(
+                fullButton(roomNotifyModeButtonText(room)) {
+                    roomNotifyModeDialog(room)
                 }
             )
 
@@ -9462,6 +9805,10 @@ class MainActivity : AppCompatActivity() {
                 if (code in 200..299) {
                     rooms.remove(room)
                     openSlug = null
+                    RoomNotifyRuntime.openRoomSlug = null
+                    RoomNotifyEngine.removeRoomState(
+                        this@MainActivity, room.slug
+                    )
                     pollHandler.removeCallbacks(pollRunnable)
                     persistAll()
                     announce(
@@ -9495,6 +9842,10 @@ class MainActivity : AppCompatActivity() {
                 if (code in 200..299) {
                     rooms.remove(room)
                     openSlug = null
+                    RoomNotifyRuntime.openRoomSlug = null
+                    RoomNotifyEngine.removeRoomState(
+                        this@MainActivity, room.slug
+                    )
                     pollHandler.removeCallbacks(pollRunnable)
                     persistAll()
                     announce(
@@ -9523,6 +9874,10 @@ class MainActivity : AppCompatActivity() {
         ) {
             rooms.remove(room)
             openSlug = null
+            RoomNotifyRuntime.openRoomSlug = null
+            RoomNotifyEngine.removeRoomState(
+                this@MainActivity, room.slug
+            )
             pollHandler.removeCallbacks(pollRunnable)
             persistAll()
             setStatus(
@@ -9821,7 +10176,17 @@ class MainActivity : AppCompatActivity() {
                             .maxOfOrNull { it.optLong("id", 0L) }
                             ?: lastMessageId
                     }
-                    if (failure == null) detailLoaded = true
+                    if (failure == null) {
+                        detailLoaded = true
+                        // On screen = read: advance the notify
+                        // cursor past everything just shown
+                        // (history on first load, live messages
+                        // on poll) and clear unread/alert.
+                        RoomNotifyEngine.markRoomRead(
+                            this@MainActivity, room.slug,
+                            lastMessageId
+                        )
+                    }
                     if (room.myRole != prevRole ||
                         room.title != prevTitle ||
                         room.closed != prevClosed
@@ -10520,6 +10885,17 @@ class MainActivity : AppCompatActivity() {
         }
         projectsSearchInput = search
         content.addView(search)
+        // Chip filter status + label, geser menyamping.
+        projectsFiltersRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        content.addView(
+            android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(projectsFiltersRow)
+            }
+        )
         val adapter = HubAdapter()
         projectsAdapter = adapter
         val list = ListView(this).apply {
@@ -10545,6 +10921,8 @@ class MainActivity : AppCompatActivity() {
             s("Hapus pencarian", "Clear search")
         ) {
             projectsQuery = ""
+            projectsTagFilter = ""
+            projectsStatusFilter = ""
             projectsSearchInput?.setText("")
             refreshProjects()
         }.apply {
@@ -10581,11 +10959,28 @@ class MainActivity : AppCompatActivity() {
             "Project (${projects.size})",
             "Projects (${projects.size})"
         )
+        // Filter label yang sudah dihapus di mana-mana tidak
+        // boleh mengunci daftar kosong tanpa chip untuk lepas.
+        if (projectsTagFilter.isNotEmpty() &&
+            collectTags(projects).none {
+                it.second == projectsTagFilter
+            }
+        ) {
+            projectsTagFilter = ""
+        }
+        renderProjectFilters()
         val rows = buildProjectRows(
-            projects, hubAccounts(), projectsQuery
+            projects, hubAccounts(), projectsQuery,
+            tagFilter = projectsTagFilter,
+            statusFilter = projectsStatusFilter,
+            expandedDecisions = expandedDecisions,
+            statusText = { chatStatusLabel(it) }
         )
         projectsAdapter?.submit(rows)
-        val noMatch = projectsQuery.isNotBlank() && rows.isEmpty()
+        val filtering = projectsQuery.isNotBlank() ||
+            projectsTagFilter.isNotEmpty() ||
+            projectsStatusFilter.isNotEmpty()
+        val noMatch = filtering && rows.isEmpty()
         projectsEmptyText?.apply {
             visibility = if (noMatch) View.VISIBLE else View.GONE
             text = s(
@@ -10595,11 +10990,90 @@ class MainActivity : AppCompatActivity() {
             )
         }
         projectsClearSearchButton?.visibility =
-            if (projectsQuery.isNotBlank()) {
-                View.VISIBLE
-            } else {
-                View.GONE
+            if (filtering) View.VISIBLE else View.GONE
+    }
+
+    /** Label status manual chat (jalan/selesai/macet). */
+    private fun chatStatusLabel(status: String): String =
+        when (status) {
+            "running" -> s("Jalan", "Running")
+            "done" -> s("Selesai", "Done")
+            "stuck" -> s("Macet", "Stuck")
+            else -> s("Tanpa status", "No status")
+        }
+
+    /** Chip filter status + label tersering di layar Project. */
+    private fun renderProjectFilters() {
+        val row = projectsFiltersRow ?: return
+        row.removeAllViews()
+        fun chip(
+            text: String,
+            active: Boolean,
+            bg: Int? = null,
+            onClick: () -> Unit
+        ) {
+            row.addView(smallButton(text, onClick).apply {
+                textSize = 13f
+                minHeight = dp(44)
+                setPadding(dp(14), dp(4), dp(14), dp(4))
+                background = roundedBg(
+                    when {
+                        active && bg == null -> accent
+                        bg != null -> bg
+                        else -> fillControl
+                    },
+                    980,
+                    if (active) accent else null
+                )
+                if (active && bg == null) {
+                    setTextColor(Color.WHITE)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+            })
+        }
+        chip(
+            s("Semua status", "All statuses"),
+            projectsStatusFilter.isEmpty()
+        ) {
+            projectsStatusFilter = ""
+            refreshProjects()
+        }
+        for (status in CHAT_STATUSES) {
+            chip(
+                chatStatusLabel(status),
+                projectsStatusFilter == status
+            ) {
+                projectsStatusFilter = status
+                refreshProjects()
             }
+        }
+        for ((tag, key, count) in collectTags(projects).take(24)) {
+            chip(
+                "#$tag $count",
+                projectsTagFilter == key,
+                tagChipColor(tag)
+            ) {
+                projectsTagFilter =
+                    if (projectsTagFilter == key) "" else key
+                refreshProjects()
+            }
+        }
+    }
+
+    /** Warna chip label dari hue otomatisnya (alpha supaya
+     *  terbaca di tema terang/gelap). */
+    private fun tagChipColor(tag: String): Int {
+        val hsv = floatArrayOf(
+            tagHue(tag).toFloat(), 0.45f, 0.85f
+        )
+        val base = Color.HSVToColor(hsv)
+        return Color.argb(
+            90, Color.red(base), Color.green(base),
+            Color.blue(base)
+        )
     }
 
     private fun hubSortLabel(sort: HubSort): String = when (sort) {
@@ -10711,6 +11185,11 @@ class MainActivity : AppCompatActivity() {
                         .hashCode().toLong()
                 is OrgRow.ChatRow ->
                     ("chat:" + row.chat.id).hashCode().toLong()
+                is OrgRow.DecisionsHeaderRow ->
+                    ("decisions:" + row.project.id)
+                        .hashCode().toLong()
+                is OrgRow.DecisionRow ->
+                    ("decision:" + row.note.id).hashCode().toLong()
                 is OrgRow.AccountRow ->
                     row.account.id.hashCode().toLong()
                 else -> ("org:" + position).hashCode().toLong()
@@ -10811,6 +11290,10 @@ class MainActivity : AppCompatActivity() {
             )
             is OrgRow.ProjectActionsRow ->
                 projectActionsView(row.project)
+            is OrgRow.DecisionsHeaderRow ->
+                decisionsHeaderView(row.project)
+            is OrgRow.DecisionRow ->
+                decisionRowView(row.project, row.note)
             is OrgRow.ChatRow -> chatRowView(row.project, row.chat)
             is OrgRow.EmptyRow -> label(
                 when (row.kind) {
@@ -10992,6 +11475,147 @@ class MainActivity : AppCompatActivity() {
             return row
         }
 
+        /** Kepala catatan keputusan: judul + jumlah + tombol
+         *  tambah; keadaan kosong menjelaskan dirinya, dan
+         *  >3 catatan bisa dibuka semua. */
+        private fun decisionsHeaderView(project: Project): View {
+            val notes = project.decisions.size
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(28), dp(6), dp(2), dp(2))
+            }
+            val head = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            head.addView(
+                label(
+                    "📌 " + s(
+                        "Catatan keputusan", "Decision notes"
+                    ) + if (notes > 0) " ($notes)" else "",
+                    13f, bold = true, color = inkSecondary
+                ).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                }
+            )
+            head.addView(
+                smallButton(s("+ Catatan", "+ Note")) {
+                    decisionDialog(project, null)
+                }.apply {
+                    textSize = 13f
+                    minHeight = dp(44)
+                    contentDescription = s(
+                        "Tambah catatan keputusan di project " +
+                            project.name,
+                        "Add a decision note to project " +
+                            project.name
+                    )
+                }
+            )
+            box.addView(head)
+            if (notes == 0) {
+                box.addView(
+                    label(
+                        s(
+                            "Belum ada catatan keputusan — " +
+                                "catat keputusanmu biar nanti " +
+                                "ingat alasannya.",
+                            "No decision notes yet — jot down " +
+                                "what you decided so " +
+                                "future-you knows why."
+                        ),
+                        13f, color = inkSecondary
+                    ).apply {
+                        isSingleLine = false
+                        ellipsize = null
+                        setPadding(0, dp(2), dp(8), dp(4))
+                    }
+                )
+            } else if (notes > 3) {
+                val expanded = project.id in expandedDecisions
+                box.addView(
+                    smallButton(
+                        if (expanded) {
+                            s("Lihat lebih sedikit", "Show fewer")
+                        } else {
+                            s(
+                                "Lihat semua $notes catatan",
+                                "Show all $notes notes"
+                            )
+                        }
+                    ) {
+                        if (expanded) {
+                            expandedDecisions.remove(project.id)
+                        } else {
+                            expandedDecisions.add(project.id)
+                        }
+                        refreshProjects()
+                    }.apply {
+                        textSize = 13f
+                        minHeight = dp(44)
+                        background = roundedBg(
+                            Color.TRANSPARENT, 10
+                        )
+                        setTextColor(accent)
+                    }
+                )
+            }
+            return box
+        }
+
+        /** Satu catatan keputusan ringkas + tanggal; ketuk
+         *  mengedit teks utuh, menu untuk edit/hapus. */
+        private fun decisionRowView(
+            project: Project,
+            note: DecisionNote
+        ): View {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(28), dp(2), dp(2), dp(2))
+                minimumHeight = dp(48)
+            }
+            val main = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                addView(
+                    label(decisionSummary(note.text), 14f).apply {
+                        isSingleLine = false
+                        maxLines = 2
+                        ellipsize =
+                            android.text.TextUtils.TruncateAt.END
+                    }
+                )
+                val date = decisionDateText(note)
+                if (date.isNotEmpty()) {
+                    addView(
+                        label(date, 12f, color = inkSecondary)
+                    )
+                }
+            }
+            row.addView(main)
+            row.addView(smallButton("…") {
+                decisionMenuDialog(project, note)
+            }.apply {
+                textSize = 20f
+                minWidth = dp(44)
+                minHeight = dp(44)
+                background = roundedBg(Color.TRANSPARENT, 10)
+                contentDescription = s(
+                    "Menu catatan keputusan",
+                    "Decision note menu"
+                )
+            })
+            row.setOnClickListener {
+                decisionDialog(project, note)
+            }
+            return row
+        }
+
         /** Baris side chat tersimpan: ketuk membuka di akun
          *  terkait (bangun bila tidur), menu untuk edit/pindah/
          *  hapus. Akun hilang ditandai jujur. */
@@ -11038,6 +11662,121 @@ class MainActivity : AppCompatActivity() {
                     ellipsize =
                         android.text.TextUtils.TruncateAt.END
                 })
+                // Meta: pill status manual, chip label berwarna
+                // (ketuk = filter), saran radar akun bila status
+                // belum diisi. Radar sinyal per akun, jadi
+                // sarannya dilabeli sebagai saran — menerapkan
+                // selalu ketukan pengguna.
+                val status = normalizeChatStatus(chat.status)
+                val tags = chat.tags.mapNotNull { cleanTag(it) }
+                val suggestion = if (account == null) {
+                    null
+                } else {
+                    radarSuggestion(
+                        agentTracker.statusFor(
+                            account.id, account.sleeping
+                        ),
+                        status
+                    )
+                }
+                if (status.isNotEmpty() || tags.isNotEmpty() ||
+                    suggestion != null
+                ) {
+                    val meta = LinearLayout(
+                        this@MainActivity
+                    ).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(3), 0, dp(2))
+                    }
+                    fun metaChip(
+                        text: String,
+                        bg: Int,
+                        onClick: () -> Unit
+                    ) {
+                        meta.addView(
+                            smallButton(text, onClick).apply {
+                                textSize = 12f
+                                minHeight = dp(44)
+                                setPadding(
+                                    dp(12), dp(2), dp(12), dp(2)
+                                )
+                                background = roundedBg(bg, 980)
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT
+                                    ).apply { marginEnd = dp(6) }
+                            }
+                        )
+                    }
+                    if (status.isNotEmpty()) {
+                        metaChip(
+                            chatStatusLabel(status),
+                            when (status) {
+                                "running" -> Color.argb(
+                                    45, 0, 113, 227
+                                )
+                                "done" -> Color.argb(
+                                    55, 52, 199, 89
+                                )
+                                else -> Color.argb(
+                                    60, 255, 149, 0
+                                )
+                            }
+                        ) { chatStatusDialog(project, chat) }
+                    }
+                    for (tag in tags) {
+                        metaChip("#$tag", tagChipColor(tag)) {
+                            val key = tagKey(tag)
+                            projectsTagFilter =
+                                if (projectsTagFilter == key) {
+                                    ""
+                                } else {
+                                    key
+                                }
+                            refreshProjects()
+                        }
+                    }
+                    if (suggestion != null) {
+                        metaChip(
+                            s(
+                                "Radar: akun ini kelihatan " +
+                                    "${chatStatusLabel(suggestion)}" +
+                                    " — tandai chat ini?",
+                                "Radar: this account looks " +
+                                    "${chatStatusLabel(suggestion)}" +
+                                    " — mark this chat?"
+                            ),
+                            fillControl
+                        ) {
+                            val capture = captureOrganize()
+                            chat.status = suggestion
+                            saveOrganize()
+                            renderAccounts()
+                            showUndoBar(
+                                s(
+                                    "“${chat.title}” ditandai " +
+                                        chatStatusLabel(suggestion) +
+                                        ".",
+                                    "“${chat.title}” marked " +
+                                        chatStatusLabel(suggestion) +
+                                        "."
+                                ),
+                                capture
+                            )
+                        }
+                    }
+                    addView(
+                        android.widget.HorizontalScrollView(
+                            this@MainActivity
+                        ).apply {
+                            isHorizontalScrollBarEnabled = false
+                            addView(meta)
+                        }
+                    )
+                }
             }
             row.addView(main)
             row.addView(smallButton("…") {
@@ -11561,6 +12300,10 @@ class MainActivity : AppCompatActivity() {
                 "Tambah side chat (tempel link)…",
                 "Add side chat (paste link)…"
             ),
+            s(
+                "Catatan keputusan untuk “${project.name}”",
+                "Decision note for “${project.name}”"
+            ),
             s("Ganti nama project", "Rename project")
         )
         if (index > 0) {
@@ -11588,6 +12331,10 @@ class MainActivity : AppCompatActivity() {
                     "Tambah side chat (tempel link)…",
                     "Add side chat (paste link)…"
                 ) -> sideChatDialog(project, null)
+                s(
+                    "Catatan keputusan untuk “${project.name}”",
+                    "Decision note for “${project.name}”"
+                ) -> decisionDialog(project, null)
                 s("Ganti nama project", "Rename project") ->
                     orgNameDialog(
                         s("Ganti nama project", "Rename project"),
@@ -12406,12 +13153,399 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
+    /** Tanggal catatan keputusan + tanda edit. */
+    private fun decisionDateText(note: DecisionNote): String {
+        if (note.createdAt <= 0L) return ""
+        val format = java.text.SimpleDateFormat(
+            "d MMM yyyy",
+            if (uiLang == UiLanguage.INDONESIAN) {
+                java.util.Locale("id", "ID")
+            } else {
+                java.util.Locale.UK
+            }
+        )
+        val created = format.format(
+            java.util.Date(note.createdAt * 1000L)
+        )
+        return if (note.updatedAt > note.createdAt) {
+            created + s(" · diedit ", " · edited ") +
+                format.format(
+                    java.util.Date(note.updatedAt * 1000L)
+                )
+        } else {
+            created
+        }
+    }
+
+    /** Pilih status manual chat; saran radar ditandai di
+     *  pilihan yang cocok, tidak pernah diterapkan sendiri. */
+    private fun chatStatusDialog(project: Project, chat: SavedChat) {
+        val current = normalizeChatStatus(chat.status)
+        val account = accounts.firstOrNull {
+            it.id == chat.accountId
+        }
+        val suggestion = if (account == null) {
+            null
+        } else {
+            radarSuggestion(
+                agentTracker.statusFor(
+                    account.id, account.sleeping
+                ),
+                current
+            )
+        }
+        val options = CHAT_STATUSES + ""
+        choiceDialog(
+            title = s(
+                "Status “${chat.title}”",
+                "Status of “${chat.title}”"
+            ),
+            message = s(
+                "Status ini kamu yang menentukan. Radar hanya " +
+                    "bisa menyarankan dari keadaan akunnya.",
+                "You decide this status. The radar can only " +
+                    "suggest from the account's state."
+            ),
+            choices = options.map { status ->
+                chatStatusLabel(status) +
+                    if (status == current) {
+                        s(" ✓ sekarang", " ✓ current")
+                    } else {
+                        ""
+                    } +
+                    if (status == suggestion) {
+                        s(
+                            " — saran radar akun",
+                            " — radar suggestion"
+                        )
+                    } else {
+                        ""
+                    }
+            },
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            val status = options[which]
+            if (status == current) return@choiceDialog
+            val capture = captureOrganize()
+            chat.status = status
+            saveOrganize()
+            renderAccounts()
+            showUndoBar(
+                if (status.isEmpty()) {
+                    s(
+                        "Status “${chat.title}” dihapus.",
+                        "Status removed from “${chat.title}”."
+                    )
+                } else {
+                    s(
+                        "“${chat.title}” ditandai " +
+                            "${chatStatusLabel(status)}.",
+                        "“${chat.title}” marked " +
+                            "${chatStatusLabel(status)}."
+                    )
+                },
+                capture
+            )
+        }
+    }
+
+    /** Tambah satu label bebas ke chat. */
+    private fun addTagDialog(project: Project, chat: SavedChat) {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            hint = s("mis. penting", "e.g. important")
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(
+                label(
+                    s(
+                        "Kata bebas, mis. penting, riset, " +
+                            "nunggu. Label sama = warna sama, " +
+                            "ketuk label untuk menyaring " +
+                            "daftar. Maks $MAX_TAG_CHARS " +
+                            "karakter, $MAX_TAGS_PER_CHAT " +
+                            "label per chat.",
+                        "Any word you like, e.g. important, " +
+                            "research, waiting. Same label = " +
+                            "same colour, tap a label to " +
+                            "filter. Max $MAX_TAG_CHARS " +
+                            "characters, $MAX_TAGS_PER_CHAT " +
+                            "labels per chat."
+                    ),
+                    13f, color = inkSecondary
+                ).apply {
+                    isSingleLine = false
+                    ellipsize = null
+                }
+            )
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Label untuk “${chat.title}”",
+                    "Label for “${chat.title}”"
+                )
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val tag = cleanTag(input.text.toString())
+                if (tag == null) {
+                    input.error = s(
+                        "Tulis labelnya dulu (maks " +
+                            "$MAX_TAG_CHARS karakter).",
+                        "Write a label first (max " +
+                            "$MAX_TAG_CHARS characters)."
+                    )
+                    return@setOnClickListener
+                }
+                if (chat.tags.any {
+                        tagKey(it) == tagKey(tag)
+                    }
+                ) {
+                    input.error = s(
+                        "Chat ini sudah punya label itu.",
+                        "This chat already has that label."
+                    )
+                    return@setOnClickListener
+                }
+                if (chat.tags.size >= MAX_TAGS_PER_CHAT) {
+                    input.error = s(
+                        "Chat ini sudah punya label maksimum.",
+                        "This chat already has the maximum " +
+                            "number of labels."
+                    )
+                    return@setOnClickListener
+                }
+                chat.tags.add(tag)
+                saveOrganize()
+                renderAccounts()
+                dialog.dismiss()
+                toast(
+                    s(
+                        "Label “$tag” ditambah ke " +
+                            "“${chat.title}”.",
+                        "Label “$tag” added to “${chat.title}”."
+                    )
+                )
+            }
+    }
+
+    private fun removeTagDialog(project: Project, chat: SavedChat) {
+        val tags = chat.tags.toList()
+        if (tags.isEmpty()) return
+        choiceDialog(
+            title = s("Hapus label…", "Remove label…"),
+            message = s(
+                "Pilih label yang dihapus dari “${chat.title}”.",
+                "Choose the label to remove from “${chat.title}”."
+            ),
+            choices = tags.map { "#$it" },
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            val tag = tags[which]
+            val capture = captureOrganize()
+            chat.tags.removeAll { tagKey(it) == tagKey(tag) }
+            saveOrganize()
+            renderAccounts()
+            showUndoBar(
+                s(
+                    "Label “$tag” dihapus dari “${chat.title}”.",
+                    "Label “$tag” removed from “${chat.title}”."
+                ),
+                capture
+            )
+        }
+    }
+
+    /** Tambah (note=null) / edit catatan keputusan project. */
+    private fun decisionDialog(
+        project: Project,
+        note: DecisionNote?
+    ) {
+        if (isFinishing || isDestroyed) return
+        if (note == null &&
+            project.decisions.size >= MAX_DECISIONS_PER_PROJECT
+        ) {
+            toast(
+                s(
+                    "Project ini sudah punya catatan " +
+                        "keputusan maksimum.",
+                    "That project already has the maximum " +
+                        "number of decision notes."
+                )
+            )
+            return
+        }
+        val input = EditText(this).apply {
+            setText(note?.text ?: "")
+            setSelection(text.length)
+            hint = s(
+                "mis. Pakai harga X — lebih murah dan " +
+                    "cukup bagus.",
+                "e.g. Use price X — cheaper and good enough."
+            )
+            isSingleLine = false
+            minLines = 3
+            minHeight = dp(52)
+            textSize = 16f
+            gravity = Gravity.TOP
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(
+                label(
+                    s(
+                        "Tulis apa yang diputuskan dan " +
+                            "kenapa, pakai katamu sendiri. " +
+                            "Catatan ini nempel di project " +
+                            "ini lengkap dengan tanggalnya. " +
+                            "Maks $MAX_DECISION_CHARS karakter.",
+                        "Write what was decided and why, in " +
+                            "your own words. It stays on " +
+                            "this project with the date. " +
+                            "Max $MAX_DECISION_CHARS characters."
+                    ),
+                    13f, color = inkSecondary
+                ).apply {
+                    isSingleLine = false
+                    ellipsize = null
+                }
+            )
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                if (note == null) {
+                    s(
+                        "Catatan keputusan untuk " +
+                            "“${project.name}”",
+                        "Decision note for “${project.name}”"
+                    )
+                } else {
+                    s(
+                        "Edit catatan keputusan",
+                        "Edit decision note"
+                    )
+                }
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val text = cleanDecision(input.text.toString())
+                if (text == null) {
+                    input.error = s(
+                        "Tulis keputusannya dulu (maks " +
+                            "$MAX_DECISION_CHARS karakter).",
+                        "Write the decision first (max " +
+                            "$MAX_DECISION_CHARS characters)."
+                    )
+                    return@setOnClickListener
+                }
+                val now = System.currentTimeMillis() / 1000L
+                if (note == null) {
+                    project.decisions.add(
+                        DecisionNote(
+                            UUID.randomUUID().toString(),
+                            text, now, now
+                        )
+                    )
+                } else {
+                    note.text = text
+                    // Edit tidak menulis ulang tanggal dibuat.
+                    note.updatedAt = maxOf(now, note.createdAt)
+                }
+                saveOrganize()
+                renderAccounts()
+                dialog.dismiss()
+                toast(
+                    if (note == null) {
+                        s(
+                            "Catatan keputusan tersimpan.",
+                            "Decision note saved."
+                        )
+                    } else {
+                        s(
+                            "Catatan keputusan diperbarui.",
+                            "Decision note updated."
+                        )
+                    }
+                )
+            }
+    }
+
+    private fun decisionMenuDialog(
+        project: Project,
+        note: DecisionNote
+    ) {
+        val choices = listOf(
+            s("Edit catatan…", "Edit note…"),
+            s("Hapus catatan", "Delete note")
+        )
+        choiceDialog(
+            title = decisionSummary(note.text, 60),
+            message = decisionDateText(note),
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            if (which == 0) {
+                decisionDialog(project, note)
+            } else {
+                val capture = captureOrganize()
+                AlertDialog.Builder(this)
+                    .setTitle(
+                        s(
+                            "Hapus catatan keputusan ini?",
+                            "Delete this decision note?"
+                        )
+                    )
+                    .setMessage(decisionSummary(note.text, 200))
+                    .setPositiveButton(s("Hapus", "Delete")) { _, _ ->
+                        project.decisions.removeAll {
+                            it.id == note.id
+                        }
+                        saveOrganize()
+                        renderAccounts()
+                        showUndoBar(
+                            s(
+                                "Catatan keputusan dihapus.",
+                                "Decision note deleted."
+                            ),
+                            capture
+                        )
+                    }
+                    .setNegativeButton(s("Batal", "Cancel"), null)
+                    .show()
+            }
+        }
+    }
+
     private fun chatMenuDialog(project: Project, chat: SavedChat) {
         val index = project.chats.indexOfFirst { it.id == chat.id }
         if (index < 0) return
         val choices = mutableListOf(
-            s("Edit side chat…", "Edit side chat…")
+            s("Edit side chat…", "Edit side chat…"),
+            s("Status…", "Status…"),
+            s("Tambah label…", "Add label…")
         )
+        if (chat.tags.isNotEmpty()) {
+            choices.add(s("Hapus label…", "Remove label…"))
+        }
         if (index > 0) {
             choices.add(s("Pindah lebih awal", "Move earlier"))
         }
@@ -12433,6 +13567,12 @@ class MainActivity : AppCompatActivity() {
             when (choices[which]) {
                 s("Edit side chat…", "Edit side chat…") ->
                     sideChatDialog(project, chat)
+                s("Status…", "Status…") ->
+                    chatStatusDialog(project, chat)
+                s("Tambah label…", "Add label…") ->
+                    addTagDialog(project, chat)
+                s("Hapus label…", "Remove label…") ->
+                    removeTagDialog(project, chat)
                 s("Pindah lebih awal", "Move earlier") -> {
                     project.chats.removeAt(index)
                     project.chats.add(index - 1, chat)
@@ -18641,21 +19781,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun roomNotifyGlobalModeLabel(
+        mode: RoomNotifyMode
+    ): String = when (mode) {
+        RoomNotifyMode.ALL -> s("Semua pesan", "All messages")
+        RoomNotifyMode.MENTIONS -> s(
+            "@mention saja", "@mentions only"
+        )
+        RoomNotifyMode.MUTED -> s("Mati (mute)", "Off (muted)")
+    }
+
+    private fun roomNotifyToneLabel(
+        tone: RoomNotifyTone
+    ): String = when (tone) {
+        RoomNotifyTone.PREMIUM -> s(
+            "Premium (nada Muse Deck)",
+            "Premium (Muse Deck tone)"
+        )
+        RoomNotifyTone.DEFAULT -> s("Nada HP", "Phone tone")
+        RoomNotifyTone.SILENT -> s("Senyap", "Silent")
+    }
+
     private fun notificationsDialog() {
         fun mark(enabled: Boolean): String = if (enabled) " ✓" else ""
+        val roomMode = parseRoomNotifyMode(store.roomNotifyModeRaw)
+        val roomTone = parseRoomNotifyTone(store.roomNotifyToneRaw)
+        val totalUnread = RoomNotifyEngine.totalUnread(this)
         choiceDialog(
             title = s("Notifikasi", "Notifications"),
             message = s(
                 "Notifikasi sistem untuk peristiwa aplikasi. Suara " +
-                    "bawaan menyala. Notifikasi pembaruan berkala diatur " +
-                    "di tab Setelan, lalu Pembaruan. Semua butuh izin notifikasi " +
-                    "Android; menyalakan pilihan di sini akan " +
-                    "memintanya bila belum diberikan.",
+                    "bawaan menyala. Pesan room dicek ±tiap menit " +
+                    "selagi aplikasi hidup dan ±tiap 15 menit saat " +
+                    "aplikasi tertutup (HP hemat baterai bisa " +
+                    "menundanya). Saat VPN diinginkan tapi belum " +
+                    "terbukti terhubung, cek room berhenti — tidak " +
+                    "pernah bocor lewat IP asli. Semua butuh izin " +
+                    "notifikasi Android; menyalakan pilihan di " +
+                    "sini akan memintanya bila belum diberikan." +
+                    if (totalUnread > 0) {
+                        " Sekarang ada $totalUnread pesan room " +
+                            "belum dibaca."
+                    } else {
+                        ""
+                    },
                 "System notifications for app events. Sound is on " +
-                    "by default. Periodic update notifications are " +
-                    "set in the Settings tab, then Updates. All of these need Android's " +
-                    "notification permission; turning an option on " +
-                    "here will ask for it if not yet granted."
+                    "by default. Room messages are checked about " +
+                    "every minute while the app is alive and " +
+                    "about every 15 minutes when it is closed " +
+                    "(battery savers may delay that). While a " +
+                    "VPN is wanted but not proven connected, " +
+                    "room checks pause — never leaking over " +
+                    "your real IP. All of these need Android's " +
+                    "notification permission; turning an option " +
+                    "on here will ask for it if not yet granted." +
+                    if (totalUnread > 0) {
+                        " There are $totalUnread unread room " +
+                            "messages right now."
+                    } else {
+                        ""
+                    }
             ),
             choices = listOf(
                 s(
@@ -18669,43 +19854,243 @@ class MainActivity : AppCompatActivity() {
                     "Agent done / waiting for approval"
                 ) + mark(store.notifyAgentEvents),
                 s("Suara notifikasi", "Notification sound") +
-                    mark(store.notifySound)
+                    mark(store.notifySound),
+                s(
+                    "Pesan room baru (semua room): ",
+                    "New room messages (all rooms): "
+                ) + roomNotifyGlobalModeLabel(roomMode),
+                s(
+                    "Nada pesan room: ",
+                    "Room message tone: "
+                ) + roomNotifyToneLabel(roomTone),
+                s(
+                    "▶ Dengar nada pesan room",
+                    "▶ Hear the room message tone"
+                )
             ),
             negativeLabel = s("Tutup", "Close")
         ) { which ->
-            val turningOn = when (which) {
-                0 -> {
-                    store.notifyVpnEvents = !store.notifyVpnEvents
-                    store.notifyVpnEvents
-                }
-                1 -> {
-                    store.notifyDownloads = !store.notifyDownloads
-                    if (!store.notifyDownloads) {
-                        EventNotifications.cancelDownloadProgress(this)
-                    }
-                    store.notifyDownloads
-                }
-                2 -> {
-                    store.notifyAgentEvents =
-                        !store.notifyAgentEvents
-                    store.notifyAgentEvents
+            when (which) {
+                4 -> roomNotifyGlobalModeDialog()
+                5 -> roomNotifyToneDialog()
+                6 -> {
+                    val played = store.notifySound &&
+                        EventNotifications.previewRoomTone(
+                            this, roomTone
+                        )
+                    toast(
+                        when {
+                            played -> s(
+                                "Itu nada pesan room kamu.",
+                                "That is your room message tone."
+                            )
+                            !store.notifySound -> s(
+                                "Suara notifikasi sedang mati, jadi " +
+                                    "tidak ada nada yang diputar. " +
+                                    "Nyalakan Suara notifikasi dulu.",
+                                "Notification sound is off, so " +
+                                    "no tone was played. Turn " +
+                                    "Notification sound on first."
+                            )
+                            roomTone == RoomNotifyTone.SILENT -> s(
+                                "Nada pesan room sedang Senyap, " +
+                                    "jadi tidak ada bunyi. Pilih " +
+                                    "Premium atau Nada HP dulu.",
+                                "The room tone is Silent, so " +
+                                    "there is no sound. Pick " +
+                                    "Premium or Phone tone first."
+                            )
+                            else -> s(
+                                "Nada tidak diputar — mungkin mode " +
+                                    "Jangan Ganggu (DND) sedang " +
+                                    "aktif, atau HP menolaknya.",
+                                "The tone was not played — Do " +
+                                    "Not Disturb may be on, or " +
+                                    "the phone refused it."
+                            )
+                        }
+                    )
+                    notificationsDialog()
                 }
                 else -> {
-                    store.notifySound = !store.notifySound
-                    store.notifySound
+                    val turningOn = when (which) {
+                        0 -> {
+                            store.notifyVpnEvents =
+                                !store.notifyVpnEvents
+                            store.notifyVpnEvents
+                        }
+                        1 -> {
+                            store.notifyDownloads =
+                                !store.notifyDownloads
+                            if (!store.notifyDownloads) {
+                                EventNotifications
+                                    .cancelDownloadProgress(this)
+                            }
+                            store.notifyDownloads
+                        }
+                        2 -> {
+                            store.notifyAgentEvents =
+                                !store.notifyAgentEvents
+                            store.notifyAgentEvents
+                        }
+                        else -> {
+                            store.notifySound = !store.notifySound
+                            store.notifySound
+                        }
+                    }
+                    if (turningOn &&
+                        Build.VERSION.SDK_INT >= 33 &&
+                        ContextCompat.checkSelfPermission(
+                            this,
+                            android.Manifest.permission
+                                .POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionReturnToDialog = true
+                        eventNotificationPermissionLauncher.launch(
+                            android.Manifest.permission
+                                .POST_NOTIFICATIONS
+                        )
+                    } else {
+                        notificationsDialog()
+                    }
                 }
             }
-            if (turningOn && Build.VERSION.SDK_INT >= 33 &&
+        }
+    }
+
+    /**
+     * Global room alert mode. Per-room choices in the room list
+     * can still override this (including un-muting one room).
+     */
+    private fun roomNotifyGlobalModeDialog() {
+        val current = parseRoomNotifyMode(store.roomNotifyModeRaw)
+        val options = listOf(
+            RoomNotifyMode.ALL,
+            RoomNotifyMode.MENTIONS,
+            RoomNotifyMode.MUTED
+        )
+        fun mark(mode: RoomNotifyMode): String =
+            if (mode == current) " ✓" else ""
+        choiceDialog(
+            title = s(
+                "Pesan room baru (semua room)",
+                "New room messages (all rooms)"
+            ),
+            message = s(
+                "Berlaku untuk semua room, kecuali room yang " +
+                    "kamu atur sendiri di daftar room. Pesanmu " +
+                    "sendiri dan riwayat lama tidak pernah " +
+                    "memberi notifikasi.",
+                "Applies to every room, except rooms you set " +
+                    "yourself in the room list. Your own " +
+                    "messages and old history never alert."
+            ),
+            choices = listOf(
+                s(
+                    "Semua pesan — bunyi tiap pesan baru",
+                    "All messages — alert on every new message"
+                ) + mark(RoomNotifyMode.ALL),
+                s(
+                    "@mention saja — hanya @namamu, @all, atau " +
+                        "balasan untukmu",
+                    "@mentions only — only @yourname, @all, or " +
+                        "replies to you"
+                ) + mark(RoomNotifyMode.MENTIONS),
+                s(
+                    "Mati (mute) — tanpa bunyi/getar, tanda " +
+                        "belum-dibaca tetap dihitung",
+                    "Off (muted) — no sound or vibration, " +
+                        "unread still counts"
+                ) + mark(RoomNotifyMode.MUTED)
+            ),
+            negativeLabel = s("Kembali", "Back"),
+            onCancel = { notificationsDialog() }
+        ) { which ->
+            val picked = options[which]
+            store.roomNotifyModeRaw = picked.name
+            RoomNotifyWorker.syncSchedule(this)
+            toast(
+                s(
+                    "Pesan room: " +
+                        roomNotifyGlobalModeLabel(picked) + ".",
+                    "Room messages: " +
+                        roomNotifyGlobalModeLabel(picked) + "."
+                )
+            )
+            if (picked != RoomNotifyMode.MUTED &&
+                Build.VERSION.SDK_INT >= 33 &&
                 ContextCompat.checkSelfPermission(
-                    this, android.Manifest.permission.POST_NOTIFICATIONS
+                    this,
+                    android.Manifest.permission.POST_NOTIFICATIONS
                 ) != PackageManager.PERMISSION_GRANTED
             ) {
+                notificationPermissionReturnToDialog = true
                 eventNotificationPermissionLauncher.launch(
                     android.Manifest.permission.POST_NOTIFICATIONS
                 )
             } else {
                 notificationsDialog()
             }
+        }
+    }
+
+    /** Room alert tone; picking one previews it right away. */
+    private fun roomNotifyToneDialog() {
+        val current = parseRoomNotifyTone(store.roomNotifyToneRaw)
+        val options = listOf(
+            RoomNotifyTone.PREMIUM,
+            RoomNotifyTone.DEFAULT,
+            RoomNotifyTone.SILENT
+        )
+        fun mark(tone: RoomNotifyTone): String =
+            if (tone == current) " ✓" else ""
+        choiceDialog(
+            title = s("Nada pesan room", "Room message tone"),
+            message = s(
+                "Nada saat pesan room baru masuk. Memilih nada " +
+                    "langsung memutar contohnya. Saklar Suara " +
+                    "notifikasi tetap menang: bila mati, semua " +
+                    "notifikasi senyap.",
+                "The sound when a new room message arrives. " +
+                    "Picking a tone plays it right away. The " +
+                    "Notification sound switch still wins: " +
+                    "when off, every notification is silent."
+            ),
+            choices = listOf(
+                s(
+                    "Premium — nada lembut bawaan Muse Deck",
+                    "Premium — Muse Deck's soft built-in tone"
+                ) + mark(RoomNotifyTone.PREMIUM),
+                s(
+                    "Nada HP — nada notifikasi bawaan HP kamu",
+                    "Phone tone — your phone's default " +
+                        "notification sound"
+                ) + mark(RoomNotifyTone.DEFAULT),
+                s(
+                    "Senyap — notifikasi tampil tanpa bunyi",
+                    "Silent — notifications show without sound"
+                ) + mark(RoomNotifyTone.SILENT)
+            ),
+            negativeLabel = s("Kembali", "Back"),
+            onCancel = { notificationsDialog() }
+        ) { which ->
+            val picked = options[which]
+            store.roomNotifyToneRaw = picked.name
+            if (picked != RoomNotifyTone.SILENT &&
+                store.notifySound
+            ) {
+                EventNotifications.previewRoomTone(this, picked)
+            }
+            toast(
+                s(
+                    "Nada pesan room: " +
+                        roomNotifyToneLabel(picked) + ".",
+                    "Room message tone: " +
+                        roomNotifyToneLabel(picked) + "."
+                )
+            )
+            notificationsDialog()
         }
     }
 
@@ -19441,6 +20826,12 @@ class MainActivity : AppCompatActivity() {
 
         /** Jeda probe radar status agent (round-robin). */
         private const val AGENT_PROBE_MS = 15_000L
+
+        /** Cek pesan room pertama sesudah start (baseline senyap). */
+        private const val ROOM_NOTIFY_FIRST_MS = 15_000L
+
+        /** Jeda cek pesan room selagi proses hidup. */
+        private const val ROOM_NOTIFY_INTERVAL_MS = 60_000L
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val MONITOR_INTERVAL_MS = 20_000L
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
