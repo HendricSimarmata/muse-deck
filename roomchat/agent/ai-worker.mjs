@@ -25,8 +25,10 @@
 // Pending carries a per-lane claim (resident vs backup) so the
 // backup never double-spends AI on work the resident claimed,
 // and takes over when the claim expires (resident dead/blocked).
-// Presence is arbitrated the same way: the backup's "polling"
-// never downgrades a fresh resident ready/stalled claim.
+// Presence is arbitrated by rank (ready > listening > stalled
+// > polling, per-source slots in shared state): the backup's
+// "polling" and a resident "stalled" never downgrade another
+// lane's fresh higher-rank claim.
 // Legacy modes still work: no flag = resident standby, --once
 // alone = one saver pass that skips while a resident holds the
 // lock. Heartbeat "ready" only while room checks pass AND the
@@ -270,39 +272,101 @@ async function rpc(fn, args, { timeoutMs = rpcTimeoutMs, signal } = {}) {
   return r.data;
 }
 let lastHeartbeatNote = null;
-let presenceClaim = null; // {note,source,updated_at,expires_at}
-const freshPresenceClaim = (claim = presenceClaim) =>
-  claim?.note && claim.expires_at > Date.now() ? claim : null;
-function diskPresenceClaim() {
-  if (!statePath) return presenceClaim;
+let lastOwnNote = null;
+// Presence rank arbitration (mirror of roomchat.mjs): each
+// source keeps its own slot in presence_claims; presence_claim
+// is the winner by rank ready > listening > stalled > polling
+// among fresh claims. A saver "polling" or a resident "stalled"
+// never downgrades another lane's fresh ready/listening, and
+// the same source always downgrades itself.
+const PRESENCE_RANK = { ready: 4, listening: 3, stalled: 2,
+  polling: 1 };
+const presenceRank = (note) => PRESENCE_RANK[note] || 0;
+let presenceClaims = {}; // source -> {note,source,updated_at,expires_at}
+let presenceClaim = null; // arbitrated winner
+function foldPresenceClaim(claims, raw) {
+  if (!raw || typeof raw !== "object") return claims;
+  if (!(raw.note === null || presenceRank(raw.note) > 0)) {
+    return claims;
+  }
+  if (!Number.isFinite(raw.updated_at)) return claims;
+  const c = { note: raw.note,
+    source: typeof raw.source === "string" && raw.source
+      ? raw.source : "unknown",
+    updated_at: raw.updated_at,
+    expires_at: Number.isFinite(raw.expires_at)
+      ? raw.expires_at : 0 };
+  const prev = claims[c.source];
+  if (!prev || c.updated_at > prev.updated_at ||
+      (c.updated_at === prev.updated_at &&
+        presenceRank(c.note) < presenceRank(prev.note))) {
+    claims[c.source] = c;
+  }
+  return claims;
+}
+function presenceClaimsOf(entry) {
+  const claims = {};
+  const map = entry?.presence_claims;
+  if (map && typeof map === "object" && !Array.isArray(map)) {
+    for (const c of Object.values(map)) foldPresenceClaim(claims, c);
+  }
+  return foldPresenceClaim(claims, entry?.presence_claim);
+}
+function mergePresenceClaims(...entries) {
+  const claims = {};
+  for (const entry of entries) {
+    for (const c of Object.values(presenceClaimsOf(entry))) {
+      foldPresenceClaim(claims, c);
+    }
+  }
+  return claims;
+}
+function presenceWinner(claims, now = Date.now()) {
+  const all = Object.values(claims || {});
+  const fresh = all.filter((c) => c.note && c.expires_at > now);
+  if (fresh.length) {
+    return fresh.sort((a, b) =>
+      presenceRank(b.note) - presenceRank(a.note) ||
+      b.updated_at - a.updated_at)[0];
+  }
+  return all.sort((a, b) => b.updated_at - a.updated_at ||
+    presenceRank(a.note) - presenceRank(b.note))[0] || null;
+}
+const freshPresenceClaim = () => {
+  const winner = presenceWinner(presenceClaims);
+  return winner?.note && winner.expires_at > Date.now()
+    ? winner : null;
+};
+function setPresenceSlot(note, source) {
+  presenceClaims[source] = note === null
+    ? { note: null, source, updated_at: Date.now(), expires_at: 0 }
+    : { note, source, updated_at: Date.now(),
+        expires_at: Date.now() + PRESENCE_CLAIM_MS };
+  presenceClaim = presenceWinner(presenceClaims);
+}
+function diskPresenceClaims() {
+  if (!statePath) return presenceClaims;
   try {
     const doc = readStateDoc();
-    const saved = doc?.rooms?.[stateKey]?.presence_claim;
-    if (saved && (saved.updated_at || 0) >
-        (presenceClaim?.updated_at || 0)) presenceClaim = saved;
+    const saved = doc?.rooms?.[stateKey];
+    if (saved) {
+      presenceClaims = mergePresenceClaims(saved,
+        { presence_claims: presenceClaims,
+          presence_claim: presenceClaim });
+      presenceClaim = presenceWinner(presenceClaims);
+    }
   } catch {}
-  return presenceClaim;
+  return presenceClaims;
 }
-const heartbeat = async (note) => {
-  // Both-active arbitration: the scheduled backup's "polling"
-  // never downgrades a fresh resident claim — it restores the
-  // resident note (join/post wipe it server-side) instead.
-  if (once && both && note === "polling") {
-    const claim = freshPresenceClaim(diskPresenceClaim());
-    if (claim) note = claim.note;
-  }
-  if (!once) {
-    presenceClaim = { note, source: "ai-worker",
-      updated_at: Date.now(),
-      expires_at: Date.now() + PRESENCE_CLAIM_MS };
-    saveState();
-  } else if (note === "polling") {
-    // No resident alive: clear any stale claim so polling is
-    // the honest presence other lanes arbitrate against.
-    presenceClaim = { note: null, source: lane,
-      updated_at: Date.now(), expires_at: 0 };
-    saveState();
-  }
+const heartbeat = async (ownNote) => {
+  lastOwnNote = ownNote;
+  // Arbitrate against shared state first (saver polling and
+  // resident stalled included, with or without --both), record
+  // my slot, then heartbeat the winner.
+  diskPresenceClaims();
+  setPresenceSlot(ownNote, lane);
+  saveState();
+  const note = freshPresenceClaim()?.note || ownNote;
   try {
     await rpc("roomchat_heartbeat", { p_status: "online", p_note: note });
     lastHeartbeatNote = note;
@@ -324,7 +388,7 @@ const healthNote = () =>
   Date.now() - lastPassOkAt > stallMs ? "stalled" : "ready";
 const heartbeatIfChanged = async () => {
   const note = once ? "polling" : healthNote();
-  if (note !== lastHeartbeatNote) await heartbeat(note);
+  if (note !== lastOwnNote) await heartbeat(note);
 };
 
 // --- state: pending-unreplied, cursor, cap ---------------------------
@@ -615,12 +679,12 @@ function saveState(attempt = 0) {
       ? disk.counted_through : -1;
     const capFromDisk = diskCounted > countedThrough &&
       Number.isInteger(disk.agentPosts);
-    const mergedClaim =
-      (disk.presence_claim?.updated_at || 0) >
-        (presenceClaim?.updated_at || 0)
-        ? disk.presence_claim : presenceClaim;
+    const mergedClaims = mergePresenceClaims(disk,
+      { presence_claims: presenceClaims,
+        presence_claim: presenceClaim });
+    const mergedClaim = presenceWinner(mergedClaims);
     const entry = { ...disk, room: cfg.room, name: cfg.name,
-      presence_claim: mergedClaim,
+      presence_claim: mergedClaim, presence_claims: mergedClaims,
       cursor: mergedCursor, handled_cursor: mergedHandled,
       pending: mergedPending, acked_ids: [...tomb].slice(-500),
       roles: { ...(disk.roles || {}), ...roles },
@@ -651,6 +715,7 @@ function saveState(attempt = 0) {
     cursor = mergedCursor;
     handledCursor = mergedHandled;
     pending = mergedPending;
+    presenceClaims = mergedClaims;
     presenceClaim = mergedClaim;
     dropPendingIds = null; // consumed; id reuse must not re-drop
     ackedIds = entry.acked_ids;
@@ -1176,15 +1241,19 @@ let stopping = false;
 let stopPromise = null;
 async function stopCleanly() {
   stopping = true;
-  if (!once) {
-    presenceClaim = { note: null, source: "ai-worker",
-      updated_at: Date.now(), expires_at: 0 };
-    saveState();
-  }
+  // Clear only my slot: another lane's fresh claim keeps
+  // presence online at its arbitrated note.
+  diskPresenceClaims();
+  setPresenceSlot(null, lane);
+  saveState();
+  const remaining = freshPresenceClaim();
   shutdown.abort();
-  // Presence must not claim ready after we are gone.
-  await rpc("roomchat_heartbeat", { p_status: "offline", p_note: "" },
-    { timeoutMs: 2000, signal: null }).catch(() => {});
+  // Presence must not claim ready after we are gone — unless
+  // another lane is still there to be ready.
+  await rpc("roomchat_heartbeat", {
+    p_status: remaining ? "online" : "offline",
+    p_note: remaining ? remaining.note : "",
+  }, { timeoutMs: 2000, signal: null }).catch(() => {});
   releaseWorkerLock();
 }
 // The main flow awaits stopPromise before exiting: otherwise the
@@ -1319,10 +1388,10 @@ async function initState(joined) {
     if (saved.roles && typeof saved.roles === "object") {
       roles = { ...saved.roles };
     }
-    if (saved.presence_claim &&
-        Number.isFinite(saved.presence_claim.updated_at)) {
-      presenceClaim = saved.presence_claim;
-    }
+    presenceClaims = mergePresenceClaims(saved,
+      { presence_claims: presenceClaims,
+        presence_claim: presenceClaim });
+    presenceClaim = presenceWinner(presenceClaims);
     recent = pending.map((m) => ({ id: m.id, from: m.from,
       body: m.body || "", reply_to: m.reply_to ?? null }));
     if (Number.isInteger(saved.agentPosts) &&

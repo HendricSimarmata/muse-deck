@@ -1065,14 +1065,35 @@ function friendly(e: unknown): string {
  *  never appeared until an app restart. A media chunk is 512 KiB
  *  (~700 KB base64 on the wire), so 15 s demanded ~370 kbps
  *  sustained and aborted healthy slow transfers mid-chunk; a
- *  download then restarted from chunk 0. Finish assembles and
- *  hashes up to 25 MB server-side, so it gets more than a poll
- *  but less than a chunk transfer. */
+ *  download then restarted from chunk 0. Finish hashes up to
+ *  25 MB server-side and begin may sweep expired uploads, so both
+ *  get more than a poll; finish matches a chunk transfer so the
+ *  client never aborts a finalize the server is still completing
+ *  (the abort-then-retry path exists, but only as a fallback). */
 export function rpcTimeoutMs(fn: string): number {
   if (fn === "roomchat_media_chunk" ||
-      fn === "roomchat_media_get_chunk") return 120_000;
-  if (fn === "roomchat_media_finish") return 60_000;
+      fn === "roomchat_media_get_chunk" ||
+      fn === "roomchat_media_finish") return 120_000;
+  if (fn === "roomchat_media_begin") return 60_000;
   return 15_000;
+}
+
+/** Media upload failures worth an automatic retry. The retry
+ *  re-runs media_begin with the same client_id, which is
+ *  idempotent: duplicate if finish already committed (response
+ *  lost), resume at next_seq if it rolled back (statement
+ *  timeout — the bulk-attach finalize bug), fresh upload if it
+ *  expired meanwhile. Validation/observer/closed/relay/sha/magic
+ *  rejections would fail identically, so they surface at once. */
+export function isRetryableMediaError(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null)?.status;
+  const detail = String(
+    (e as { detail?: unknown } | null)?.detail ??
+    (e instanceof Error ? e.message : e ?? ""));
+  if (status === 0) return true; // network drop / client abort
+  if (typeof status === "number" && status >= 500) return true;
+  return /statement timeout|canceling statement|start again|media upload not found/i
+    .test(detail);
 }
 
 async function rpc(store: RoomStore, fn: string, body: Record<string, unknown>) {
@@ -3091,27 +3112,43 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   ) {
     const buf = await att.file.arrayBuffer();
     const sha = await sha256Hex(buf);
-    const begin = await rpc(store, "roomchat_media_begin", {
-      ...auth(entry),
-      p_kind: att.kind, p_mime: att.mime,
-      p_file_name: att.file.name, p_size: att.file.size,
-      p_sha256: sha, p_caption: caption, p_client_id: att.clientId,
-    }) as { duplicate?: boolean; upload_id?: string; next_seq?: number };
-    if (begin.duplicate) { onPercent(100); return; }
     const bytes = new Uint8Array(buf);
     const chunks = Math.ceil(bytes.length / MEDIA_CHUNK);
-    // Resume: the server tells us the first missing chunk, so a
-    // retry after a network drop does not re-upload everything.
-    for (let seq = begin.next_seq ?? 0; seq < chunks; seq++) {
-      await rpc(store, "roomchat_media_chunk", {
-        ...auth(entry), p_upload_id: begin.upload_id, p_seq: seq,
-        p_data_b64: bytesToB64(bytes.subarray(seq * MEDIA_CHUNK, (seq + 1) * MEDIA_CHUNK)),
-      });
-      onPercent(Math.round(((seq + 1) / chunks) * 100));
+    // Bounded retry of the whole begin -> chunk* -> finish attempt.
+    // Re-beginning with the same client_id is idempotent (duplicate
+    // if finish committed but its response was lost, resume at
+    // next_seq if a statement timeout rolled it back), so a
+    // transient finalize failure no longer strands a bulk queue
+    // on manual resend. Non-transient rejections surface at once.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const begin = await rpc(store, "roomchat_media_begin", {
+          ...auth(entry),
+          p_kind: att.kind, p_mime: att.mime,
+          p_file_name: att.file.name, p_size: att.file.size,
+          p_sha256: sha, p_caption: caption, p_client_id: att.clientId,
+        }) as { duplicate?: boolean; upload_id?: string; next_seq?: number };
+        if (begin.duplicate) { onPercent(100); return; }
+        // Resume: the server tells us the first missing chunk, so a
+        // retry after a network drop does not re-upload everything.
+        const startSeq = begin.next_seq ?? 0;
+        onPercent(Math.round((startSeq / chunks) * 100));
+        for (let seq = startSeq; seq < chunks; seq++) {
+          await rpc(store, "roomchat_media_chunk", {
+            ...auth(entry), p_upload_id: begin.upload_id, p_seq: seq,
+            p_data_b64: bytesToB64(bytes.subarray(seq * MEDIA_CHUNK, (seq + 1) * MEDIA_CHUNK)),
+          });
+          onPercent(Math.round(((seq + 1) / chunks) * 100));
+        }
+        await rpc(store, "roomchat_media_finish", {
+          ...auth(entry), p_upload_id: begin.upload_id,
+        });
+        return;
+      } catch (e) {
+        if (attempt >= 3 || !isRetryableMediaError(e)) throw e;
+        await new Promise((r) => setTimeout(r, attempt * 1000));
+      }
     }
-    await rpc(store, "roomchat_media_finish", {
-      ...auth(entry), p_upload_id: begin.upload_id,
-    });
   }
 
   async function sendMedia(entry: RoomEntry, caption: string) {

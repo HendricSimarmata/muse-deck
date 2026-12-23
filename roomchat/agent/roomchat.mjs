@@ -102,8 +102,11 @@ Commands:
         [--note polling|keep] [--lane scheduled]
       Both-active backup lane: runs every 1 minute alongside the
       per-second standby (daemon/wait), sharing the same --state
-      cursor/pending. A fresh standby presence claim is never
-      downgraded to "polling"; pending claimed by the standby
+      cursor/pending. Presence arbitrates by rank ready >
+      listening > stalled > polling per source slot in shared
+      state: no lane (backup polling, no-AI daemon listening,
+      explicit --note) downgrades a fresh higher-rank claim;
+      pending claimed by the standby
       lane is reported claimed_ids (skip it), unclaimed/expired
       pending is actionable_ids. --single-flight skips an
       overlapping scheduled check cleanly.
@@ -167,7 +170,7 @@ Commands:
       wakes an agent to reply+ack. Dead room stops the daemon.
       status/stop are local (no token needed).
   listen [--after <message-id>] [--interval <seconds>]
-         [--heartbeat-interval <seconds>]
+         [--heartbeat-interval <seconds>] [--state <state-file>]
       LEGACY background watch (agents: use wait instead — a
       background listener does not wake your turn): heartbeat note "listening" immediately and every
       <=30s (default 20s), independent of message checks; poll for
@@ -182,7 +185,7 @@ Commands:
       and exit 0. Joining without listen means nobody is listening:
       presence decays to offline within 90s.
   poll [--after <message-id>] [--interval <seconds>]
-       [--heartbeat-interval <seconds>]
+       [--heartbeat-interval <seconds>] [--state <state-file>]
       Human-readable watch: keep printing new messages (default every
       10s, min 5s), heartbeat note "listening" immediately and every
       <=30s independent of checks, retry transient errors with
@@ -196,8 +199,12 @@ Commands:
   task-delete <task-id>
   presence
       List active members with online state (seen within 90s, not offline).
-  heartbeat [--status online|busy|away|offline] [--note <text>] [--watch <seconds>]
-      Send presence once, or repeat every <seconds> with --watch (min 15s).
+  heartbeat [--status online|busy|away|offline] [--note <text>]
+            [--watch <seconds>] [--state <state-file>]
+      Send presence once, or repeat every <seconds> with --watch
+      (min 15s). With --state the note arbitrates by rank
+      against other lanes' fresh claims, and offline only lands
+      when no other lane remains fresh.
       Ending a session: heartbeat --status offline.
   remove <member-name>
       Owner only. Revoke a member; their TOKEN dies immediately.
@@ -459,6 +466,25 @@ async function sendFile(cfg, flags, path) {
   }
   const data = await readFile(path);
   const sha256 = createHash('sha256').update(data).digest('hex');
+  // Transient failure (statement timeout on a big finish, network
+  // drop) retries the whole attempt: media_begin with the same
+  // client_id resumes or returns the finished duplicate, so a
+  // finish that committed but whose response was lost never
+  // double-posts. Validation/observer/closed errors surface at once.
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await sendFileAttempt(cfg, flags, path,
+        { kind, mime, data, sha256 });
+    } catch (err) {
+      const retryable = /statement timeout|canceling statement|start again|media upload not found|fetch failed|network|ECONNRESET|ETIMEDOUT/i
+        .test(String(err?.message ?? err));
+      if (attempt >= 3 || !retryable) throw err;
+      await new Promise((r) => setTimeout(r, attempt * 1000));
+    }
+  }
+}
+
+async function sendFileAttempt(cfg, flags, path, { kind, mime, data, sha256 }) {
   const begin = await rpc(cfg, 'roomchat_media_begin', {
     ...authArgs(cfg),
     p_kind: kind,
@@ -657,13 +683,20 @@ async function memberRoles(cfg, opts = {}) {
 // foreground wait / ai-worker resident) AND a per-minute scheduled
 // backup lane (check / ai-worker --once --both) run at the same
 // time on the SAME --state entry. Two races must not bite:
-// 1) Presence: the backup's "polling" heartbeat must never
-//    downgrade a live standby's ready/listening/stalled note.
-//    The standby writes a presence_claim (note + expiry) into the
-//    shared state entry on every heartbeat; the backup lane
-//    honours a fresh claim and only claims "polling" when the
-//    claim is expired/absent (standby really gone — then polling
-//    is the honest note).
+// 1) Presence: no lane's heartbeat may downgrade a fresh
+//    higher-rank lane. Live bug: a no-AI daemon heartbeating
+//    "listening" overwrote the wait standby's "ready", so agents
+//    that would reply showed "listening — may not reply". Each
+//    source keeps its own slot in presence_claims (note +
+//    expiry); the shared presence_claim is the arbitrated
+//    winner by rank ready > listening > stalled > polling
+//    among fresh claims (newest breaks rank ties), never by
+//    newest writer alone. The same source always downgrades
+//    itself (ready -> stalled when its checks fail); an expired
+//    higher claim yields to the next lane still alive. Every
+//    heartbeat sends the arbitrated winner, not the lane's own
+//    note, and shutdown only goes offline when no other lane's
+//    fresh claim remains.
 // 2) Double reply work: pending carries a per-lane claim with an
 //    expiry. The lane that delivers/starts work claims it; other
 //    lanes see claimed_ids and skip; an expired claim (lane died
@@ -709,18 +742,117 @@ const actionableIds = (entry, lane, canReply = true) => canReply
   : [];
 const blockedIds = (entry) => entry.pending
   .filter((m) => m.blocked_at).map((m) => m.id);
+const PRESENCE_RANK = { ready: 4, listening: 3, stalled: 2,
+  polling: 1 };
+const presenceRank = (note) => PRESENCE_RANK[note] || 0;
+function validPresenceClaim(c) {
+  if (!c || typeof c !== 'object') return null;
+  if (!(c.note === null || presenceRank(c.note) > 0)) return null;
+  if (!Number.isFinite(c.updated_at)) return null;
+  return { note: c.note,
+    source: typeof c.source === 'string' && c.source
+      ? c.source : 'unknown',
+    updated_at: c.updated_at,
+    expires_at: Number.isFinite(c.expires_at) ? c.expires_at : 0 };
+}
+// Per-source slots from an entry, folding the legacy single
+// presence_claim in as its source's slot (old state files and
+// old writers). Same source: newest wins; a same-millisecond
+// downgrade/clear (lower rank) is the later intent and wins.
+function foldPresenceClaim(claims, raw) {
+  const c = validPresenceClaim(raw);
+  if (!c) return claims;
+  const prev = claims[c.source];
+  if (!prev || c.updated_at > prev.updated_at ||
+      (c.updated_at === prev.updated_at &&
+        presenceRank(c.note) < presenceRank(prev.note))) {
+    claims[c.source] = c;
+  }
+  return claims;
+}
+function presenceClaimsOf(entry) {
+  const claims = {};
+  const map = entry?.presence_claims;
+  if (map && typeof map === 'object' && !Array.isArray(map)) {
+    for (const c of Object.values(map)) foldPresenceClaim(claims, c);
+  }
+  return foldPresenceClaim(claims, entry?.presence_claim);
+}
+function mergePresenceClaims(...entries) {
+  const claims = {};
+  for (const entry of entries) {
+    for (const c of Object.values(presenceClaimsOf(entry))) {
+      foldPresenceClaim(claims, c);
+    }
+  }
+  return claims;
+}
+// Winner: highest rank among fresh claims (newest breaks ties);
+// with nothing fresh, the newest claim/tombstone stands so an
+// expired or cleared note is never resurrected by an older one.
+function presenceWinner(claims, now = Date.now()) {
+  const all = Object.values(claims || {});
+  const fresh = all.filter((c) => c.note && c.expires_at > now);
+  if (fresh.length) {
+    return fresh.sort((a, b) =>
+      presenceRank(b.note) - presenceRank(a.note) ||
+      b.updated_at - a.updated_at)[0];
+  }
+  return all.sort((a, b) => b.updated_at - a.updated_at ||
+    presenceRank(a.note) - presenceRank(b.note))[0] || null;
+}
+function applyPresenceClaims(entry, claims) {
+  entry.presence_claims = claims;
+  entry.presence_claim = presenceWinner(claims);
+  return entry.presence_claim;
+}
 function presenceClaimFresh(entry, now = Date.now()) {
-  const c = entry?.presence_claim;
-  return Boolean(c?.note && c.expires_at > now) ? c : null;
+  const winner = presenceWinner(presenceClaimsOf(entry), now);
+  return winner?.note && winner.expires_at > now ? winner : null;
+}
+// A fresh winner above polling means a standby lane is alive;
+// a polling winner is only the backup lane itself.
+function standbyClaimFresh(entry, now = Date.now()) {
+  const winner = presenceClaimFresh(entry, now);
+  return winner && winner.note !== 'polling' ? winner : null;
 }
 function setPresenceClaim(entry, note, source) {
   const now = Date.now();
-  entry.presence_claim = { note, source, updated_at: now,
+  const claims = presenceClaimsOf(entry);
+  claims[source] = { note, source, updated_at: now,
     expires_at: now + PRESENCE_CLAIM_MS };
+  return applyPresenceClaims(entry, claims);
 }
 function clearPresenceClaim(entry, source) {
-  entry.presence_claim = { note: null, source,
+  const claims = presenceClaimsOf(entry);
+  claims[source] = { note: null, source,
     updated_at: Date.now(), expires_at: 0 };
+  return applyPresenceClaims(entry, claims);
+}
+// One-shot lanes (check/post/heartbeat/listen tick): record my
+// slot in shared state, merge, and return the arbitrated winner
+// to heartbeat. Without --state there is no shared truth to
+// arbitrate against, so the note stands as given.
+async function arbitratePresenceNote(cfg, statePath, note, source) {
+  if (!statePath) return { note, claim: null };
+  const { entry } = await loadStateEntry(statePath, cfg)
+    .catch(() => ({ entry: null }));
+  if (!entry) return { note, claim: null };
+  setPresenceClaim(entry, note, source);
+  const saved = await saveStateEntry(statePath, cfg, entry)
+    .catch(() => entry);
+  const winner = presenceClaimFresh(saved);
+  return { note: winner?.note || note, claim: winner };
+}
+async function clearPresenceSlot(cfg, statePath, source) {
+  if (!statePath) return null;
+  const { entry } = await loadStateEntry(statePath, cfg)
+    .catch(() => ({ entry: null }));
+  if (!entry) return null;
+  clearPresenceClaim(entry, source);
+  const saved = await saveStateEntry(statePath, cfg, entry)
+    .catch(() => entry);
+  return presenceClaimFresh(saved);
 }
 function canReplyFor({ mode, turn, designated, name, role, roles = {} }) {
   return role === 'owner' || (role !== 'observer' &&
@@ -950,7 +1082,14 @@ async function runWatch(cfg, flags, { listenMode }) {
     if (stopping) return;
     const startedAt = Date.now();
     try {
-      await sendHeartbeat('online', watchNote());
+      // With --state, arbitrate: this legacy listener's
+      // listening/stalled must never downgrade a standby's
+      // fresh ready in shared state.
+      const { note } = await arbitratePresenceNote(
+        cfg, flags.state || null, watchNote(),
+        listenMode ? 'listen' : 'poll');
+      if (stopping) return;
+      await sendHeartbeat('online', note);
       heartbeatFailures = 0;
       scheduleHeartbeat(Math.max(0, heartbeatMs - (Date.now() - startedAt)));
     } catch (err) {
@@ -1133,11 +1272,18 @@ async function runWatch(cfg, flags, { listenMode }) {
       // Let any in-flight online heartbeat settle (it was aborted on
       // signal) so it cannot land after the offline one.
       if (heartbeatInFlight) await heartbeatInFlight.catch(() => {});
+      // Clear only my slot: another lane's fresh claim keeps
+      // presence online at its arbitrated note.
+      const remaining = await clearPresenceSlot(
+        cfg, flags.state || null, listenMode ? 'listen' : 'poll')
+        .catch(() => null);
       try {
         await rpc(
           cfg,
           'roomchat_heartbeat',
-          { ...authArgs(cfg), p_status: 'offline', p_note: '' },
+          { ...authArgs(cfg),
+            p_status: remaining ? 'online' : 'offline',
+            p_note: remaining ? remaining.note : '' },
           { timeoutMs: OFFLINE_RPC_TIMEOUT_MS },
         );
       } catch (err) {
@@ -1342,7 +1488,8 @@ function freshEntry(cfg) {
   return {
     room: cfg.room, name: cfg.name, cursor: null, handled_cursor: null,
     pending: [], acked_ids: [], roles: {},
-    presence_claim: null, deadlock_escalation: null,
+    presence_claim: null, presence_claims: {},
+    deadlock_escalation: null,
     messages_since_report: 0, errors_since_report: 0,
     last_report_at: Date.now(), standby_since: Date.now(),
     reports_total: 0, last_report: null,
@@ -1386,13 +1533,9 @@ function normalizeEntry(cfg, raw) {
   if (!entry.last_report || typeof entry.last_report !== 'object') {
     entry.last_report = null;
   }
-  const pc = entry.presence_claim;
-  if (!pc || typeof pc !== 'object' ||
-      !(pc.note === null ||
-        ['ready', 'listening', 'stalled'].includes(pc.note)) ||
-      !Number.isFinite(pc.updated_at)) {
-    entry.presence_claim = null;
-  }
+  // Recompute the arbitrated winner from the per-source slots:
+  // a stale presence_claim field must not outrank a fresh ready.
+  applyPresenceClaims(entry, presenceClaimsOf(entry));
   const de = entry.deadlock_escalation;
   if (!de || typeof de !== 'object' || typeof de.key !== 'string' ||
       !Number.isFinite(de.at)) {
@@ -1543,13 +1686,13 @@ async function saveStateEntry(statePath, cfg, entry, opts = {}) {
             Math.min(disk.standby_since, entry.standby_since || Infinity);
         }
         merged.roles = { ...disk.roles, ...entry.roles };
-        // Presence claim / deadlock escalation: newest writer
-        // wins, so a stale lane saving late cannot resurrect an
-        // expired standby note or re-escalate a known deadlock.
-        merged.presence_claim =
-          (disk.presence_claim?.updated_at || 0) >
-            (entry.presence_claim?.updated_at || 0)
-            ? disk.presence_claim : entry.presence_claim;
+        // Presence claims merge per source (newest slot wins)
+        // and the winner is recomputed by rank, so a stale lane
+        // saving late cannot downgrade a fresh ready to its own
+        // listening/polling. Deadlock escalation: newest wins,
+        // so a stale lane cannot re-escalate a known deadlock.
+        applyPresenceClaims(merged,
+          mergePresenceClaims(disk, entry));
         merged.deadlock_escalation =
           (disk.deadlock_escalation?.at || 0) >
             (entry.deadlock_escalation?.at || 0)
@@ -1788,12 +1931,15 @@ async function runWait(cfg, flags) {
   const heartbeatNow = async () => {
     const note = healthNote();
     try {
-      await heartbeat('online', note);
-      lastHeartbeatNote = note;
-      // Both-active presence claim: the 1-minute backup lane
-      // reads this from shared state and must not downgrade it.
+      // Claim + merge first, then heartbeat the arbitrated
+      // winner: a stalled wait must not downgrade a daemon's
+      // fresh listening, and a ready wait must not be hidden
+      // by the daemon's listening either.
       setPresenceClaim(entry, note, 'wait');
       await saveState();
+      const winner = presenceClaimFresh(entry)?.note || note;
+      await heartbeat('online', winner);
+      lastHeartbeatNote = note;
     } catch (err) {
       if (isDeadError(err)) markDead(err.message);
       else entry.errors_since_report += 1;
@@ -1837,10 +1983,11 @@ async function runWait(cfg, flags) {
       let next = heartbeatMs;
       try {
         const note = healthNote();
-        await heartbeat('online', note);
-        lastHeartbeatNote = note;
         setPresenceClaim(entry, note, 'wait');
         await saveState();
+        const winner = presenceClaimFresh(entry)?.note || note;
+        await heartbeat('online', winner);
+        lastHeartbeatNote = note;
       }
       catch (err) {
         if (isDeadError(err)) { markDead(err.message); return; }
@@ -2270,10 +2417,12 @@ async function runWait(cfg, flags) {
               entry.errors_since_report,
               reloaded.entry.errors_since_report || 0),
           };
+          const mergedClaims =
+            mergePresenceClaims(reloaded.entry, entry);
           entry = { ...reloaded.entry, ...counters,
             last_report_at: Math.max(entry.last_report_at || 0,
-              reloaded.entry.last_report_at || 0),
-            presence_claim: entry.presence_claim };
+              reloaded.entry.last_report_at || 0) };
+          applyPresenceClaims(entry, mergedClaims);
           cursor = Math.max(cursor, entry.cursor ?? 0);
         }
       }
@@ -2351,13 +2500,18 @@ async function runWait(cfg, flags) {
         Math.max(0, deadline - Date.now()), msUntilReport()));
     }
     if (deadReason) { await finishDead(); return; }
-    // Signal: mark offline so presence never claims ready falsely.
+    // Signal: clear only my slot. Go offline only when no
+    // other lane's fresh claim remains — a live daemon must
+    // not be marked offline by this wait exiting.
     clearPresenceClaim(entry, 'wait');
     await saveState().catch(() => {});
+    const remaining = presenceClaimFresh(entry);
     try {
-      await rpc(cfg, 'roomchat_heartbeat',
-        { ...authArgs(cfg), p_status: 'offline', p_note: '' },
-        { timeoutMs: OFFLINE_RPC_TIMEOUT_MS });
+      await rpc(cfg, 'roomchat_heartbeat', {
+        ...authArgs(cfg),
+        p_status: remaining ? 'online' : 'offline',
+        p_note: remaining ? remaining.note : '',
+      }, { timeoutMs: OFFLINE_RPC_TIMEOUT_MS });
     } catch { /* presence decays in 90s regardless */ }
     process.exitCode = 130;
   } finally {
@@ -2894,16 +3048,29 @@ async function daemonWorker(cfg, flags) {
     : aiReply ? (aiHealthy ? 'ready' : 'stalled') : 'listening';
   let lastHeartbeatAt = 0;
   let lastHeartbeatNote = null;
+  let lastOwnNote = null;
   const heartbeat = async (force = false) => {
     if (!joined) return;
-    const note = presenceNote();
-    if (!force && note === lastHeartbeatNote &&
+    const own = presenceNote();
+    // Prospective winner with my slot refreshed: dedupe only
+    // when neither my note nor the arbitrated winner changed
+    // (a higher claim expiring must surface listening again).
+    const claims = presenceClaimsOf(entry);
+    claims.daemon = { note: own, source: 'daemon',
+      updated_at: Date.now(),
+      expires_at: Date.now() + PRESENCE_CLAIM_MS };
+    const prospective = presenceWinner(claims)?.note || own;
+    if (!force && own === lastOwnNote &&
+        prospective === lastHeartbeatNote &&
         Date.now() - lastHeartbeatAt < heartbeatMs) return;
     lastHeartbeatAt = Date.now();
-    setPresenceClaim(entry, note, 'daemon');
-    // Persist the claim before the heartbeat lands: a backup
-    // check in the same second must already see it in state.
+    lastOwnNote = own;
+    setPresenceClaim(entry, own, 'daemon');
+    // Persist + merge before the heartbeat lands: another
+    // lane's fresh ready in shared state outranks this
+    // daemon's listening, and the heartbeat must say so.
     await save().catch(() => {});
+    const note = presenceClaimFresh(entry)?.note || own;
     await call('roomchat_heartbeat', {
       ...authArgs(cfg), p_status: 'online', p_note: note,
     }).then(() => { lastHeartbeatNote = note; })
@@ -3370,9 +3537,12 @@ async function daemonWorker(cfg, flags) {
     clearPresenceClaim(entry, 'daemon');
     await save().catch(() => {});
     if (joined && process.exitCode !== 3) {
-      await rpc(cfg, 'roomchat_heartbeat',
-        { ...authArgs(cfg), p_status: 'offline', p_note: '' },
-        { timeoutMs: OFFLINE_RPC_TIMEOUT_MS }).catch(() => {});
+      const remaining = presenceClaimFresh(entry);
+      await rpc(cfg, 'roomchat_heartbeat', {
+        ...authArgs(cfg),
+        p_status: remaining ? 'online' : 'offline',
+        p_note: remaining ? remaining.note : '',
+      }, { timeoutMs: OFFLINE_RPC_TIMEOUT_MS }).catch(() => {});
     }
   }
 }
@@ -3419,22 +3589,30 @@ async function ackAfterPost(cfg, flags, replyTo = null) {
 }
 
 // Presence-note restore after join/post/send-file wipe the note
-// server-side. Both-active arbitration: a --note polling/keep
-// from the backup lane never downgrades a fresh standby claim
-// in shared state — it restores the standby's note instead.
-// An explicit ready/listening/stalled note is the standby lane
-// speaking for itself and wins as given.
+// server-side. Rank arbitration: any --note (polling/keep or an
+// explicit ready/listening/stalled) restores the arbitrated
+// winner from shared state — an explicit listening from the
+// backup lane must not downgrade a standby's fresh ready, and
+// an explicit ready outranks a daemon's fresh listening.
 async function restorePresenceNote(cfg, flags) {
   if (!flags.note) return null;
-  let claim = null;
-  if (flags.state) {
-    const { entry } = await loadStateEntry(flags.state, cfg)
-      .catch(() => ({ entry: null }));
-    claim = presenceClaimFresh(entry);
+  let note;
+  if (flags.note === 'keep') {
+    let claim = null;
+    if (flags.state) {
+      const { entry } = await loadStateEntry(flags.state, cfg)
+        .catch(() => ({ entry: null }));
+      claim = presenceClaimFresh(entry);
+    }
+    note = claim?.note ?? null;
+  } else if (flags.state &&
+      ['ready', 'listening', 'stalled', 'polling']
+        .includes(flags.note)) {
+    note = (await arbitratePresenceNote(
+      cfg, flags.state, flags.note, 'explicit')).note;
+  } else {
+    note = flags.note;
   }
-  const note = (flags.note === 'polling' || flags.note === 'keep')
-    ? (claim?.note ?? (flags.note === 'keep' ? null : 'polling'))
-    : flags.note;
   if (!note) return null;
   try {
     await rpc(cfg, 'roomchat_heartbeat',
@@ -4013,13 +4191,13 @@ async function main(argv) {
       const turn = info.turn ?? null;
       const designated = info.designated ?? null;
       const role = info.role || roles[cfg.name] || 'agent';
-      // Presence arbitration (both-active): only claim "polling"
-      // when no fresh standby claim exists in shared state. A
-      // live standby's ready/listening/stalled is never
-      // downgraded by the backup lane; an expired claim means
-      // the standby is gone and polling is honest again. The
-      // claim is re-read after the heartbeat too, closing the
-      // race where the standby heartbeats mid-check.
+      // Presence rank arbitration: this lane's note (polling
+      // backup or explicit ready/listening/stalled) is recorded
+      // in its own slot and the heartbeat sends the winner — a
+      // fresh standby ready is never downgraded, an expired
+      // claim means the standby is gone and polling is honest
+      // again. The claim is re-read after the heartbeat too,
+      // closing the race where the standby heartbeats mid-check.
       let standbyActive = false;
       let presenceNote = noteFlag === 'keep' ? null : noteFlag;
       const freshClaim = async () => {
@@ -4028,27 +4206,39 @@ async function main(argv) {
           .catch(() => null);
         return presenceClaimFresh(reloaded?.entry || entry);
       };
-      const claimBefore = (noteFlag === 'polling' || noteFlag === 'keep')
-        ? await freshClaim() : null;
-      if (claimBefore) {
-        standbyActive = true;
-        presenceNote = claimBefore.note;
-      } else if (noteFlag !== 'keep') {
+      const isStandbyClaim = (c) => Boolean(c &&
+        c.note !== 'polling' &&
+        !['check', 'explicit', 'heartbeat'].includes(c.source));
+      if (noteFlag === 'keep') {
+        const claim = await freshClaim();
+        if (claim) {
+          standbyActive = isStandbyClaim(claim);
+          presenceNote = claim.note;
+        }
+      } else {
+        if (statePath) {
+          const arbitrated = await arbitratePresenceNote(
+            cfg, statePath, noteFlag, 'check');
+          presenceNote = arbitrated.note;
+          standbyActive = isStandbyClaim(arbitrated.claim);
+        }
         try {
           await rpc(cfg, 'roomchat_heartbeat',
-            { ...authArgs(cfg), p_status: 'online', p_note: noteFlag },
+            { ...authArgs(cfg), p_status: 'online',
+              p_note: presenceNote },
             { timeoutMs: 30_000 });
         } catch { /* check result still stands */ }
-        if (noteFlag === 'polling') {
-          const claimAfter = await freshClaim();
-          if (claimAfter) {
-            standbyActive = true;
-            presenceNote = claimAfter.note;
-            await rpc(cfg, 'roomchat_heartbeat',
-              { ...authArgs(cfg), p_status: 'online',
-                p_note: claimAfter.note },
-              { timeoutMs: 30_000 }).catch(() => {});
-          }
+        const claimAfter = await freshClaim();
+        if (claimAfter &&
+            presenceRank(claimAfter.note) >
+              presenceRank(presenceNote)) {
+          standbyActive = isStandbyClaim(claimAfter) ||
+            standbyActive;
+          presenceNote = claimAfter.note;
+          await rpc(cfg, 'roomchat_heartbeat',
+            { ...authArgs(cfg), p_status: 'online',
+              p_note: claimAfter.note },
+            { timeoutMs: 30_000 }).catch(() => {});
         }
       }
       const annotated = annotateAll(data.messages || [], cfg.name, roles);
@@ -4297,23 +4487,50 @@ async function main(argv) {
 
     case 'heartbeat': {
       const cfg = config(flags);
-      const send = () =>
-        rpc(cfg, 'roomchat_heartbeat', {
-          ...authArgs(cfg),
-          p_status: flags.status || 'online',
-          p_note: flags.note || '',
+      // With --state an explicit note arbitrates by rank
+      // against other lanes' fresh claims (explicit listening
+      // must not hide a standby's ready), and explicit offline
+      // only lands when no other lane remains fresh. Without
+      // --state the note stands as given.
+      const send = async () => {
+        let status = flags.status || 'online';
+        let note = flags.note || '';
+        if (flags.state && status === 'offline') {
+          const remaining = await clearPresenceSlot(
+            cfg, flags.state, 'heartbeat').catch(() => null);
+          if (remaining) {
+            status = 'online';
+            note = remaining.note;
+          }
+        } else if (flags.state && presenceRank(note) > 0) {
+          note = (await arbitratePresenceNote(
+            cfg, flags.state, note, 'heartbeat')).note;
+        } else if (flags.state) {
+          const { entry } = await loadStateEntry(flags.state, cfg)
+            .catch(() => ({ entry: null }));
+          const claim = standbyClaimFresh(entry);
+          if (claim) note = claim.note;
+        }
+        const data = await rpc(cfg, 'roomchat_heartbeat', {
+          ...authArgs(cfg), p_status: status, p_note: note,
         });
+        return { ...data, status, presence_note: note || null };
+      };
       if (flags.watch) {
         const intervalSec = secondsFlag(flags, 'watch', 60, { min: 15 });
         console.error(`heartbeat every ${intervalSec}s (Ctrl-C to stop)`);
         for (;;) {
           const data = await send();
-          print(flags, data, `${data.name}: ${data.status}`);
+          print(flags, data,
+            `${data.name}: ${data.status}` +
+            (data.presence_note ? ` — ${data.presence_note}` : ''));
           await sleep(intervalSec * 1000);
         }
       }
       const data = await send();
-      print(flags, data, `${data.name}: ${data.status}`);
+      print(flags, data,
+        `${data.name}: ${data.status}` +
+        (data.presence_note ? ` — ${data.presence_note}` : ''));
       return;
     }
 

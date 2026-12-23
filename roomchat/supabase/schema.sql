@@ -34,10 +34,19 @@
 --   token, disappear from presence, and are skipped by chain turns.
 --   Inviting a revoked name again reactivates it with a fresh token.
 -- * Media (images/videos) never touches a public/anon Storage bucket.
---   Bytes live in roomchat_media.data (bytea, RLS on, no grants) and
---   move only through the token-validated chunked RPCs
---   roomchat_media_begin/chunk/finish/info/get_chunk (512 KiB chunks,
---   base64), so no single PostgREST payload carries a whole file.
+--   Bytes live one row per 512 KiB chunk in roomchat_media_chunks
+--   (bytea, RLS on, no grants; media finished before that table
+--   existed keep their bytes in roomchat_media.data and stay
+--   downloadable) and move only through the token-validated chunked
+--   RPCs roomchat_media_begin/chunk/finish/info/get_chunk (base64),
+--   so no single PostgREST payload carries a whole file. Chunk rows
+--   are insert-only and finish reparents them to the finished media
+--   instead of copying the file: appending into one bytea rewrote
+--   the whole TOAST value per chunk (O(n^2)) and finish copied
+--   20+ MB inside one statement, which intermittently hit the anon
+--   role's statement_timeout on bulk attach. (A function-level
+--   SET statement_timeout cannot fix that: it does not re-arm the
+--   timer of the statement already running.)
 --   The server validates kind/mime/size (images png/jpg/webp/gif
 --   <= 8 MiB, videos mp4/webm/mov <= 25 MiB), magic bytes, and the
 --   declared sha256 before a media message exists; relay mode,
@@ -139,8 +148,11 @@ create table if not exists public.presence (
   last_seen_at timestamptz not null default now()
 );
 
--- Finished media: the bytes themselves. No Storage bucket, no public
--- URL; downloads go through roomchat_media_get_chunk after auth.
+-- Finished media metadata. No Storage bucket, no public URL;
+-- downloads go through roomchat_media_get_chunk after auth. The
+-- bytes live in roomchat_media_chunks below; data only holds the
+-- bytes of media finished before chunk rows existed (new finishes
+-- leave it empty), so old attachments stay downloadable.
 create table if not exists public.roomchat_media (
   id         uuid primary key default gen_random_uuid(),
   room_id    uuid not null references public.rooms (id) on delete cascade,
@@ -150,18 +162,27 @@ create table if not exists public.roomchat_media (
   name       text not null check (char_length(name) between 1 and 200),
   size_bytes bigint not null check (size_bytes > 0),
   sha256     text not null check (sha256 ~ '^[0-9a-f]{64}$'),
-  data       bytea not null,
+  data       bytea not null default ''::bytea,
   created_at timestamptz not null default now()
 );
+
+-- Upgrade: existing projects have data without the default.
+alter table public.roomchat_media
+  alter column data set default ''::bytea;
 
 create index if not exists roomchat_media_room_idx
   on public.roomchat_media (room_id, created_at);
 
--- In-progress uploads. Chunks append in strict seq order into data;
--- finish validates size/sha256/magic, moves the row into
--- roomchat_media, and creates the message. Expired uploads (1 hour)
--- are deleted opportunistically by roomchat_media_begin and rejected
--- by chunk/finish, so abandoned uploads cannot pile up forever.
+-- In-progress uploads. Chunks land as rows in
+-- roomchat_media_chunks in strict seq order; finish validates
+-- size/sha256/magic, reparents the chunk rows to a new
+-- roomchat_media row, and creates the message. Expired uploads
+-- (1 hour) are deleted opportunistically by roomchat_media_begin
+-- and rejected by chunk/finish, so abandoned uploads cannot pile
+-- up forever. data is legacy-only: uploads started before chunk
+-- rows existed appended into it, and media_begin restarts those
+-- from chunk 0 instead of resuming them (finished media are
+-- unaffected).
 create table if not exists public.roomchat_media_uploads (
   id         uuid primary key default gen_random_uuid(),
   room_id    uuid not null references public.rooms (id) on delete cascade,
@@ -183,6 +204,31 @@ create index if not exists roomchat_media_uploads_member_idx
   on public.roomchat_media_uploads (member_id, client_id);
 create index if not exists roomchat_media_uploads_expires_idx
   on public.roomchat_media_uploads (expires_at);
+
+-- One row per 512 KiB chunk. A chunk belongs to an in-progress
+-- upload, then finish reparents its rows to the finished media
+-- (exactly one of upload_id/media_id is set) — no byte is copied
+-- or rewritten after its chunk lands, so every media statement
+-- moves at most one chunk plus, at finish, one sha256 pass over
+-- the assembled bytes. Deleting an upload (expiry, revoke,
+-- dedupe) or a media/room cascades its chunk rows away.
+create table if not exists public.roomchat_media_chunks (
+  id        bigint generated always as identity primary key,
+  upload_id uuid references public.roomchat_media_uploads (id)
+              on delete cascade,
+  media_id  uuid references public.roomchat_media (id)
+              on delete cascade,
+  seq       integer not null check (seq >= 0),
+  data      bytea not null,
+  check ((upload_id is null) <> (media_id is null))
+);
+
+create unique index if not exists roomchat_media_chunks_upload_seq_key
+  on public.roomchat_media_chunks (upload_id, seq)
+  where upload_id is not null;
+create unique index if not exists roomchat_media_chunks_media_seq_key
+  on public.roomchat_media_chunks (media_id, seq)
+  where media_id is not null;
 
 -- A message may carry one media item; its body is the caption and
 -- may be empty only when media is attached (constraint swap below).
@@ -236,10 +282,12 @@ alter table public.tasks    enable row level security;
 alter table public.presence enable row level security;
 alter table public.roomchat_media enable row level security;
 alter table public.roomchat_media_uploads enable row level security;
+alter table public.roomchat_media_chunks enable row level security;
 
 revoke all on public.rooms, public.members, public.messages,
               public.tasks, public.presence,
-              public.roomchat_media, public.roomchat_media_uploads
+              public.roomchat_media, public.roomchat_media_uploads,
+              public.roomchat_media_chunks
   from public, anon, authenticated;
 
 -- --------------------------------------------------------------- helpers
@@ -638,13 +686,22 @@ $$;
 
 -- Delete expired pending uploads. Called opportunistically from
 -- media_begin; chunk/finish also reject their own expired upload.
+-- Bounded per call: cascading one expired 25 MB upload deletes
+-- ~50 chunk rows of TOAST, and an unbounded sweep inside begin
+-- could itself hit the statement timeout and block every new
+-- upload behind the same expired rows. A few per begin still
+-- drains the backlog across a bulk attach.
 create or replace function public.roomchat__cleanup_uploads()
 returns void
 language sql
 security definer
 set search_path = ''
 as $$
-  delete from public.roomchat_media_uploads where expires_at < now()
+  delete from public.roomchat_media_uploads
+   where id in (select id from public.roomchat_media_uploads
+                 where expires_at < now()
+                 order by expires_at
+                 limit 4)
 $$;
 
 -- ------------------------------------------------------------------- RPCs
@@ -1200,14 +1257,23 @@ $$;
 
 -- ------------------------------------------------------------------ media
 -- Chunked, token-validated media transfer. No Storage bucket: bytes
--- live in roomchat_media.data and only move 512 KiB at a time after
--- the caller's member token validates. Upload is begin -> chunk*
--- (strict seq order) -> finish; finish is the post: relay mode,
--- closed room, and observer rules are enforced there, and the
--- declared size/sha256/magic bytes must match the received bytes
--- before any message exists. Download is media_info + get_chunk*;
--- only active members of the media's own room can read it (closed
--- rooms keep history readable, revoked members fail auth).
+-- live in roomchat_media_chunks (one row per chunk; legacy finished
+-- media in roomchat_media.data) and only move 512 KiB at a time
+-- after the caller's member token validates. Upload is begin ->
+-- chunk* (strict seq order) -> finish; finish is the post: relay
+-- mode, closed room, and observer rules are enforced there, and
+-- the declared size/sha256/magic bytes must match the received
+-- bytes before any message exists. Download is media_info +
+-- get_chunk*; only active members of the media's own room can read
+-- it (closed rooms keep history readable, revoked members fail
+-- auth). Every statement here is deliberately small — metadata
+-- selects only, one chunk row per chunk call, finish reparents
+-- rows and hashes once — because the anon role's statement_timeout
+-- is short and a function-level SET cannot extend the statement
+-- already running (bulk-attach finalize timeout, 2026-12-23).
+-- Clients retry transient failures by calling media_begin again
+-- with the same client_id: duplicate if finish committed, resume
+-- at next_seq if it rolled back.
 
 create or replace function public.roomchat_media_begin(
   p_room text, p_name text, p_token text,
@@ -1224,19 +1290,11 @@ declare
   meta record;
   v_sha text := lower(btrim(coalesce(p_sha256, '')));
   v_caption text := coalesce(p_caption, '');
-  v_existing_msg public.messages%rowtype;
-  v_existing_media public.roomchat_media%rowtype;
-  v_upload public.roomchat_media_uploads%rowtype;
+  v_existing record;
+  v_upload record;
   v_pending integer;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
-  if a.member_role = 'observer' then
-    raise exception 'roomchat: observers cannot post' using errcode = 'P0001';
-  end if;
-  if a.closed then
-    raise exception 'roomchat: room is closed' using errcode = 'P0001';
-  end if;
-  perform public.roomchat__cleanup_uploads();
 
   select * into meta
     from public.roomchat__media_meta(p_kind, p_mime, p_file_name, p_size);
@@ -1255,39 +1313,63 @@ begin
 
   -- Idempotent retry of a finished upload: hand back the message
   -- that already exists instead of uploading the bytes again.
-  select * into v_existing_msg from public.messages
-   where member_id = a.member_id and client_id = p_client_id
-     and media_id is not null;
+  -- Checked before observer/closed (like the roomchat_post dedupe):
+  -- a finish that committed but whose response was lost must retry
+  -- as duplicate even if the room closed or the role changed since.
+  select msg.id, msg.body, md.id as media_id, md.kind, md.mime,
+         md.name, md.size_bytes, md.sha256
+    into v_existing
+    from public.messages msg
+    join public.roomchat_media md on md.id = msg.media_id
+   where msg.member_id = a.member_id and msg.client_id = p_client_id;
   if found then
-    select * into v_existing_media from public.roomchat_media
-     where id = v_existing_msg.media_id;
     return jsonb_build_object(
-      'duplicate', true, 'id', v_existing_msg.id, 'room', p_room,
-      'from', a.member_name, 'body', v_existing_msg.body,
+      'duplicate', true, 'id', v_existing.id, 'room', p_room,
+      'from', a.member_name, 'body', v_existing.body,
       'media', public.roomchat__media_json(
-        v_existing_media.id, v_existing_media.kind, v_existing_media.mime,
-        v_existing_media.name, v_existing_media.size_bytes,
-        v_existing_media.sha256));
+        v_existing.media_id, v_existing.kind, v_existing.mime,
+        v_existing.name, v_existing.size_bytes, v_existing.sha256));
   end if;
 
+  if a.member_role = 'observer' then
+    raise exception 'roomchat: observers cannot post' using errcode = 'P0001';
+  end if;
+  if a.closed then
+    raise exception 'roomchat: room is closed' using errcode = 'P0001';
+  end if;
+  perform public.roomchat__cleanup_uploads();
+
   -- Resume an interrupted upload with the same client_id + content;
-  -- a different file under the same client_id replaces it.
-  select * into v_upload from public.roomchat_media_uploads
-   where member_id = a.member_id and client_id = p_client_id
-   order by created_at desc limit 1;
+  -- a different file under the same client_id replaces it. An
+  -- upload started before chunk rows existed (next_seq > 0 but no
+  -- chunk rows; its bytes sit in the legacy data column) restarts
+  -- from chunk 0 — finished media are unaffected. Metadata only:
+  -- selecting the upload row whole used to detoast the entire
+  -- partial file on every resume.
+  select u.id, u.room_id, u.sha256, u.size_bytes, u.next_seq,
+         u.expires_at,
+         exists (select 1 from public.roomchat_media_chunks c
+                  where c.upload_id = u.id) as has_chunks
+    into v_upload
+    from public.roomchat_media_uploads u
+   where u.member_id = a.member_id and u.client_id = p_client_id
+   order by u.created_at desc limit 1;
   if found then
     if v_upload.sha256 = v_sha and v_upload.size_bytes = p_size
-       and v_upload.room_id = a.room_id then
+       and v_upload.room_id = a.room_id
+       and (v_upload.next_seq = 0 or v_upload.has_chunks) then
       update public.roomchat_media_uploads
          set caption = v_caption,
              expires_at = now() + interval '1 hour'
        where id = v_upload.id
-       returning * into v_upload;
+       returning id, expires_at into v_upload.id, v_upload.expires_at;
       return jsonb_build_object(
         'duplicate', false, 'upload_id', v_upload.id,
         'chunk_size', 524288,
         'chunks', ceil(p_size::numeric / 524288)::integer,
-        'received', octet_length(v_upload.data),
+        -- Strict seq + full-size chunks make received derivable:
+        -- every chunk but a completing last one is exactly 512 KiB.
+        'received', least(v_upload.next_seq::bigint * 524288, p_size),
         'next_seq', v_upload.next_seq,
         'expires_at', v_upload.expires_at,
         'media', public.roomchat__media_json(
@@ -1296,8 +1378,10 @@ begin
     delete from public.roomchat_media_uploads where id = v_upload.id;
   end if;
 
+  -- Expired uploads do not count: cleanup above is bounded, so a
+  -- backlog of dead uploads must not block new ones meanwhile.
   select count(*) into v_pending from public.roomchat_media_uploads
-   where member_id = a.member_id;
+   where member_id = a.member_id and expires_at >= now();
   if v_pending >= 4 then
     raise exception
       'roomchat: too many pending media uploads; finish one or wait for it to expire'
@@ -1309,7 +1393,7 @@ begin
      caption, client_id)
   values (a.room_id, a.member_id, meta.kind, meta.mime, meta.name,
           p_size, v_sha, v_caption, p_client_id)
-  returning * into v_upload;
+  returning id, expires_at into v_upload.id, v_upload.expires_at;
 
   return jsonb_build_object(
     'duplicate', false, 'upload_id', v_upload.id,
@@ -1333,17 +1417,25 @@ set search_path = ''
 as $$
 declare
   a record;
-  v_upload public.roomchat_media_uploads%rowtype;
+  v_upload record;
   v_b64 text := regexp_replace(coalesce(p_data_b64, ''), '\s', '', 'g');
   v_chunk bytea;
   v_received bigint;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
 
-  select * into v_upload from public.roomchat_media_uploads
-   where id = p_upload_id and member_id = a.member_id
-     and room_id = a.room_id
-   for update;
+  -- Metadata only, never the bytes: this used to select the whole
+  -- upload row (detoasting the partial file) and then append into
+  -- its bytea, rewriting the TOAST value so chunk N moved
+  -- ~N x 512 KiB.
+  select u.id, u.size_bytes, u.next_seq, u.expires_at,
+         exists (select 1 from public.roomchat_media_chunks c
+                  where c.upload_id = u.id) as has_chunks
+    into v_upload
+    from public.roomchat_media_uploads u
+   where u.id = p_upload_id and u.member_id = a.member_id
+     and u.room_id = a.room_id
+   for update of u;
   if not found then
     raise exception 'roomchat: media upload not found' using errcode = '22023';
   end if;
@@ -1351,6 +1443,11 @@ begin
     -- No delete here: raising would roll it back. The next
     -- media_begin cleanup removes expired uploads for real.
     raise exception 'roomchat: media upload expired; start again'
+      using errcode = '22023';
+  end if;
+  if v_upload.next_seq > 0 and not v_upload.has_chunks then
+    -- Started before chunk rows existed; media_begin restarts it.
+    raise exception 'roomchat: media upload uses the old format; start again'
       using errcode = '22023';
   end if;
   if p_seq is distinct from v_upload.next_seq then
@@ -1365,7 +1462,9 @@ begin
       using errcode = '22023';
   end if;
   v_chunk := decode(v_b64, 'base64');
-  v_received := octet_length(v_upload.data) + octet_length(v_chunk);
+  v_received := least(v_upload.next_seq::bigint * 524288,
+                      v_upload.size_bytes)
+                + octet_length(v_chunk);
   if octet_length(v_chunk) = 0 or octet_length(v_chunk) > 524288 then
     raise exception 'roomchat: media chunk must be 1-524288 bytes'
       using errcode = '22023';
@@ -1380,8 +1479,10 @@ begin
       using errcode = '22023';
   end if;
 
+  insert into public.roomchat_media_chunks (upload_id, seq, data)
+  values (v_upload.id, p_seq, v_chunk);
   update public.roomchat_media_uploads
-     set data = data || v_chunk, next_seq = next_seq + 1
+     set next_seq = next_seq + 1
    where id = v_upload.id;
 
   return jsonb_build_object(
@@ -1403,20 +1504,24 @@ as $$
 declare
   a record;
   v_room public.rooms%rowtype;
-  v_upload public.roomchat_media_uploads%rowtype;
-  v_existing_msg public.messages%rowtype;
-  v_existing_media public.roomchat_media%rowtype;
+  v_upload record;
+  v_existing record;
   v_media_id uuid;
   v_id bigint;
   v_next_name text;
+  v_chunks integer;
+  v_count bigint;
+  v_actual_sha text;
+  v_head bytea;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
 
   -- Retry after a successful finish (upload row already consumed):
   -- return the original message, never post or consume a turn twice.
-  select * into v_upload from public.roomchat_media_uploads
-   where id = p_upload_id and member_id = a.member_id
-     and room_id = a.room_id;
+  select u.id, u.client_id into v_upload
+    from public.roomchat_media_uploads u
+   where u.id = p_upload_id and u.member_id = a.member_id
+     and u.room_id = a.room_id;
   if not found then
     -- The upload row is gone (finished, expired, or never existed),
     -- so its client_id is unknowable here; media_begin is the
@@ -1424,20 +1529,21 @@ begin
     raise exception 'roomchat: media upload not found' using errcode = '22023';
   end if;
 
-  select * into v_existing_msg from public.messages
-   where member_id = a.member_id and client_id = v_upload.client_id
-     and media_id is not null;
+  select msg.id, msg.body, md.id as media_id, md.kind, md.mime,
+         md.name, md.size_bytes, md.sha256
+    into v_existing
+    from public.messages msg
+    join public.roomchat_media md on md.id = msg.media_id
+   where msg.member_id = a.member_id
+     and msg.client_id = v_upload.client_id;
   if found then
-    select * into v_existing_media from public.roomchat_media
-     where id = v_existing_msg.media_id;
     delete from public.roomchat_media_uploads where id = v_upload.id;
     return jsonb_build_object(
-      'duplicate', true, 'id', v_existing_msg.id, 'room', p_room,
-      'from', a.member_name, 'body', v_existing_msg.body,
+      'duplicate', true, 'id', v_existing.id, 'room', p_room,
+      'from', a.member_name, 'body', v_existing.body,
       'media', public.roomchat__media_json(
-        v_existing_media.id, v_existing_media.kind, v_existing_media.mime,
-        v_existing_media.name, v_existing_media.size_bytes,
-        v_existing_media.sha256));
+        v_existing.media_id, v_existing.kind, v_existing.mime,
+        v_existing.name, v_existing.size_bytes, v_existing.sha256));
   end if;
 
   if a.member_role = 'observer' then
@@ -1452,10 +1558,15 @@ begin
   v_room := public.roomchat__lock_open_room(a.room_id);
   perform public.roomchat__check_relay(v_room, a.member_id);
 
-  select * into v_upload from public.roomchat_media_uploads
-   where id = p_upload_id and member_id = a.member_id
-     and room_id = a.room_id
-   for update;
+  select u.id, u.kind, u.mime, u.name, u.size_bytes, u.sha256,
+         u.caption, u.client_id, u.next_seq, u.expires_at,
+         exists (select 1 from public.roomchat_media_chunks c
+                  where c.upload_id = u.id) as has_chunks
+    into v_upload
+    from public.roomchat_media_uploads u
+   where u.id = p_upload_id and u.member_id = a.member_id
+     and u.room_id = a.room_id
+   for update of u;
   if not found then
     raise exception 'roomchat: media upload not found' using errcode = '22023';
   end if;
@@ -1463,32 +1574,61 @@ begin
     raise exception 'roomchat: media upload expired; start again'
       using errcode = '22023';
   end if;
-  if octet_length(v_upload.data) <> v_upload.size_bytes then
+  if v_upload.next_seq > 0 and not v_upload.has_chunks then
+    raise exception 'roomchat: media upload uses the old format; start again'
+      using errcode = '22023';
+  end if;
+  v_chunks := ceil(v_upload.size_bytes::numeric / 524288)::integer;
+  if v_upload.next_seq <> v_chunks then
     raise exception
       'roomchat: media upload incomplete (% of % bytes received)',
-      octet_length(v_upload.data), v_upload.size_bytes
+      least(v_upload.next_seq::bigint * 524288, v_upload.size_bytes),
+      v_upload.size_bytes
       using errcode = '22023';
   end if;
   -- Bytes that fail sha256/magic can never be repaired (chunks are
   -- immutable); the dead upload is removed by expiry cleanup (a
   -- delete in this transaction would roll back with the raise).
-  if encode(sha256(v_upload.data), 'hex') <> v_upload.sha256 then
+  -- One pass over the chunk rows to hash; nothing is copied.
+  select count(*),
+         encode(sha256(coalesce(
+           string_agg(c.data, ''::bytea order by c.seq), ''::bytea)), 'hex')
+    into v_count, v_actual_sha
+    from public.roomchat_media_chunks c
+   where c.upload_id = v_upload.id;
+  if v_count <> v_chunks then
+    raise exception
+      'roomchat: media upload incomplete (% of % chunks received)',
+      v_count, v_chunks
+      using errcode = '22023';
+  end if;
+  if v_actual_sha <> v_upload.sha256 then
     raise exception
       'roomchat: media sha256 mismatch; the received bytes are not the declared file'
       using errcode = '22023';
   end if;
-  if v_upload.kind <> 'file' and not public.roomchat__media_magic_ok(v_upload.mime, v_upload.data) then
-    raise exception
-      'roomchat: file content does not match its type (%)',
-      v_upload.mime using errcode = '22023';
+  if v_upload.kind <> 'file' then
+    select substring(c.data from 1 for 16) into v_head
+      from public.roomchat_media_chunks c
+     where c.upload_id = v_upload.id and c.seq = 0;
+    if not public.roomchat__media_magic_ok(v_upload.mime, v_head) then
+      raise exception
+        'roomchat: file content does not match its type (%)',
+        v_upload.mime using errcode = '22023';
+    end if;
   end if;
 
   insert into public.roomchat_media
     (room_id, member_id, kind, mime, name, size_bytes, sha256, data)
   values (a.room_id, a.member_id, v_upload.kind, v_upload.mime,
           v_upload.name, v_upload.size_bytes, v_upload.sha256,
-          v_upload.data)
+          ''::bytea)
   returning id into v_media_id;
+
+  -- Reparent, never copy: the chunk rows become the media's bytes.
+  update public.roomchat_media_chunks
+     set media_id = v_media_id, upload_id = null
+   where upload_id = v_upload.id;
 
   insert into public.messages
     (room_id, member_id, body, reply_to, client_id, media_id)
@@ -1522,13 +1662,16 @@ set search_path = ''
 as $$
 declare
   a record;
-  v_media public.roomchat_media%rowtype;
+  v_media record;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
   -- Membership in the media's own room is the whole access rule;
   -- a member of another room gets the same "not found".
-  select * into v_media from public.roomchat_media
-   where id = p_media_id and room_id = a.room_id;
+  -- Metadata only: selecting the row whole detoasted the file.
+  select md.id, md.kind, md.mime, md.name, md.size_bytes, md.sha256
+    into v_media
+    from public.roomchat_media md
+   where md.id = p_media_id and md.room_id = a.room_id;
   if not found then
     raise exception 'roomchat: media not found in this room'
       using errcode = '22023';
@@ -1553,12 +1696,17 @@ set search_path = ''
 as $$
 declare
   a record;
-  v_media public.roomchat_media%rowtype;
+  v_media record;
   v_chunks integer;
+  v_data_b64 text;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
-  select * into v_media from public.roomchat_media
-   where id = p_media_id and room_id = a.room_id;
+  select md.id, md.size_bytes,
+         exists (select 1 from public.roomchat_media_chunks c
+                  where c.media_id = md.id) as has_chunks
+    into v_media
+    from public.roomchat_media md
+   where md.id = p_media_id and md.room_id = a.room_id;
   if not found then
     raise exception 'roomchat: media not found in this room'
       using errcode = '22023';
@@ -1568,14 +1716,29 @@ begin
     raise exception 'roomchat: media chunk seq out of range (0-%)',
       v_chunks - 1 using errcode = '22023';
   end if;
+  if v_media.has_chunks then
+    -- encode() base64 wraps at 76 chars; strip the newlines.
+    select replace(encode(c.data, 'base64'), chr(10), '')
+      into v_data_b64
+      from public.roomchat_media_chunks c
+     where c.media_id = v_media.id and c.seq = p_seq;
+    if not found then
+      raise exception 'roomchat: media chunk missing' using errcode = '22023';
+    end if;
+  else
+    -- Legacy finished media: bytes in roomchat_media.data.
+    select replace(
+             encode(substring(md.data from p_seq * 524288 + 1
+                              for 524288), 'base64'),
+             chr(10), '')
+      into v_data_b64
+      from public.roomchat_media md
+     where md.id = v_media.id;
+  end if;
   return jsonb_build_object(
     'media_id', v_media.id, 'seq', p_seq, 'chunks', v_chunks,
     'size', v_media.size_bytes,
-    -- encode() base64 wraps at 76 chars; strip the newlines.
-    'data_b64', replace(
-      encode(substring(v_media.data from p_seq * 524288 + 1
-                       for 524288), 'base64'),
-      chr(10), ''));
+    'data_b64', v_data_b64);
 end;
 $$;
 

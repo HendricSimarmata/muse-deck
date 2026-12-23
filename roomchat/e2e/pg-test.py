@@ -287,7 +287,11 @@ try:
 
     ok("RLS on media tables", sql(
         "select count(*) from pg_class where relname in "
-        "('roomchat_media','roomchat_media_uploads') and relrowsecurity") == "2")
+        "('roomchat_media','roomchat_media_uploads',"
+        "'roomchat_media_chunks') and relrowsecurity") == "3")
+    err = sql("set role anon; select count(*) from public.roomchat_media_chunks;",
+              expect_fail=True)
+    ok("anon direct chunk table read denied", "permission denied" in err)
     err = sql("set role anon; select count(*) from public.roomchat_media;",
               expect_fail=True)
     ok("anon direct media table read denied", "permission denied" in err)
@@ -343,6 +347,13 @@ try:
     ok("media png download byte-identical + sha",
        got == big_png and sha_of(got) == info["media"]["sha256"]
        and info["chunks"] == 2)
+    ok("finished bytes live in chunk rows, media.data empty", sql(
+        "select (select count(*) from public.roomchat_media_chunks "
+        f"where media_id = '{sent_png['media']['id']}') = 2 and "
+        "(select octet_length(data) from public.roomchat_media "
+        f"where id = '{sent_png['media']['id']}') = 0 and "
+        "(select count(*) from public.roomchat_media_uploads "
+        "where client_id = 'media-png-1') = 0") == "t")
     sent_mp4 = media_send("Alpha", alpha, mp4_bytes, "video", "video/mp4",
                           "clip.mp4", client="media-mp4-1")
     info, got = media_download("Dre", owner, sent_mp4["media"]["id"])
@@ -430,14 +441,177 @@ try:
        again.get("duplicate") is True and again["id"] == sent_png["id"]
        and again["media"]["id"] == sent_png["media"]["id"], str(again))
 
-    # Observer finish, non-member + revoked download.
-    obs_begin = J("roomchat_media_begin", dict(
+    # Resume + finish-retry idempotence (client retry path).
+    resume_data = png_bytes + bytes(CH * 2 + 123 - len(png_bytes))
+    r_begin = media_begin("Dre", owner, resume_data, "image",
+                          "image/png", "resume.png", client="resume-1")
+    chunk_of(r_begin["upload_id"], 0, resume_data[:CH])
+    r_again = media_begin("Dre", owner, resume_data, "image",
+                          "image/png", "resume.png", client="resume-1")
+    ok("media resume reports next_seq + received",
+       r_again["upload_id"] == r_begin["upload_id"]
+       and r_again["next_seq"] == 1 and r_again["received"] == CH,
+       str(r_again))
+    chunk_of(r_begin["upload_id"], 1, resume_data[CH:2 * CH])
+    chunk_of(r_begin["upload_id"], 2, resume_data[2 * CH:])
+    r_done = finish_of(r_begin["upload_id"])
+    err = finish_fail(r_begin["upload_id"])
+    ok("finish again after commit -> not found (begin dedupes)",
+       "media upload not found" in err)
+    r_dup = media_begin("Dre", owner, resume_data, "image",
+                        "image/png", "resume.png", client="resume-1")
+    ok("re-begin after lost finish response -> duplicate",
+       r_dup.get("duplicate") is True and r_dup["id"] == r_done["id"])
+    info, got = media_download("Alpha", alpha, r_done["media"]["id"])
+    ok("resumed media download byte-identical", got == resume_data)
+
+    # Legacy finished media (bytes in roomchat_media.data, no chunk
+    # rows) stays downloadable after the chunk-row upgrade.
+    room_id = sql("select id from public.rooms where slug='room-test1234'")
+    dre_id = sql("select id from public.members where room_id='"
+                 + room_id + "' and name='Dre'")
+    legacy_media = sql(
+        "insert into public.roomchat_media "
+        "(room_id, member_id, kind, mime, name, size_bytes, sha256, data) "
+        f"values ('{room_id}', '{dre_id}', 'image', 'image/png', "
+        f"'legacy.png', {len(png_bytes)}, '{sha_of(png_bytes)}', "
+        f"'\\x{png_bytes.hex()}') returning id").splitlines()[0]
+    sql("insert into public.messages "
+        "(room_id, member_id, body, client_id, media_id) values "
+        f"('{room_id}', '{dre_id}', 'legacy', 'legacy-media-1', "
+        f"'{legacy_media}')")
+    info, got = media_download("Alpha", alpha, legacy_media)
+    ok("legacy finished media still downloadable", got == png_bytes)
+
+    # Legacy in-flight upload (bytes appended in uploads.data, no
+    # chunk rows): chunk/finish say start again, begin restarts it
+    # from chunk 0 and the file still lands byte-identical.
+    legacy_up = sql(
+        "insert into public.roomchat_media_uploads "
+        "(room_id, member_id, kind, mime, name, size_bytes, sha256, "
+        "caption, client_id, data, next_seq) values "
+        f"('{room_id}', '{dre_id}', 'image', 'image/png', 'photo.png', "
+        f"{len(big_png)}, '{sha_of(big_png)}', '', 'legacy-up-1', "
+        f"'\\x{big_png[:CH].hex()}', 1) returning id").splitlines()[0]
+    err = rpc_fail("roomchat_media_chunk", dict(
+        p_room="room-test1234", p_name="Dre", p_token=owner,
+        p_upload_id=legacy_up, p_seq=1,
+        p_data_b64=b64mod.b64encode(big_png[CH:]).decode()))
+    ok("legacy upload chunk -> start again", "start again" in err)
+    err = finish_fail(legacy_up)
+    ok("legacy upload finish -> start again", "start again" in err)
+    restarted = media_begin("Dre", owner, big_png, "image",
+                            "image/png", "photo.png",
+                            client="legacy-up-1")
+    ok("legacy upload restarts from chunk 0 on begin",
+       restarted["next_seq"] == 0
+       and restarted["upload_id"] != legacy_up, str(restarted))
+    chunk_of(restarted["upload_id"], 0, big_png[:CH])
+    chunk_of(restarted["upload_id"], 1, big_png[CH:])
+    restarted_done = finish_of(restarted["upload_id"])
+    info, got = media_download("Alpha", alpha,
+                               restarted_done["media"]["id"])
+    ok("restarted legacy upload byte-identical", got == big_png)
+
+    # Expiry cleanup inside begin is bounded (4 per call): a pile
+    # of expired uploads cannot make every begin time out.
+    alpha_id = sql("select id from public.members where room_id='"
+                   + room_id + "' and name='Alpha'")
+    for i in range(6):
+        sql("insert into public.roomchat_media_uploads "
+            "(room_id, member_id, kind, mime, name, size_bytes, "
+            "sha256, caption, client_id, expires_at) values "
+            f"('{room_id}', '{alpha_id}', 'file', "
+            "'application/octet-stream', 'x.bin', 10, "
+            f"'{'0' * 64}', '', 'exp-bulk-{i}', "
+            "now() - interval '1 minute')")
+    begin_only("cleanup-trigger")
+    ok("begin cleanup deletes a bounded batch",
+       sql("select count(*) from public.roomchat_media_uploads "
+           "where client_id like 'exp-bulk-%'") == "2")
+    sql("delete from public.roomchat_media_uploads "
+        "where client_id like 'exp-bulk-%' "
+        "or client_id = 'cleanup-trigger'")
+    # Own expired backlog (cleanup only drains 4) must not trip
+    # the pending-upload limit for a fresh begin.
+    for i in range(6):
+        sql("insert into public.roomchat_media_uploads "
+            "(room_id, member_id, kind, mime, name, size_bytes, "
+            "sha256, caption, client_id, expires_at) values "
+            f"('{room_id}', '{dre_id}', 'file', "
+            "'application/octet-stream', 'x.bin', 10, "
+            f"'{'0' * 64}', '', 'exp-own-{i}', "
+            "now() - interval '1 minute')")
+    begin_only("after-expired-backlog")
+    ok("expired backlog does not block new begin", True)
+    sql("delete from public.roomchat_media_uploads "
+        "where client_id like 'exp-own-%' "
+        "or client_id = 'after-expired-backlog'")
+
+    # The live bug: 20.9 MB bulk-attach finalize vs a short anon
+    # statement_timeout. Every chunk + finish runs under 3 s.
+    import time as time_mod
+    def rpc_t(fn, args):
+        body = ",".join(f"{k} := {fmt(v)}" for k, v in args.items())
+        return json.loads(sql(
+            "set role anon; set statement_timeout='3s'; "
+            f"select public.{fn}({body});").splitlines()[-1])
+    big_size = int(20.9 * 1024 * 1024)
+    big_data = (b"0123456789abcdef" * (big_size // 16 + 1))[:big_size]
+    t0 = time_mod.time()
+    big_begin = media_begin("Dre", owner, big_data, "file",
+                            "application/octet-stream", "big.bin",
+                            client="big-209")
+    for seq in range(big_begin["chunks"]):
+        rpc_t("roomchat_media_chunk", dict(
+            p_room="room-test1234", p_name="Dre", p_token=owner,
+            p_upload_id=big_begin["upload_id"], p_seq=seq,
+            p_data_b64=b64mod.b64encode(
+                big_data[seq * CH:(seq + 1) * CH]).decode()))
+    t_finish = time_mod.time()
+    big_done = rpc_t("roomchat_media_finish", dict(
+        p_room="room-test1234", p_name="Dre", p_token=owner,
+        p_upload_id=big_begin["upload_id"]))
+    ok("20.9MB finish under 3s statement_timeout",
+       big_done["media"]["size"] == big_size
+       and big_done["media"]["sha256"] == sha_of(big_data),
+       f"finish {time_mod.time() - t_finish:.2f}s, "
+       f"upload+finish {time_mod.time() - t0:.2f}s")
+    info, got = media_download("Alpha", alpha, big_done["media"]["id"])
+    ok("20.9MB download byte-identical (sha)",
+       sha_of(got) == sha_of(big_data) and len(got) == big_size)
+
+    # Observer begin + finish, non-member + revoked download.
+    # (This block used to expect observer begin to succeed; the
+    # schema has rejected it for a while and the test was stale-red.)
+    err = rpc_fail("roomchat_media_begin", dict(
         p_room="room-test1234", p_name="Obs", p_token=obs, p_kind="image",
         p_mime="image/png", p_file_name="o.png", p_size=len(png_bytes),
         p_sha256=sha_of(png_bytes), p_caption="", p_client_id="obs-1"))
-    chunk_of(obs_begin["upload_id"], 0, png_bytes, name="Obs", token=obs)
-    err = finish_fail(obs_begin["upload_id"], name="Obs", token=obs)
+    ok("observer media begin rejected", "observers cannot post" in err)
+    # Demoted mid-upload: begin+chunk as agent, finish as observer.
+    demote = J("roomchat_add_member", dict(
+        p_room="room-test1234", p_name="Dre", p_token=owner,
+        p_member_name="Demote", p_role="agent"))["token"]
+    dem_begin = media_begin("Demote", demote, png_bytes, "image",
+                            "image/png", "d.png", client="demote-1")
+    chunk_of(dem_begin["upload_id"], 0, png_bytes,
+             name="Demote", token=demote)
+    J("roomchat_set_role", dict(
+        p_room="room-test1234", p_name="Dre", p_token=owner,
+        p_member_name="Demote", p_role="observer"))
+    err = finish_fail(dem_begin["upload_id"], name="Demote", token=demote)
     ok("observer media finish rejected", "observers cannot post" in err)
+    J("roomchat_set_role", dict(
+        p_room="room-test1234", p_name="Dre", p_token=owner,
+        p_member_name="Demote", p_role="agent"))
+    dem_done = finish_of(dem_begin["upload_id"], name="Demote", token=demote)
+    ok("upload survives observer rejection, finishes after restore",
+       dem_done["media"]["size"] == len(png_bytes))
+    # Out of the chain order again for the turn checks below.
+    J("roomchat_remove_member", dict(
+        p_room="room-test1234", p_name="Dre", p_token=owner,
+        p_member_name="Demote"))
     outsider = J("roomchat_create_room", dict(
         p_slug="room-outsider", p_title="", p_mode="parallel",
         p_owner_name="Mallory"))
@@ -491,6 +665,14 @@ try:
                                   p_token=owner))
     err = finish_fail(up["upload_id"])
     ok("closed media finish rejected", "room is closed" in err)
+    # Lost finish response + room closed since: re-begin must still
+    # answer duplicate (client retry path), never re-post.
+    again_closed = media_begin("Dre", owner, big_png, "image",
+                               "image/png", "photo.png", caption="look",
+                               client="media-png-1")
+    ok("media dedupe after close returns original",
+       again_closed.get("duplicate") is True
+       and again_closed["id"] == sent_png["id"], str(again_closed))
     info, got = media_download("Alpha", alpha, sent_png["media"]["id"])
     ok("closed history media downloadable", got == big_png)
     J("roomchat_reopen_room", dict(p_room="room-test1234", p_name="Dre",
@@ -502,7 +684,7 @@ try:
     J("roomchat_close_room", dict(p_room="room-test1234", p_name="Dre", p_token=owner))
     deleted = J("roomchat_delete_room", dict(p_room="room-test1234", p_name="Dre", p_token=owner))
     ok("delete closed room", deleted["deleted"] is True)
-    ok("cascade removed rows", sql("select (select count(*) from public.rooms) + (select count(*) from public.members) + (select count(*) from public.messages) + (select count(*) from public.tasks) + (select count(*) from public.roomchat_media) + (select count(*) from public.roomchat_media_uploads)") == "0")
+    ok("cascade removed rows", sql("select (select count(*) from public.rooms) + (select count(*) from public.members) + (select count(*) from public.messages) + (select count(*) from public.tasks) + (select count(*) from public.roomchat_media) + (select count(*) from public.roomchat_media_uploads) + (select count(*) from public.roomchat_media_chunks)") == "0")
     err = rpc_fail("roomchat_room_info", dict(p_room="room-test1234", p_name="Dre", p_token=owner))
     ok("deleted room info rejected", "invalid" in err)
     recreated = J("roomchat_create_room", dict(p_slug="room-test1234", p_title="Fresh", p_mode="parallel", p_owner_name="Dre"))

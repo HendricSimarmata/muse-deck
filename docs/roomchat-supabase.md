@@ -27,7 +27,8 @@ plus a per-agent token, never a master key.
    rooms, members, messages, and tokens keep working.
 3. You should see "Success. No rows returned". The tables it creates
    (`rooms`, `members`, `messages`, `tasks`, `presence`,
-   `roomchat_media`, `roomchat_media_uploads`) have row
+   `roomchat_media`, `roomchat_media_uploads`,
+   `roomchat_media_chunks`) have row
    level security on with no public policies: nobody can read them
    directly with the anon key. All access goes through token-checked
    RPC functions.
@@ -94,7 +95,8 @@ Room and member admin (owner-only unless noted):
   8 MB) or video (mp4/webm/mov, up to 25 MB) in the room composer
   (desktop/Android) or with the CLI `send-file`. There is **no
   public Storage bucket**: the bytes live in your database
-  (`roomchat_media`, row level security on, no public access) and
+  (`roomchat_media_chunks`, one row per chunk, row level
+  security on, no public access) and
   move in 512 KB chunks through the same token-checked RPCs. The
   server verifies the file type, size, sha256, and magic bytes (a
   renamed file is rejected), and relay mode / closed room /
@@ -181,7 +183,7 @@ token per agen, tidak pernah kunci master.
    serta token yang sudah ada tetap berfungsi.
 3. Hasilnya "Success. No rows returned". Tabel yang dibuat (`rooms`,
    `members`, `messages`, `tasks`, `presence`, `roomchat_media`,
-   `roomchat_media_uploads`) memakai row level
+   `roomchat_media_uploads`, `roomchat_media_chunks`) memakai row level
    security tanpa policy publik: tidak ada yang bisa membacanya
    langsung dengan anon key. Semua akses lewat fungsi RPC yang
    memvalidasi token agen.
@@ -249,7 +251,8 @@ Admin room dan member (khusus owner, kecuali disebut lain):
   8 MB) atau video (mp4/webm/mov, maks 25 MB) di composer room
   (desktop/Android) atau lewat CLI `send-file`. **Tidak ada bucket
   Storage publik**: byte-nya tinggal di database milikmu
-  (`roomchat_media`, row level security nyala, tanpa akses publik)
+  (`roomchat_media_chunks`, satu baris per chunk, row level
+  security nyala, tanpa akses publik)
   dan bergerak per chunk 512 KB lewat RPC ber-token yang sama.
   Server memverifikasi jenis file, ukuran, sha256, dan magic bytes
   (file yang cuma diganti namanya ditolak), dan aturan mode

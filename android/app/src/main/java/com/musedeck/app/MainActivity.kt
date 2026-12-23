@@ -3712,7 +3712,9 @@ class MainActivity : AppCompatActivity() {
             try {
                 conn.requestMethod = "POST"
                 conn.connectTimeout = 15000
-                conn.readTimeout = 15000
+                // Per-RPC: media chunk/finish transfers outlive a
+                // poll deadline (mirrors desktop rpcTimeoutMs).
+                conn.readTimeout = rpcReadTimeoutMs(fn)
                 conn.setRequestProperty("apikey", anon)
                 // Kunci baru sb_publishable_* cukup lewat apikey;
                 // anon JWT lama juga dikirim sebagai Bearer
@@ -7003,73 +7005,105 @@ class MainActivity : AppCompatActivity() {
                     setStatus(text)
                 }
             }
-            progress(0)
-            return try {
-                val beginBody = authBody(room)
-                    .put("p_kind", pending.kind)
-                    .put("p_mime", pending.mime)
-                    .put("p_file_name", pending.name)
-                    .put("p_size", pending.bytes.size)
-                    .put("p_sha256", sha256Hex(pending.bytes))
-                    .put("p_caption", caption)
-                    .put("p_client_id", pending.clientId)
-                    .toString()
-                val (beginCode, beginRaw) = postRpcRaw(
-                    base, anon, "roomchat_media_begin", beginBody
-                )
-                if (beginCode !in 200..299) {
-                    return rpcErrorMessage(beginCode, beginRaw)
-                }
-                val begin = JSONObject(beginRaw)
-                if (!begin.optBoolean("duplicate", false)) {
-                    val uploadId = begin.optString("upload_id")
-                    val chunks = (pending.bytes.size +
-                        MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES
-                    var seq = begin.optInt("next_seq", 0)
-                    while (seq < chunks) {
-                        val from = seq * MEDIA_CHUNK_BYTES
-                        val to = minOf(
-                            pending.bytes.size,
-                            from + MEDIA_CHUNK_BYTES
-                        )
-                        val chunkBody = authBody(room)
-                            .put("p_upload_id", uploadId)
-                            .put("p_seq", seq)
-                            .put(
-                                "p_data_b64",
-                                Base64.encodeToString(
-                                    pending.bytes.copyOfRange(from, to),
-                                    Base64.NO_WRAP
-                                )
+            // One begin -> chunk* -> finish attempt. Returns
+            // (failure text or null, retryable). Re-beginning with
+            // the same clientId is idempotent (duplicate if finish
+            // committed but its response was lost, resume at
+            // next_seq if a statement timeout rolled it back), so
+            // transient failures retry below instead of stranding
+            // a bulk queue on manual resend.
+            fun attemptOnce(): Pair<String?, Boolean> {
+                progress(0)
+                return try {
+                    val beginBody = authBody(room)
+                        .put("p_kind", pending.kind)
+                        .put("p_mime", pending.mime)
+                        .put("p_file_name", pending.name)
+                        .put("p_size", pending.bytes.size)
+                        .put("p_sha256", sha256Hex(pending.bytes))
+                        .put("p_caption", caption)
+                        .put("p_client_id", pending.clientId)
+                        .toString()
+                    val (beginCode, beginRaw) = postRpcRaw(
+                        base, anon, "roomchat_media_begin", beginBody
+                    )
+                    if (beginCode !in 200..299) {
+                        return rpcErrorMessage(beginCode, beginRaw) to
+                            isRetryableMediaRpc(beginCode, beginRaw)
+                    }
+                    val begin = JSONObject(beginRaw)
+                    if (!begin.optBoolean("duplicate", false)) {
+                        val uploadId = begin.optString("upload_id")
+                        val chunks = (pending.bytes.size +
+                            MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES
+                        var seq = begin.optInt("next_seq", 0)
+                        progress(seq * 100 / chunks)
+                        while (seq < chunks) {
+                            val from = seq * MEDIA_CHUNK_BYTES
+                            val to = minOf(
+                                pending.bytes.size,
+                                from + MEDIA_CHUNK_BYTES
                             )
+                            val chunkBody = authBody(room)
+                                .put("p_upload_id", uploadId)
+                                .put("p_seq", seq)
+                                .put(
+                                    "p_data_b64",
+                                    Base64.encodeToString(
+                                        pending.bytes.copyOfRange(from, to),
+                                        Base64.NO_WRAP
+                                    )
+                                )
+                                .toString()
+                            val (code, raw) = postRpcRaw(
+                                base, anon,
+                                "roomchat_media_chunk", chunkBody
+                            )
+                            if (code !in 200..299) {
+                                return rpcErrorMessage(code, raw) to
+                                    isRetryableMediaRpc(code, raw)
+                            }
+                            seq += 1
+                            progress(seq * 100 / chunks)
+                        }
+                        val finishBody = authBody(room)
+                            .put("p_upload_id", uploadId)
                             .toString()
                         val (code, raw) = postRpcRaw(
                             base, anon,
-                            "roomchat_media_chunk", chunkBody
+                            "roomchat_media_finish", finishBody
                         )
                         if (code !in 200..299) {
-                            return rpcErrorMessage(code, raw)
+                            return rpcErrorMessage(code, raw) to
+                                isRetryableMediaRpc(code, raw)
                         }
-                        seq += 1
-                        progress(seq * 100 / chunks)
                     }
-                    val finishBody = authBody(room)
-                        .put("p_upload_id", uploadId)
-                        .toString()
-                    val (code, raw) = postRpcRaw(
-                        base, anon,
-                        "roomchat_media_finish", finishBody
-                    )
-                    if (code !in 200..299) {
-                        return rpcErrorMessage(code, raw)
-                    }
+                    null to false
+                } catch (e: Exception) {
+                    // Network failure retries via re-begin, except
+                    // the fail-closed VPN block: retrying cannot
+                    // help and must never look like progress.
+                    val retryable = e is java.io.IOException &&
+                        !(e.message ?: "").contains("VPN blocked")
+                    s(
+                        "✗ ${pending.name}: tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}). Lampiran tetap terlampir; coba Kirim lagi (unggahan dilanjutkan, tidak diulang dari nol).",
+                        "✗ ${pending.name}: could not reach Supabase (${e.message ?: "network failed"}). The attachment stays attached; tap Send again (the upload resumes, it does not restart)."
+                    ) to retryable
                 }
-                null
-            } catch (e: Exception) {
-                s(
-                    "✗ ${pending.name}: tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}). Lampiran tetap terlampir; coba Kirim lagi (unggahan dilanjutkan, tidak diulang dari nol).",
-                    "✗ ${pending.name}: could not reach Supabase (${e.message ?: "network failed"}). The attachment stays attached; tap Send again (the upload resumes, it does not restart)."
-                )
+            }
+            var attempt = 0
+            while (true) {
+                attempt += 1
+                val (failure, retryable) = attemptOnce()
+                if (failure == null || !retryable || attempt >= 3) {
+                    return failure
+                }
+                try {
+                    Thread.sleep(attempt * 1000L)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return failure
+                }
             }
         }
 

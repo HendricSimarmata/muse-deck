@@ -589,6 +589,38 @@ val TASK_STATUSES = listOf("open", "doing", "blocked", "done")
 /** Chunk size for media upload/download; mirrors schema.sql. */
 const val MEDIA_CHUNK_BYTES = 512 * 1024
 
+/**
+ * Per-RPC read deadline; mirrors desktop rpcTimeoutMs. Every RPC
+ * used to share 15 s, so a healthy slow 512 KiB chunk (or a
+ * finalize hashing 25 MB server-side) aborted mid-transfer on
+ * Android while desktop allowed 120 s. Poll/etc. stay short.
+ */
+fun rpcReadTimeoutMs(fn: String): Int = when (fn) {
+    "roomchat_media_chunk", "roomchat_media_get_chunk",
+    "roomchat_media_finish" -> 120_000
+    "roomchat_media_begin" -> 60_000
+    else -> 15_000
+}
+
+/**
+ * Media upload failures worth an automatic retry. The retry
+ * re-runs media_begin with the same client_id, which is
+ * idempotent: duplicate if finish already committed (response
+ * lost), resume at next_seq if it rolled back (statement
+ * timeout — the bulk-attach finalize bug), fresh upload if it
+ * expired meanwhile. Validation/observer/closed/relay/sha/magic
+ * rejections would fail identically, so they surface at once.
+ * Mirrors desktop isRetryableMediaError.
+ */
+fun isRetryableMediaRpc(code: Int, raw: String): Boolean {
+    if (code >= 500) return true
+    val detail = raw.lowercase(Locale.US)
+    return "statement timeout" in detail ||
+        "canceling statement" in detail ||
+        "start again" in detail ||
+        "media upload not found" in detail
+}
+
 /** Media metadata as returned by roomchat_check / media RPCs. */
 data class RoomMediaMeta(
     val id: String,

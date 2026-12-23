@@ -346,6 +346,31 @@ class RoomchatTest {
     }
 
     @Test
+    fun `media rpc deadlines and retry predicate mirror desktop`() {
+        // Bulk-attach finalize timeout: Android shared one 15 s
+        // read timeout for every RPC and never retried finish.
+        assertEquals(120_000, rpcReadTimeoutMs("roomchat_media_chunk"))
+        assertEquals(120_000, rpcReadTimeoutMs("roomchat_media_get_chunk"))
+        assertEquals(120_000, rpcReadTimeoutMs("roomchat_media_finish"))
+        assertEquals(60_000, rpcReadTimeoutMs("roomchat_media_begin"))
+        assertEquals(15_000, rpcReadTimeoutMs("roomchat_check"))
+        assertTrue(isRetryableMediaRpc(
+            500, """{"message":"canceling statement due to statement timeout"}"""))
+        assertTrue(isRetryableMediaRpc(503, "Service Unavailable"))
+        assertTrue(isRetryableMediaRpc(
+            400, """{"message":"roomchat: media upload not found"}"""))
+        assertTrue(isRetryableMediaRpc(
+            400, """{"message":"roomchat: media upload expired; start again"}"""))
+        assertFalse(isRetryableMediaRpc(
+            400, """{"message":"roomchat: observers cannot post"}"""))
+        assertFalse(isRetryableMediaRpc(
+            400, """{"message":"roomchat: room is closed"}"""))
+        assertFalse(isRetryableMediaRpc(
+            400, """{"message":"roomchat: media sha256 mismatch"}"""))
+        assertFalse(isRetryableMediaRpc(404, "function not found"))
+    }
+
+    @Test
     fun `old schema blocks only new-schema room actions`() {
         // Field report a031e30: close/leave/delete buttons looked
         // dead on an old schema (RPCs do not exist there yet).

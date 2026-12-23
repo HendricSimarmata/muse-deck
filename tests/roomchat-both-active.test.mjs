@@ -258,8 +258,13 @@ const notesFor = (slug, name = "alpha") =>
   assert.equal(notesFor(slug).at(-1), "ready",
     "post --note polling restores standby note, not polling");
   // Expired claim: scheduled lane is the only one alive -> polling.
+  // Expiry applies to the per-source slot too, not just the
+  // arbitrated presence_claim winner field.
   const entry = stateEntry(state, slug);
   entry.presence_claim.expires_at = Date.now() - 1000;
+  if (entry.presence_claims?.wait) {
+    entry.presence_claims.wait.expires_at = Date.now() - 1000;
+  }
   seedState(state, slug, entry);
   const chk2 = await runJson(["check", "--state", state], slug);
   assert.equal(chk2.standby_active, false);

@@ -188,20 +188,23 @@ async function setup({ chunkMode = "ok" } = {}) {
 let passed = 0;
 const ok = (l) => console.log(`PASS ${++passed} ${l}`);
 
-// 1. Deadline per kind: chunk transfer >> finish > everything else.
+// 1. Deadline per kind: chunk/finish 120s, begin 60s, rest short.
+// (Finish/begin raised 2026-12-23: bulk-attach finalize timeout;
+// the client must not abort a finalize the server still completes.)
 {
   const r = await setup();
   assert.equal(typeof r.mod.rpcTimeoutMs, "function", "rpcTimeoutMs exported");
   assert.equal(r.mod.rpcTimeoutMs("roomchat_media_chunk"), 120_000, "upload chunk");
   assert.equal(r.mod.rpcTimeoutMs("roomchat_media_get_chunk"), 120_000, "download chunk");
-  assert.equal(r.mod.rpcTimeoutMs("roomchat_media_finish"), 60_000, "finish assembles server-side");
+  assert.equal(r.mod.rpcTimeoutMs("roomchat_media_finish"), 120_000, "finish hashes server-side");
+  assert.equal(r.mod.rpcTimeoutMs("roomchat_media_begin"), 60_000, "begin may sweep expired uploads");
   for (const fn of ["roomchat_check", "roomchat_presence", "roomchat_heartbeat",
-      "roomchat_post", "roomchat_media_begin", "roomchat_what_is_this"])
+      "roomchat_post", "roomchat_what_is_this"])
     assert.equal(r.mod.rpcTimeoutMs(fn), 15_000, `${fn} stays short`);
   const check = r.calls.find((c) => c.fn === "roomchat_check");
   assert.equal(check.timer.ms, 15_000, "poll really armed at 15 s");
   assert.equal(check.timer.cleared, true, "poll timer cleared after body read");
-  ok("deadline per kind: chunk 120s, finish 60s, poll/etc 15s");
+  ok("deadline per kind: chunk/finish 120s, begin 60s, poll/etc 15s");
 }
 
 // 2. Slow chunk body: headers fast, body takes its time — the

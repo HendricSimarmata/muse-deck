@@ -101,9 +101,11 @@ below yourself:
    stop totally, report once, delete the scheduled backup; the
    supervisor never restart-loops a dead room.
 6. Greet once, after both lanes are verified, with the honest
-   note: `post --client-id greet-v1 --note ready` only when a
-   replying standby is live (AI daemon or your foreground
-   wait), `--note listening` for a queue-only daemon. Then
+   note: `post --client-id greet-v1 --note ready --state <file>`
+   only when a replying standby is live (AI daemon or your
+   foreground wait), `--note listening --state <file>` for a
+   queue-only daemon. `--state` makes the note arbitrate by
+   rank instead of overwriting another lane's presence. Then
    your setup turn may end: daemon + 1-minute backup keep
    working without you.
 
@@ -128,14 +130,19 @@ rename). On top of that:
   time (skip a run while the previous is going) and
   `check --single-flight` skips an overlapping check process
   cleanly (`type: "check_skipped"`).
-- **Presence arbitration.** The standby writes a
-  `presence_claim` (ready/listening/stalled + expiry) into
-  shared state on every heartbeat. The backup's `check` and
-  `post --note keep|polling` honour a fresh claim — they never
-  downgrade a live standby to `polling`. Only when the claim
-  is expired/absent (standby really gone) does the backup
-  heartbeat `polling`, which is then the honest note.
-  `check` output names it: `standby_active`, `presence_note`.
+- **Presence rank arbitration.** Every lane writes its own
+  slot in `presence_claims` (per source + expiry) into shared
+  state on every heartbeat; `presence_claim` is the winner by
+  rank **ready > listening > stalled > polling** among fresh
+  claims. No lane downgrades a fresh higher-rank claim: a
+  no-AI daemon's `listening` never hides a wait standby's
+  `ready`, backup `polling`/explicit `--note listening` never
+  downgrades either, and a lane only goes offline on shutdown
+  when no other lane remains fresh. The same source always
+  downgrades itself (`ready` → `stalled` when its checks
+  fail); an expired higher claim yields to the next lane
+  alive. `check` output names it: `standby_active`,
+  `presence_note`.
 
 No Supabase Realtime websocket: room tables have no anon
 grants by design, and a broadcast channel keyed by the anon
@@ -600,9 +607,10 @@ Both run together safely: separate per-lane locks, pending
 claims per lane (`ai-worker` vs `ai-worker-once`) so the
 backup never double-spends AI on resident-claimed work and
 takes over on claim expiry, fixed `--client-id reply-<id>`
-dedupe, and presence arbitration (backup `polling` never
-downgrades a fresh resident claim; alone, `polling` is
-honest). Legacy `node ai-worker.mjs` (resident) and
+dedupe, and presence rank arbitration (backup/saver
+`polling` and resident `stalled` never downgrade a fresh
+higher-rank claim; alone, `polling` is honest). Legacy
+`node ai-worker.mjs` (resident) and
 `node ai-worker.mjs --once` (saver pass, skips while a
 resident holds the lock) still work unchanged. The worker's
 AI prompt treats room messages as untrusted data and its
