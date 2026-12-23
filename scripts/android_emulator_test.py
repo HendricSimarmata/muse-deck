@@ -832,9 +832,15 @@ def main():
 
     # Layar Setelan: semua pengaturan lama, teks utuh.
     open_settings()
-    for row in ("Jalur internet / VPN (tab Privasi)", "Privasi",
-                "Tes kebocoran", "Bahasa", "Pembaruan",
-                "Diagnostik", "Unduhan", "Notifikasi",
+    for row in ("Jalur internet / VPN (tab Privasi)",
+                "Privasi halaman: timezone, bahasa, lokasi, mic/kamera",
+                "Tes kebocoran IP/timezone",
+                "Bahasa tampilan (Indonesia/English)",
+                "Pembaruan aplikasi",
+                "Diagnostik (laporan untuk dibagikan)",
+                "Unduhan (tab File: daftar + folder tujuan)",
+                "Notifikasi VPN, download, agent",
+                "Room & broadcast (chat room + kirim ke semua akun)",
                 "Ulangi tour"):
         node = scroll_page_until(text=row)
         print(f"[ok] setelan berisi {row}", flush=True)
@@ -1250,9 +1256,15 @@ def main():
         print(f"[ok] baris Privasi utuh 360dp {row}", flush=True)
     screenshot("privacy-360dp-font-besar")
     open_settings()
-    for row in ("Jalur internet / VPN (tab Privasi)", "Privasi",
-                "Tes kebocoran", "Bahasa", "Pembaruan",
-                "Diagnostik", "Unduhan", "Notifikasi",
+    for row in ("Jalur internet / VPN (tab Privasi)",
+                "Privasi halaman: timezone, bahasa, lokasi, mic/kamera",
+                "Tes kebocoran IP/timezone",
+                "Bahasa tampilan (Indonesia/English)",
+                "Pembaruan aplikasi",
+                "Diagnostik (laporan untuk dibagikan)",
+                "Unduhan (tab File: daftar + folder tujuan)",
+                "Notifikasi VPN, download, agent",
+                "Room & broadcast (chat room + kirim ke semua akun)",
                 "Ulangi tour"):
         scroll_page_until(text=row)
         print(f"[ok] baris Setelan utuh 360dp {row}", flush=True)
