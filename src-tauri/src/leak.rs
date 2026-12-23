@@ -81,6 +81,26 @@ pub fn verdict(
     LeakVerdict::MatchesRoute
 }
 
+/// Is the measured exit IP the direct IP the page was opened
+/// with? Computed here with `route::same_ip`, not by string
+/// compare in the page: different spellings of one IPv6 address
+/// (2001:db8::1 vs 2001:0db8:0:0:0:0:0:1) are the same leak.
+fn same_as_direct(exit_ip: &str, path: &str) -> bool {
+    let Some(query) = path.split_once('?').map(|(_, query)| query) else {
+        return false;
+    };
+    let Some(encoded) = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("directIp="))
+    else {
+        return false;
+    };
+    // IPs need only %3A (':') decoded; anything else stays as-is
+    // and simply will not parse as the same address.
+    let direct = encoded.replace("%3A", ":").replace("%3a", ":");
+    !direct.is_empty() && crate::route::same_ip(exit_ip, &direct)
+}
+
 /// Start the loopback leak-test server; returns its port. Serves
 /// the static page, plus `/exit-ip`: a fresh backend probe of the
 /// public IP through `forwarder_proxy_url` (the same SOCKS5
@@ -106,20 +126,24 @@ pub fn start_server(forwarder_proxy_url: String) -> Result<u16, String> {
                 // only requests addressed to loopback itself. A
                 // public site whose hostname resolves to 127.0.0.1
                 // must not be able to read the exit IP same-origin.
-                let host_ok = request.lines().skip(1).any(|line| {
-                    let Some((name, value)) = line.split_once(':') else {
-                        return false;
-                    };
-                    name.eq_ignore_ascii_case("host")
-                        && matches!(
-                            value
-                                .trim()
-                                .rsplit_once(':')
-                                .map(|(h, _)| h)
-                                .unwrap_or(value.trim()),
-                            "127.0.0.1" | "localhost" | "[::1]"
-                        )
-                });
+                // Exactly one Host header, and it must be
+                // loopback: a second Host must not smuggle a
+                // loopback value past a rebinding name.
+                let hosts: Vec<&str> = request
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                    .map(|(_, value)| value.trim())
+                    .collect();
+                let host_ok = hosts.len() == 1
+                    && matches!(
+                        hosts[0]
+                            .rsplit_once(':')
+                            .map(|(h, _)| h)
+                            .unwrap_or(hosts[0]),
+                        "127.0.0.1" | "localhost" | "[::1]"
+                    );
                 let path = request
                     .lines()
                     .next()
@@ -127,7 +151,7 @@ pub fn start_server(forwarder_proxy_url: String) -> Result<u16, String> {
                     .unwrap_or("/");
                 let (status, content_type, body) = if !host_ok {
                     ("403 Forbidden", "text/plain", "forbidden".to_string())
-                } else if path.starts_with("/exit-ip") {
+                } else if path == "/exit-ip" || path.starts_with("/exit-ip?") {
                     match crate::ip::probe_public_ip(Some(&proxy_url)) {
                         Ok(ip) => {
                             let location = crate::ip::probe_location(&proxy_url, &ip)
@@ -136,9 +160,10 @@ pub fn start_server(forwarder_proxy_url: String) -> Result<u16, String> {
                                 "200 OK",
                                 "application/json",
                                 format!(
-                                    "{{\"ip\":{},\"location\":{}}}",
+                                    "{{\"ip\":{},\"location\":{},\"sameAsDirect\":{}}}",
                                     serde_json::to_string(&ip).unwrap_or_default(),
-                                    serde_json::to_string(&location).unwrap_or_default()
+                                    serde_json::to_string(&location).unwrap_or_default(),
+                                    same_as_direct(&ip, path)
                                 ),
                             )
                         }
@@ -211,7 +236,7 @@ const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown';
 document.getElementById('tz').textContent = tz + (expectedTz ? ' (expected ' + expectedTz + ')' : '');
 document.getElementById('offset').textContent = 'UTC' + (new Date().getTimezoneOffset() <= 0 ? '+' : '-') + Math.abs(new Date().getTimezoneOffset()/60) + 'h';
 document.getElementById('lang').textContent = navigator.language + ' [' + (navigator.languages||[]).join(', ') + ']';
-let exitIp = null, geoDone = false, rtcDone = false;
+let exitIp = null, exitSameAsDirect = false, geoDone = false, rtcDone = false;
 function verdict() {
   const el = document.getElementById('verdict');
   if (!exitIp) { el.textContent = 'Could not check the exit IP. If the route is blocked, that is the fail-closed protection working.'; el.className='warn'; return; }
@@ -222,7 +247,7 @@ function verdict() {
       : 'Direct route: websites see your real IP and system timezone/language because Privacy isolation is set to System. In Auto mode this never happens.';
     el.className=''; return;
   }
-  if (directIp && exitIp === directIp) { el.textContent = 'LEAK: the exit IP equals your direct IP while a VPN/proxy route is selected.'; el.className='bad'; return; }
+  if (directIp && exitSameAsDirect) { el.textContent = 'LEAK: the exit IP equals your direct IP while a VPN/proxy route is selected.'; el.className='bad'; return; }
   if (expectedTz && tz !== expectedTz) { el.textContent = 'IP is routed, but the presented timezone (' + tz + ') does not match the route location (' + expectedTz + '). Check Privacy isolation.'; el.className='warn'; return; }
   el.textContent = 'Matches the route: exit IP differs from direct and the presented timezone fits.';
   el.className='ok';
@@ -231,9 +256,10 @@ function verdict() {
 // local forwarder account traffic uses — never by a fetch from
 // this loopback page, whose browser path can disagree with the
 // account route and produced a false LEAK verdict (v0.3.2).
-fetch('/exit-ip?r=' + Date.now(), {cache: 'no-store'}).then(r=>r.json()).then(d=>{
+fetch('/exit-ip?r=' + Date.now() + '&directIp=' + encodeURIComponent(directIp), {cache: 'no-store'}).then(r=>r.json()).then(d=>{
   if (!d.ip) throw new Error(d.error || 'no ip');
-  exitIp = d.ip; document.getElementById('ip').textContent = exitIp;
+  exitIp = d.ip; exitSameAsDirect = d.sameAsDirect === true;
+  document.getElementById('ip').textContent = exitIp;
   document.getElementById('iploc').textContent = d.location || 'unknown';
   verdict();
 }).catch(()=>{ document.getElementById('ip').textContent='check failed'; document.getElementById('iploc').textContent='unknown'; verdict(); });
@@ -329,6 +355,24 @@ mod tests {
             verdict(true, None, Some("203.0.113.7"), None, None),
             LeakVerdict::Unknown
         );
+    }
+
+    #[test]
+    fn same_ip_verdict_is_computed_in_rust_not_string_compare() {
+        // Different spellings of one IPv6 address must still read
+        // as a leak; the page used to compare raw strings.
+        assert!(same_as_direct(
+            "2001:db8:0:0:0:0:0:1",
+            "/exit-ip?directIp=2001%3Adb8%3A%3A1"
+        ));
+        assert!(!same_as_direct(
+            "2001:db8::2",
+            "/exit-ip?directIp=2001%3Adb8%3A%3A1"
+        ));
+        assert!(!same_as_direct("203.0.113.9", "/exit-ip"));
+        // The page asks the backend instead of comparing strings.
+        assert!(PAGE_HTML.contains("sameAsDirect"));
+        assert!(!PAGE_HTML.contains("exitIp === directIp"));
     }
 
     #[test]

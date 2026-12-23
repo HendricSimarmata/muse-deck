@@ -585,36 +585,48 @@ data class RoomMediaMeta(
 
 fun parseMediaMeta(obj: JSONObject?): RoomMediaMeta? {
     if (obj == null) return null
-    val id = obj.optString("id").trim()
-    // Generic attachments arrive as kind "file" (and older rows
-    // may omit kind/mime entirely). Rejecting them here made the
-    // attachment vanish from the stream — a PNG uploaded as a
-    // generic file showed nothing at all, not even an icon.
-    // mediaRenderPlan decides the preview from kind/mime/name.
+    // Attachment metadata as it can really arrive: older rows and
+    // agent uploads omit kind/mime/name/sha256, send size as a
+    // string, or use kind "audio"/"voice". Rejecting those rows
+    // made the attachment vanish from the stream entirely — not
+    // even a card. Like desktop normalizeMedia, always return a
+    // card; the UI explains honestly when the id is missing (not
+    // downloadable) and learns an unknown size from chunk 0.
+    val rawId = obj.optString("id").trim()
+    val id = if (rawId.matches(Regex("[A-Za-z0-9_-]{1,128}"))) {
+        rawId
+    } else {
+        ""
+    }
     val kind = obj.optString("kind").trim()
         .lowercase(Locale.US).ifEmpty { "file" }
     val mime = obj.optString("mime").trim()
         .ifEmpty { "application/octet-stream" }
-    val name = obj.optString("name").trim()
-    val size = obj.optLong("size", 0L)
-    val sha = obj.optString("sha256").trim()
-    if (!id.matches(Regex("[A-Za-z0-9_-]{1,128}")) ||
-        kind !in listOf("image", "video", "file") ||
-        name.isEmpty() || size <= 0 || size > 25L * 1024 * 1024 ||
-        sha.length != 64
-    ) {
-        return null
+    val name = obj.optString("name").trim().ifEmpty {
+        // A nameless attachment still needs a truthful card and a
+        // correctly-extended download name.
+        val ext = mimeToExt(mime)
+        if (ext != null) "attachment.$ext" else "attachment"
     }
+    val size = obj.optLong(
+        "size", obj.optString("size").toLongOrNull() ?: 0L
+    ).coerceAtLeast(0L)
+    val sha = obj.optString("sha256").trim()
+        .lowercase(Locale.US)
+        .takeIf { it.matches(Regex("[0-9a-f]{64}")) } ?: ""
     return RoomMediaMeta(id, kind, mime, name, size, sha)
 }
 
 /** How an attachment previews in the stream. */
-enum class MediaRenderPlan { IMAGE, VIDEO, TEXT, FILE }
+enum class MediaRenderPlan { IMAGE, VIDEO, AUDIO, TEXT, FILE }
 
 private val IMAGE_EXTS = setOf(
     "png", "jpg", "jpeg", "webp", "gif", "bmp"
 )
 private val VIDEO_EXTS = setOf("mp4", "webm", "mov")
+private val AUDIO_EXTS = setOf(
+    "ogg", "opus", "mp3", "wav", "m4a", "aac", "flac"
+)
 private val TEXT_EXTS = setOf("txt", "md", "log", "csv", "json")
 
 /**
@@ -638,6 +650,11 @@ fun mediaRenderPlan(
             ext in IMAGE_EXTS -> MediaRenderPlan.IMAGE
         k == "video" || m.startsWith("video/") ||
             ext in VIDEO_EXTS -> MediaRenderPlan.VIDEO
+        // Voice notes arrive as kind "file" + audio mime (or a
+        // bare .ogg/.m4a name): they deserve a player, not a
+        // paperclip. Mirrors desktop mediaRenderPlan.
+        k == "audio" || k == "voice" || m.startsWith("audio/") ||
+            ext in AUDIO_EXTS -> MediaRenderPlan.AUDIO
         m.startsWith("text/") || ext in TEXT_EXTS ->
             MediaRenderPlan.TEXT
         else -> MediaRenderPlan.FILE
@@ -701,6 +718,63 @@ fun validateMediaSelection(
     return MediaSelection(MediaVerdict.OK, type.kind, type.mime)
 }
 
+
+private val PASTE_EXT = mapOf(
+    "image/png" to "png", "image/jpeg" to "jpg",
+    "image/webp" to "webp", "image/gif" to "gif",
+    "video/mp4" to "mp4", "video/webm" to "webm",
+    "video/quicktime" to "mov", "application/pdf" to "pdf",
+    "text/plain" to "txt", "application/zip" to "zip"
+)
+
+private val GENERIC_PASTE_NAME = Regex(
+    "^(image|img|screenshot|clipboard|pasted|untitled|" +
+        "lampiran|attachment)( \\(\\d+\\))?(\\.[a-z0-9]+)?$",
+    RegexOption.IGNORE_CASE
+)
+
+/**
+ * Clipboard images arrive unnamed or as a generic "image.png":
+ * give them a real, unique, correctly-extended name instead of
+ * ten indistinguishable "lampiran.png" attachments (the fatal
+ * download rule applies to what we upload too). A real file name
+ * from a copied file is kept exactly. Mirrors desktop
+ * pastedFileName; [stamp] is yyyyMMdd-HHmmss.
+ */
+fun pastedFileName(
+    name: String,
+    mime: String?,
+    stamp: String,
+    index: Int = 0
+): String {
+    val trimmed = name.trim()
+    if (trimmed.isNotEmpty() &&
+        !GENERIC_PASTE_NAME.matches(trimmed)
+    ) {
+        return trimmed
+    }
+    val ext = PASTE_EXT[mime?.substringBefore(';')?.trim()
+        ?.lowercase(Locale.US)]
+        ?: trimmed.substringAfterLast('.', "")
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]"), "")
+            .ifEmpty { mimeToExt(mime) ?: "bin" }
+    return "pasted-$stamp" +
+        (if (index > 0) "-${index + 1}" else "") + ".$ext"
+}
+
+/** SHA-256 of a stream without loading it whole into memory. */
+fun sha256Hex(input: java.io.InputStream): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(64 * 1024)
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        digest.update(buffer, 0, read)
+    }
+    return digest.digest()
+        .joinToString("") { "%02x".format(it) }
+}
 
 /** Human file size for media labels, e.g. "1.2 MB". */
 fun formatMediaBytes(sizeBytes: Long): String = when {
@@ -1288,6 +1362,12 @@ fun effectiveMediaMime(mime: String, name: String): String {
         "mp4" -> "video/mp4"
         "webm" -> "video/webm"
         "mov" -> "video/quicktime"
+        "ogg", "opus" -> "audio/ogg"
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "flac" -> "audio/flac"
         "txt", "md", "log" -> "text/plain"
         "csv" -> "text/csv"
         "json" -> "application/json"

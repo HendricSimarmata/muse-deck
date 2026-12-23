@@ -8,7 +8,7 @@ const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 
 // Token usage persisted on the account, not radar RAM only.
 assert.match(read("src-tauri/src/store.rs"), /pub weekly_used_pct/);
-assert.match(read("src-tauri/src/lib.rs"), /account\.weekly_used_pct = weekly_used_pct/);
+assert.match(read("src-tauri/src/lib.rs"), /account\.weekly_used_pct = merged_weekly/);
 // Hub signature includes usage so the row rebuilds when it changes.
 assert.match(read("src/main.ts"), /a\.weeklyUsedPct \?\? null, a\.additionalMillions/);
 assert.match(read("src/main.ts"), /approve\.smart/);

@@ -152,7 +152,6 @@ impl Tracker {
     /// Apply one page signal for an account Rust already validated.
     /// Returns true when the shell-visible status changed and a
     /// fresh snapshot should be emitted.
-    #[cfg(test)]
     pub fn usage(&self, account_id: &str) -> (Option<u8>, Option<u64>) {
         self.usage.get(account_id).copied().unwrap_or((None, None))
     }
@@ -163,8 +162,14 @@ impl Tracker {
             additional_millions,
         } = signal
         {
-            let next = (weekly_used_pct, additional_millions);
-            let changed = self.usage.get(account_id) != Some(&next);
+            // Merge, never erase: a scan that only parsed one
+            // half (the other section still loading, or its
+            // wording changed) must not wipe the half already
+            // known. `None` means "not seen in this scan", not
+            // "gone".
+            let prev = self.usage(account_id);
+            let next = (weekly_used_pct.or(prev.0), additional_millions.or(prev.1));
+            let changed = prev != next;
             self.usage.insert(account_id.to_string(), next);
             return changed;
         }
@@ -286,11 +291,36 @@ pub fn init_script() -> &'static str {
   var lastHeartbeat = 0;
   var mutationAtHeartbeat = 0;
 
+  var usageTimer = null;
   try {
-    new MutationObserver(function () { lastMutation = Date.now(); })
-      .observe(document.documentElement, {
-        subtree: true, childList: true, characterData: true
-      });
+    new MutationObserver(function (records) {
+      lastMutation = Date.now();
+      // The Usage screen is inserted into the page (settings
+      // overlay) and its numbers often fill in a beat later.
+      // A 2s interval alone misses an open-glance-close visit,
+      // so a mutation whose added text talks about usage
+      // schedules a prompt usage-only scan. The marker check
+      // keeps streaming chat mutations (the common case) from
+      // paying for a body-text scan.
+      if (usageTimer !== null || typeof setTimeout !== 'function') return;
+      for (var r = 0; r < records.length && r < 20; r++) {
+        var nodes = records[r].addedNodes || [];
+        for (var n = 0; n < nodes.length && n < 10; n++) {
+          var added = nodes[n].textContent || '';
+          if (added.length > 20000) added = added.slice(0, 20000);
+          if (/(weekly|mingguan|additional tokens|token tambahan|never expires)/i
+              .test(added)) {
+            usageTimer = setTimeout(function () {
+              usageTimer = null;
+              try { scanUsage(); } catch (e) {}
+            }, 300);
+            return;
+          }
+        }
+      }
+    }).observe(document.documentElement, {
+      subtree: true, childList: true, characterData: true
+    });
   } catch (e) {}
 
   function visible(el) {
@@ -352,65 +382,163 @@ pub fn init_script() -> &'static str {
   }
 
   var lastUsage = null;
-  function usageText() {
-    // The Usage screen is a dialog appended after the chat in the
-    // DOM: scanning only the body head misses it behind a long
-    // transcript. Prefer a dialog that talks about usage; else
-    // scan head + tail so the end of the page is never cut off.
+  var lastUsageSentAt = 0;
+  // Halves seen so far in this page session. A scan that parses
+  // only one section (the other still loading) sends the merged
+  // pair, so a partial read never erases the other half.
+  var seenWeekly = null;
+  var seenAdditional = null;
+
+  function parseAmount(raw, unit) {
+    // "1,5B" (comma decimal) vs "1,000,000" / "1.000.000"
+    // (thousands groups). Indonesian units: miliar = B,
+    // juta = M, ribu = K. No unit = a raw token count.
+    var clean = /^\d{1,3}([.,]\d{3})+$/.test(raw)
+      ? raw.replace(/[.,]/g, '')
+      : raw.replace(',', '.');
+    var u = (unit || '').toLowerCase();
+    var mult = (u === 'b' || u === 'miliar') ? 1000
+      : (u === 'm' || u === 'juta') ? 1
+      : (u === 'k' || u === 'ribu') ? 0.001 : 0.000001;
+    var value = Math.round(parseFloat(clean) * mult);
+    return value >= 0 && value <= 1000000 ? value : null;
+  }
+
+  // Parse one candidate text (a dialog, or the body). Returns
+  // [weeklyUsedPct, additionalMillions], either may be null.
+  // The real screen reads e.g. "Free plan / Weekly limit resets
+  // on Oct 30 / 3% used / Additional tokens / Never expires /
+  // 0% used (1B tokens left)"; Indonesian builds use mingguan /
+  // terpakai / token tambahan / sisa. Section slicing matters:
+  // the additional section has its own "% used", which a loose
+  // weekly regex happily steals when the weekly number is
+  // absent or further away than the search window.
+  function parseUsage(text) {
+    if (!text) return [null, null];
+    // Context gate: a chat merely mentioning "weekly limit …
+    // 50% used … additional tokens" must not persist as usage.
+    // The real screen always pairs its sections with a reset
+    // or never-expires line; require that shape.
+    var screenShape =
+      /(weekly limit resets|never expires|batas mingguan|tidak pernah kedaluwarsa)/i
+        .test(text) ||
+      (/(weekly|mingguan)/i.test(text) &&
+        /(additional tokens|token tambahan|referral bonus|bonus referral)/i
+          .test(text) &&
+        /(resets|diatur ulang|expires|kedaluwarsa)/i.test(text));
+    if (!screenShape) return [null, null];
+    var weekly = null, additional = null;
+    var addLabel = text.search(
+      /(additional tokens|token tambahan|referral(?: bonus)?|bonus (?:tokens|token|referral))/i);
+    var weekAt = text.search(/(weekly|mingguan)/i);
+    if (weekAt >= 0) {
+      var wEnd = addLabel > weekAt ? addLabel : text.length;
+      // Percent may sit just before the label ("3% used ·
+      // weekly limit"), so keep a short look-behind.
+      var slice = text.slice(Math.max(0, weekAt - 80),
+        Math.min(wEnd, weekAt + 240));
+      var used = slice.match(
+        /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(used|terpakai|digunakan)/i) ||
+        slice.match(
+          /(?:used|terpakai|menggunakan)[\s\S]{0,30}?(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+      var left = slice.match(
+        /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(left|remaining|tersisa|sisa)/i) ||
+        slice.match(
+          /(?:sisa|tersisa)[\s\S]{0,20}?(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+      var pct = used ? parseFloat(used[1].replace(',', '.'))
+        : left ? 100 - parseFloat(left[1].replace(',', '.')) : null;
+      if (pct !== null && pct >= 0 && pct <= 100) {
+        weekly = Math.round(pct);
+      }
+    }
+    if (addLabel >= 0) {
+      var aSlice = text.slice(addLabel, addLabel + 240);
+      // Amount inside the section, skipping its "% used": the
+      // amount must carry a unit, the word token(s), or a
+      // left/remaining marker, so a stray date digit or the
+      // percent itself never reads as a balance.
+      var am = aSlice.match(
+        /([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])\s*(?:tokens?|token)?\s*(?:left|remaining|tersisa)?/i) ||
+        aSlice.match(
+          /([\d][\d.,]*)\s*(?:tokens?|token)\s*(left|remaining|tersisa)/i) ||
+        aSlice.match(
+          /(?:sisa|tersisa|left|remaining)[\s\S]{0,20}?([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
+      if (am && !/^\d{1,3}%/.test(aSlice.slice(am.index))) {
+        additional = parseAmount(am[1],
+          /^(miliar|juta|ribu|[BMK])$/i.test(am[2] || '') ? am[2] : '');
+      }
+    }
+    if (additional === null) {
+      // Amount before its label: "6B additional tokens left",
+      // "sisa 1B token".
+      var bm = text.match(
+        /([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])\s*(?:additional|referral|bonus|tambahan)?\s*(?:tokens?|token)\s*(left|remaining|tersisa)/i) ||
+        text.match(
+          /(?:sisa|tersisa)\s*([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
+      if (bm) additional = parseAmount(bm[1], bm[2] || '');
+    }
+    return [weekly, additional];
+  }
+
+  function usageCandidates() {
+    // The Usage screen is a dialog appended after the chat in
+    // the DOM: scanning only the body head misses it behind a
+    // long transcript. Every dialog is a candidate (an invite
+    // dialog mentioning referral must not shadow the real
+    // Usage dialog), then the body head + tail.
+    var out = [];
     var dialogs = document.querySelectorAll(
       '[role="dialog"], [role="alertdialog"]');
     for (var d = 0; d < dialogs.length && d < 20; d++) {
       var dt = dialogs[d].innerText || '';
-      if (/(weekly|mingguan|additional tokens|referral)/i.test(dt)) {
-        return dt.slice(0, 20000);
-      }
+      if (dt) out.push(dt.slice(0, 20000));
     }
     var text = (document.body && document.body.innerText) || '';
-    return text.length > 40000
-      ? text.slice(0, 20000) + '\n' + text.slice(-20000)
-      : text;
+    if (text) {
+      out.push(text.length > 40000
+        ? text.slice(0, 20000) + '\n' + text.slice(-20000)
+        : text);
+    }
+    return out;
   }
+
   function scanUsage() {
     // Honest source: the account's own Usage screen text only.
-    // Weekly shows percent used (or left); additional
-    // (referral/bonus) tokens show an amount left. Absent text =
-    // no signal, the shell shows an em dash instead of inventing
-    // numbers. Returns true when it navigated: the caller must
-    // not send another signal in the same tick, because a second
-    // location.assign overwrites the first in the webview and
-    // lastUsage would then suppress every resend — the usage
-    // signal was lost forever when an account opened or woke
-    // directly on the Usage screen.
-    var text = usageText();
-    var weekly = null, additional = null;
-    var wm = text.match(/(\d{1,3})%\s*(used|terpakai)[\s\S]{0,80}?(weekly|mingguan|resets)/i) ||
-      text.match(/(weekly|mingguan)[\s\S]{0,80}?(\d{1,3})%\s*(used|terpakai)/i);
-    if (wm) {
-      weekly = Number(/^\d+$/.test(wm[1]) ? wm[1] : wm[2]);
-    } else {
-      var lm = text.match(/(\d{1,3})%\s*(left|remaining|tersisa)[\s\S]{0,80}?(weekly|mingguan|resets)/i) ||
-        text.match(/(weekly|mingguan)[\s\S]{0,80}?(\d{1,3})%\s*(left|remaining|tersisa)/i);
-      if (lm) weekly = 100 - Number(/^\d+$/.test(lm[1]) ? lm[1] : lm[2]);
+    // Absent text = no signal; the shell shows how to reveal
+    // it instead of inventing numbers. Returns true when it
+    // navigated: the caller must not send another signal in
+    // the same tick, because a second location.assign
+    // overwrites the first in the webview and lastUsage would
+    // then suppress every resend — the usage signal was lost
+    // forever when an account opened or woke directly on the
+    // Usage screen.
+    var best = [null, null];
+    var candidates = usageCandidates();
+    for (var c = 0; c < candidates.length; c++) {
+      var parsed = parseUsage(candidates[c]);
+      if (parsed[0] !== null && parsed[1] !== null) { best = parsed; break; }
+      if (best[0] === null && parsed[0] !== null) best[0] = parsed[0];
+      if (best[1] === null && parsed[1] !== null) best[1] = parsed[1];
     }
-    if (weekly !== null && (weekly < 0 || weekly > 100)) weekly = null;
-    var am = text.match(/(?:additional tokens|referral(?: bonus)?|bonus tokens)[\s\S]{0,120}?([\d][\d.,]*)\s*([BMK])?\s*tokens?\s*(left|remaining|tersisa)?/i) ||
-      text.match(/([\d][\d.,]*)\s*([BMK])\s*tokens?\s*(left|remaining|tersisa)/i);
-    if (am) {
-      // "1,5B" (comma decimal) vs "1,000,000" (thousands groups).
-      var raw = /^\d{1,3}([.,]\d{3})+$/.test(am[1])
-        ? am[1].replace(/[.,]/g, '')
-        : am[1].replace(',', '.');
-      // No unit letter = a raw token count, not millions.
-      var mult = am[2] === 'B' ? 1000 : am[2] === 'M' ? 1
-        : am[2] === 'K' ? 0.001 : 0.000001;
-      additional = Math.round(parseFloat(raw) * mult);
-      if (!(additional >= 0)) additional = null;
+    if (best[0] === null && best[1] === null) {
+      // Usage screen closed (or never opened): forget the last
+      // token so reopening Usage resends even the same values.
+      // One lost signal must not mute the account for the
+      // whole page session.
+      lastUsage = null;
+      return false;
     }
-    if (weekly === null && additional === null) return false;
-    var token = 'usage-w' + (weekly === null ? 'x' : weekly) +
-      '-a' + (additional === null ? 'x' : additional);
-    if (token === lastUsage) return false;
+    if (best[0] !== null) seenWeekly = best[0];
+    if (best[1] !== null) seenAdditional = best[1];
+    var token = 'usage-w' + (seenWeekly === null ? 'x' : seenWeekly) +
+      '-a' + (seenAdditional === null ? 'x' : seenAdditional);
+    var now = Date.now();
+    // Same values still on screen: resend at most every 30s,
+    // in case the first signal was dropped on the floor (the
+    // Rust side dedupes and only emits on a real change).
+    if (token === lastUsage && now - lastUsageSentAt < 30000) return false;
     lastUsage = token;
+    lastUsageSentAt = now;
     location.assign('/__muse-deck-agent/' + token);
     return true;
   }
@@ -509,6 +637,26 @@ mod tests {
         ));
         assert_eq!(tracker.usage("a"), (Some(3), Some(1000)));
         assert_eq!(tracker.usage("b"), (None, None));
+        // A later partial scan (one section still loading)
+        // merges instead of erasing the half already known.
+        assert!(tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Some(9),
+                additional_millions: None
+            },
+            20
+        ));
+        assert_eq!(tracker.usage("a"), (Some(9), Some(1000)));
+        assert!(!tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: None,
+                additional_millions: Some(1000)
+            },
+            30
+        ));
+        assert_eq!(tracker.usage("a"), (Some(9), Some(1000)));
     }
 
     #[test]

@@ -238,7 +238,16 @@ fn sanitize(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+            // Bidi/format controls (U+202E & friends, zero-width,
+            // BOM, soft hyphen) spoof the visible extension in
+            // Explorer and the download toast; a page-supplied
+            // name must not carry them.
+            if c.is_control()
+                || "/\\:*?\"<>|".contains(c)
+                || matches!(c,
+                    '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
                 '_'
             } else {
                 c
@@ -793,6 +802,13 @@ mod tests {
         // Trailing space/dot in the stem must not reach Windows.
         assert_eq!(meaningful("CON .png").unwrap(), "CON_.png");
         assert_eq!(meaningful("report .pdf").unwrap(), "report.pdf");
+        // Bidi/format controls spoof the visible extension in
+        // Explorer and the toast ("report\u{202e}txt.exe" renders
+        // as reportexe.txt); they must not survive sanitizing.
+        let spoof = meaningful("report\u{202e}txt.exe").unwrap();
+        assert!(!spoof.contains('\u{202e}'), "{spoof}");
+        let zw = meaningful("re\u{200b}port\u{feff}.pdf").unwrap();
+        assert!(!zw.contains(['\u{200b}', '\u{feff}']), "{zw}");
     }
 
     #[test]

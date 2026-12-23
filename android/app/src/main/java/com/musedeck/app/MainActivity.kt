@@ -110,6 +110,7 @@ class MainActivity : AppCompatActivity() {
     // Home-screen shortcut target tapped before the main UI was
     // ready (cold start / onboarding): applied in startMainUi.
     private var pendingShortcutAccountId: String? = null
+    private var pendingInviteLink: String? = null
 
     /** Teks UI dalam bahasa terpilih: s(Bahasa Indonesia, English). */
     private fun s(id: String, en: String): String =
@@ -376,6 +377,7 @@ class MainActivity : AppCompatActivity() {
     private var autoApproveLog: MutableList<AutoApproveLogEntry> =
         mutableListOf()
     private var hubPendingContainer: LinearLayout? = null
+    private var hubPendingScroll: ScrollView? = null
     private var lastHubPendingSig: String = ""
 
     // Views + navigasi bawah 6 tab (Chat/Akun/Project/File/
@@ -953,6 +955,7 @@ class MainActivity : AppCompatActivity() {
         }
         pendingShortcutAccountId =
             intent?.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)
+        pendingInviteLink = inviteLinkFromIntent(intent)
         store = Store(this)
         tunnelManager = TunnelManager(this)
         hubSort = parseHubSort(store.hubSortRaw)
@@ -1192,10 +1195,34 @@ class MainActivity : AppCompatActivity() {
             pendingShortcutAccountId = null
             openAccountFromShortcut(accountId)
         }
+        pendingInviteLink?.let { link ->
+            pendingInviteLink = null
+            openInviteLink(link)
+        }
         if (pendingWhatsNew && tourOnDone == null) {
             pendingWhatsNew = false
             mainHandler.postDelayed({ showWhatsNew() }, 1_200)
         }
+    }
+
+    /** A musedeck://room invite link from another app, or null. */
+    private fun inviteLinkFromIntent(intent: Intent?): String? {
+        val data = intent?.data ?: return null
+        if (data.scheme != "musedeck" || data.host != "room") {
+            return null
+        }
+        val link = data.toString()
+        return if (parseInviteLink(link) != null) link else null
+    }
+
+    /**
+     * Open the Room page with the join form prefilled from a
+     * tapped invite link. Never auto-join: the link carries a
+     * token, so the user reviews and taps Join themselves.
+     */
+    private fun openInviteLink(link: String) {
+        roomBroadcastDialog()
+        activeRoomPage?.prefillJoin(link)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1204,6 +1231,11 @@ class MainActivity : AppCompatActivity() {
         if (!mainUiStarted) {
             pendingShortcutAccountId =
                 intent.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)
+            pendingInviteLink = inviteLinkFromIntent(intent)
+            return
+        }
+        inviteLinkFromIntent(intent)?.let { link ->
+            openInviteLink(link)
             return
         }
         intent.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)?.let {
@@ -1862,17 +1894,30 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         })
+        fun noPageToast() = toast(
+            s(
+                "Belum ada halaman akun yang terbuka. Bangunkan/pilih akun di tab Akun dulu.",
+                "No account page is open yet. Wake or pick an account in the Accounts tab first."
+            )
+        )
         header.addView(navButton(
             "⟳", s("Muat ulang halaman", "Reload the page")
         ) {
-            if (vpnState.blocked) blockedToast()
-            else activeWebView()?.reload()
+            when {
+                vpnState.blocked -> blockedToast()
+                activeWebView() != null -> activeWebView()?.reload()
+                else -> noPageToast()
+            }
         })
         header.addView(navButton(
             "⌂", s("Ke beranda Muse", "Go to the Muse home page")
         ) {
-            if (vpnState.blocked) blockedToast()
-            else activeWebView()?.loadUrl(HOME_URL)
+            when {
+                vpnState.blocked -> blockedToast()
+                activeWebView() != null ->
+                    activeWebView()?.loadUrl(HOME_URL)
+                else -> noPageToast()
+            }
         })
         // Lonceng decision inbox: angka = akun yang menunggu
         // keputusanmu. Ketuk membuka Akun tersaring keputusan;
@@ -2170,6 +2215,45 @@ class MainActivity : AppCompatActivity() {
                         shareDownload(item.uri, item.mime, item.fileName)
                     }
                 }
+            })
+        }
+        if (recent.isNotEmpty()) {
+            content.addView(menuRow(
+                s(
+                    "Hapus daftar unduhan (file tetap ada)",
+                    "Clear download list (files stay)"
+                )
+            ) {
+                AlertDialog.Builder(this)
+                    .setTitle(
+                        s(
+                            "Hapus daftar unduhan?",
+                            "Clear the download list?"
+                        )
+                    )
+                    .setMessage(
+                        s(
+                            "Hanya daftarnya di aplikasi ini yang dihapus. File yang sudah terunduh tetap ada di Galeri/Downloads/folder custom.",
+                            "Only this app's list is cleared. Downloaded files stay in the Gallery/Downloads/your custom folder."
+                        )
+                    )
+                    .setPositiveButton(
+                        s("Hapus daftar", "Clear list")
+                    ) { _, _ ->
+                        store.clearRecentDownloads()
+                        toast(
+                            s(
+                                "Daftar unduhan dihapus. File tetap ada.",
+                                "Download list cleared. Files stay."
+                            )
+                        )
+                        refreshFiles()
+                        if (currentTab == DeckTab.PRIVACY) {
+                            refreshPrivacy()
+                        }
+                    }
+                    .setNegativeButton(s("Batal", "Cancel"), null)
+                    .show()
             })
         }
         content.addView(sectionTitle(s("Folder", "Folder")))
@@ -2751,6 +2835,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         /**
+         * Invite link tapped in another app: land on the room
+         * list with the join form open and prefilled. Joining
+         * still needs the user's own tap on Gabung room.
+         */
+        fun prefillJoin(link: String) {
+            captureDrafts()
+            invalidateRefresh()
+            pollHandler.removeCallbacks(pollRunnable)
+            openSlug = null
+            joinLink = link
+            joinAdvancedOpen = true
+            render(scrollTop = true)
+            announce(
+                s(
+                    "Link undangan terisi di bawah. Periksa, lalu ketuk Gabung room — kamu belum bergabung.",
+                    "The invite link is filled in below. Review it, then tap Join room — you have not joined yet."
+                )
+            )
+        }
+
+        /**
          * Shell rebuilt (language/theme/font): the overlay was
          * attached to the OLD root frame, which buildUi discarded.
          * Without this the page is orphaned — invisible, yet its
@@ -3018,9 +3123,27 @@ class MainActivity : AppCompatActivity() {
             else -> s("Belum mulai", "Not started")
         }
 
+        private var lastErrorToastMsg: String = ""
+        private var lastErrorToastMs: Long = 0L
+
         private fun setStatus(message: String, error: Boolean = false) {
             statusMsg = message
             statusError = error
+            // The status banner sits at the top of a long page;
+            // an error from a button far below it read as a dead
+            // button. Toast errors where the user tapped too,
+            // deduped so a repeating background failure (poll,
+            // persist) cannot toast-spam.
+            if (error && message.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                if (message != lastErrorToastMsg ||
+                    now - lastErrorToastMs > 30_000L
+                ) {
+                    lastErrorToastMsg = message
+                    lastErrorToastMs = now
+                    toast(message)
+                }
+            }
             statusView?.apply {
                 text = message
                 visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
@@ -3561,13 +3684,9 @@ class MainActivity : AppCompatActivity() {
          */
         private fun blockedByOldSchema(action: String): Boolean {
             if (!oldSchemaBlocks(action, oldSchema)) return false
+            // setStatus toasts the error where the user tapped
+            // and keeps the full instruction in the banner.
             setStatus(oldSchemaMessage(), error = true)
-            toast(
-                s(
-                    "✗ Belum bisa: schema roomchat di Supabase masih versi lama. Run ulang schema.sql terbaru dulu (detail di banner atas).",
-                    "✗ Not yet: the roomchat schema in your Supabase is the old version. Re-Run the latest schema.sql first (details in the banner above)."
-                )
-            )
             return true
         }
 
@@ -3641,8 +3760,10 @@ class MainActivity : AppCompatActivity() {
          * dead button. Toast it too.
          */
         private fun announce(message: String, error: Boolean = false) {
+            // Errors toast inside setStatus (deduped); success
+            // outcomes toast here. Never both.
             setStatus(message, error = error)
-            if (message.isNotEmpty()) toast(message)
+            if (message.isNotEmpty() && !error) toast(message)
         }
 
         private fun beginBusy(): Boolean {
@@ -3746,6 +3867,25 @@ class MainActivity : AppCompatActivity() {
 
         private fun backToList() {
             captureDrafts()
+            invalidateRefresh()
+            if (pendingMediaList.isNotEmpty()) {
+                // Unsent attachments do not survive leaving the
+                // room; name them instead of dropping silently.
+                toast(
+                    s(
+                        "Lampiran belum terkirim dibuang: " +
+                            pendingMediaList.joinToString(", ") {
+                                it.name
+                            },
+                        "Unsent attachments discarded: " +
+                            pendingMediaList.joinToString(", ") {
+                                it.name
+                            }
+                    )
+                )
+                pendingMediaList.clear()
+                mediaProgress = ""
+            }
             invalidateRefresh()
             pollHandler.removeCallbacks(pollRunnable)
             openSlug = null
@@ -4582,6 +4722,30 @@ class MainActivity : AppCompatActivity() {
                     refreshDetail(room, silent = false, initial = false)
                 }
             )
+            // The composer sits after up to 200 message cards;
+            // without a jump, replying means scrolling the
+            // whole history every time.
+            content.addView(
+                fullButton(
+                    s("↓ Tulis pesan", "↓ Write a message")
+                ) {
+                    val field = messageField
+                    val scroll = overlay
+                    if (field != null && scroll != null) {
+                        val fieldLoc = IntArray(2)
+                        val scrollLoc = IntArray(2)
+                        field.getLocationOnScreen(fieldLoc)
+                        scroll.getLocationOnScreen(scrollLoc)
+                        scroll.smoothScrollTo(
+                            0,
+                            scroll.scrollY +
+                                (fieldLoc[1] - scrollLoc[1]) -
+                                dp(80)
+                        )
+                        field.requestFocus()
+                    }
+                }
+            )
 
             if (room.myName.isBlank()) {
                 val box = cardBox()
@@ -4738,6 +4902,9 @@ class MainActivity : AppCompatActivity() {
                         "📎 Attach files (pick many at once)"
                     )
                 ) {
+                    // Observer/closed: say so BEFORE the picker,
+                    // not after the user picked files.
+                    if (!canAttachMedia(room)) return@fullButton
                     try {
                         roomMediaLauncher.launch(arrayOf("*/*"))
                     } catch (e: Exception) {
@@ -4757,7 +4924,11 @@ class MainActivity : AppCompatActivity() {
                         "📋 Tempel lampiran dari clipboard",
                         "📋 Paste attachment from clipboard"
                     )
-                ) { pasteAttachmentFromClipboard() }
+                ) {
+                    if (canAttachMedia(room)) {
+                        pasteAttachmentFromClipboard()
+                    }
+                }
             )
             content.addView(
                 wrapLabel(
@@ -4791,67 +4962,144 @@ class MainActivity : AppCompatActivity() {
                     val pendingPlan = mediaRenderPlan(
                         pending.kind, pending.mime, pending.name
                     )
-                    if (pendingPlan == MediaRenderPlan.IMAGE) {
-                        val bounds = BitmapFactory.Options().apply {
-                            inJustDecodeBounds = true
-                        }
-                        BitmapFactory.decodeByteArray(
-                            pending.bytes, 0, pending.bytes.size,
-                            bounds
-                        )
-                        var sample = 1
-                        while (bounds.outWidth / sample > 512 ||
-                            bounds.outHeight / sample > 512
-                        ) {
-                            sample *= 2
-                        }
-                        val bitmap = BitmapFactory.decodeByteArray(
-                            pending.bytes, 0, pending.bytes.size,
-                            BitmapFactory.Options().apply {
-                                inSampleSize = sample
-                            }
-                        )
-                        if (bitmap != null) {
-                            box.addView(
-                                ImageView(this@MainActivity).apply {
-                                    setImageBitmap(bitmap)
-                                    adjustViewBounds = true
-                                    maxHeight = dp(240)
-                                    contentDescription = pending.name
-                                    layoutParams =
-                                        LinearLayout.LayoutParams(
-                                            ViewGroup.LayoutParams
-                                                .MATCH_PARENT,
-                                            ViewGroup.LayoutParams
-                                                .WRAP_CONTENT
-                                        ).apply { topMargin = dp(6) }
-                                }
+                    when (pendingPlan) {
+                        MediaRenderPlan.IMAGE -> {
+                            val bitmap = decodeSampledBitmap(
+                                null, pending.bytes, 512
                             )
+                            if (bitmap != null) {
+                                box.addView(
+                                    ImageView(this@MainActivity).apply {
+                                        setImageBitmap(bitmap)
+                                        adjustViewBounds = true
+                                        maxHeight = dp(240)
+                                        contentDescription = s(
+                                            "${pending.name}. Ketuk untuk lihat besar.",
+                                            "${pending.name}. Tap to view large."
+                                        )
+                                        isClickable = true
+                                        isFocusable = true
+                                        setOnClickListener {
+                                            showPendingViewer(pending)
+                                        }
+                                        layoutParams =
+                                            LinearLayout.LayoutParams(
+                                                ViewGroup.LayoutParams
+                                                    .MATCH_PARENT,
+                                                ViewGroup.LayoutParams
+                                                    .WRAP_CONTENT
+                                            ).apply {
+                                                topMargin = dp(6)
+                                            }
+                                    }
+                                )
+                            } else {
+                                box.addView(
+                                    wrapLabel(
+                                        s(
+                                            "🖼 ${pending.name} — pratinjau gambar tidak bisa ditampilkan di HP ini.",
+                                            "🖼 ${pending.name} — the image preview cannot be shown on this phone."
+                                        ),
+                                        color = ink
+                                    )
+                                )
+                            }
                         }
-                    } else if (pendingPlan == MediaRenderPlan.VIDEO) {
-                        val video = VideoView(this@MainActivity).apply {
-                            layoutParams = LinearLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                dp(200)
-                            ).apply { topMargin = dp(6) }
-                            setVideoURI(pending.uri)
-                            val controller =
-                                MediaController(this@MainActivity)
-                            controller.setAnchorView(this)
-                            setMediaController(controller)
-                            seekTo(1)
-                        }
-                        box.addView(video)
-                    } else {
-                        box.addView(
-                            wrapLabel(
+                        MediaRenderPlan.VIDEO -> {
+                            val errorLabel = wrapLabel(
                                 s(
-                                    "📄 File siap dikirim: ${pending.name}",
-                                    "📄 File ready to send: ${pending.name}"
+                                    "🎬 ${pending.name} tidak bisa diputar di HP ini.",
+                                    "🎬 ${pending.name} cannot be played on this phone."
+                                ),
+                                color = danger
+                            ).apply { visibility = View.GONE }
+                            val video = VideoView(this@MainActivity).apply {
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                        dp(200)
+                                    ).apply { topMargin = dp(6) }
+                                setVideoURI(pending.uri)
+                                val controller =
+                                    MediaController(this@MainActivity)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setOnErrorListener { _, _, _ ->
+                                    visibility = View.GONE
+                                    errorLabel.visibility =
+                                        View.VISIBLE
+                                    true
+                                }
+                                seekTo(1)
+                            }
+                            box.addView(video)
+                            box.addView(errorLabel)
+                        }
+                        MediaRenderPlan.AUDIO -> {
+                            box.addView(
+                                wrapLabel(
+                                    "🎙 ${pending.name}",
+                                    color = ink
                                 )
                             )
-                        )
+                            box.addView(
+                                audioPlayerButton(
+                                    pending.name, null, pending.uri
+                                )
+                            )
+                        }
+                        MediaRenderPlan.TEXT -> {
+                            val text = String(
+                                pending.bytes.copyOf(
+                                    minOf(pending.bytes.size, 2000)
+                                ),
+                                Charsets.UTF_8
+                            )
+                            box.addView(
+                                wrapLabel(
+                                    text.ifBlank {
+                                        "📄 ${pending.name}"
+                                    },
+                                    color = ink
+                                ).apply {
+                                    setTextIsSelectable(true)
+                                    isClickable = true
+                                    setOnClickListener {
+                                        showPendingViewer(pending)
+                                    }
+                                }
+                            )
+                            if (pending.bytes.size > 2000) {
+                                box.addView(
+                                    wrapLabel(
+                                        s(
+                                            "… (pratinjau dipotong; ketuk teks atau Lihat untuk isi lebih lengkap)",
+                                            "… (preview cut off; tap the text or View for more)"
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                        MediaRenderPlan.FILE -> {
+                            box.addView(
+                                wrapLabel(
+                                    s(
+                                        "📎 File siap dikirim: ${pending.name}",
+                                        "📎 File ready to send: ${pending.name}"
+                                    )
+                                )
+                            )
+                        }
                     }
+                    box.addView(
+                        fullButton(
+                            s(
+                                "Lihat ${pending.name}",
+                                "View ${pending.name}"
+                            )
+                        ) { showPendingViewer(pending) }
+                    )
                     box.addView(
                         fullButton(
                             s(
@@ -6089,6 +6337,23 @@ class MainActivity : AppCompatActivity() {
 
         private fun sendMessage(room: SavedRoom) {
             captureDrafts()
+            if (room.closed || room.myRole == "observer") {
+                announce(
+                    if (room.closed) {
+                        s(
+                            "✗ Room sedang ditutup, pesan tidak bisa dikirim sampai pemilik membuka lagi. Draftmu tetap tersimpan.",
+                            "✗ The room is closed, messages cannot be sent until the owner reopens it. Your draft is kept."
+                        )
+                    } else {
+                        s(
+                            "✗ Kamu pengamat di room ini: bisa membaca, tidak bisa kirim. Draftmu tetap tersimpan.",
+                            "✗ You are an observer in this room: you can read, but not send. Your draft is kept."
+                        )
+                    },
+                    error = true
+                )
+                return
+            }
             val text = room.draft.trim()
             if (text.isEmpty()) {
                 setStatus(
@@ -6118,11 +6383,16 @@ class MainActivity : AppCompatActivity() {
                 )
             ) { code, _, raw ->
                 if (code in 200..299) {
-                    room.draft = ""
+                    // Only clear what was sent: text typed
+                    // while the send was in flight is a new
+                    // draft, not part of this message.
+                    if (room.draft.trim() == text) {
+                        room.draft = ""
+                        messageField?.setText("")
+                    }
                     replyToId = 0L
                     replyToFrom = ""
                     replyToExcerpt = ""
-                    messageField?.setText("")
                     persistAll()
                     afterRoomAction(
                         room, code, raw,
@@ -6199,8 +6469,7 @@ class MainActivity : AppCompatActivity() {
                     "Clipboard tidak berisi file/gambar yang bisa ditempel. Salin gambar/file dulu (mis. dari Galeri: Bagikan → Salin, atau tekan lama gambar → Salin), lalu ketuk Tempel lagi. Teks biasa ditempel langsung ke kotak pesan.",
                     "The clipboard holds no file/image that can be pasted. Copy an image/file first (e.g. in the Gallery: Share → Copy, or long-press an image → Copy), then tap Paste again. Plain text pastes straight into the message box."
                 )
-                setStatus(message, error = true)
-                toast(message)
+                announce(message, error = true)
                 return
             }
             onMediaPicked(uris)
@@ -6208,7 +6477,8 @@ class MainActivity : AppCompatActivity() {
 
         /** Read + validate one picked/pasted file. */
         private fun readPendingMedia(
-            uri: Uri
+            uri: Uri,
+            index: Int = 0
         ): Pair<PendingMedia?, String?> {
             var name = ""
             try {
@@ -6237,14 +6507,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 val bytes = out.toByteArray()
-                if (name.isBlank()) {
-                    val ext = mimeToExt(mime)
-                    name = if (ext != null) {
-                        "lampiran.$ext"
-                    } else {
-                        "lampiran"
-                    }
-                }
+                // Generic/unnamed clipboard files get a real
+                // unique name (desktop pastedFileName parity);
+                // a real copied file name is kept exactly.
+                name = pastedFileName(
+                    name, mime, downloadTimestamp(), index
+                )
                 val verdict = validateMediaSelection(
                     name, mime, bytes.size.toLong()
                 )
@@ -6284,8 +6552,21 @@ class MainActivity : AppCompatActivity() {
          * list, bad ones are named with their reason — a bulk
          * pick never silently drops a file.
          */
+        private var mediaPicking: Boolean = false
+
         fun onMediaPicked(uris: List<Uri>) {
             val room = currentRoom() ?: return
+            if (!canAttachMedia(room)) return
+            if (mediaPicking) {
+                announce(
+                    s(
+                        "Sebentar, lampiran sebelumnya masih dibaca…",
+                        "One moment, the previous attachments are still being read…"
+                    )
+                )
+                return
+            }
+            mediaPicking = true
             setStatus(
                 s(
                     "Membaca ${uris.size} file…",
@@ -6301,7 +6582,7 @@ class MainActivity : AppCompatActivity() {
                 var totalBytes = pendingMediaList.sumOf {
                     it.bytes.size.toLong()
                 }
-                for (uri in uris) {
+                for ((index, uri) in uris.withIndex()) {
                     if (pendingMediaList.size + picked.size >= 10) {
                         failures.add(
                             s(
@@ -6311,7 +6592,7 @@ class MainActivity : AppCompatActivity() {
                         )
                         break
                     }
-                    val (media, failure) = readPendingMedia(uri)
+                    val (media, failure) = readPendingMedia(uri, index)
                     if (media != null) {
                         if (totalBytes + media.bytes.size >
                             75L * 1024 * 1024
@@ -6324,13 +6605,51 @@ class MainActivity : AppCompatActivity() {
                             )
                         } else {
                             totalBytes += media.bytes.size
-                            picked.add(media)
+                            // Same name twice in one bulk pick
+                            // is indistinguishable in the list
+                            // and in the room: number the copy.
+                            val taken = (
+                                pendingMediaList.map { it.name } +
+                                    picked.map { it.name }
+                                ).toSet()
+                            val uniqueName = uniqueDownloadName(
+                                media.name
+                            ) { it in taken }
+                            picked.add(
+                                if (uniqueName == media.name) {
+                                    media
+                                } else {
+                                    PendingMedia(
+                                        media.uri, uniqueName,
+                                        media.kind, media.mime,
+                                        media.bytes, media.clientId
+                                    )
+                                }
+                            )
                         }
                     }
                     if (failure != null) failures.add(failure)
                 }
                 runOnUiThread {
+                    mediaPicking = false
                     if (openSlug != room.slug || overlay == null) {
+                        // Picked files must never vanish
+                        // silently because the user switched
+                        // rooms while they were being read.
+                        if (picked.isNotEmpty()) {
+                            toast(
+                                s(
+                                    "✗ ${picked.size} lampiran tidak jadi ditambah karena room berganti: " +
+                                        picked.joinToString(", ") {
+                                            it.name
+                                        } + ". Lampirkan lagi di room tujuan.",
+                                    "✗ ${picked.size} attachment(s) were not added because the room changed: " +
+                                        picked.joinToString(", ") {
+                                            it.name
+                                        } + ". Attach them again in the target room."
+                                )
+                            )
+                        }
                         return@runOnUiThread
                     }
                     pendingMediaList.addAll(picked)
@@ -6457,6 +6776,32 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        /** Attach/paste gate: observer and closed rooms explain
+         *  themselves at tap time, before any file is picked. */
+        private fun canAttachMedia(room: SavedRoom): Boolean {
+            if (room.closed) {
+                announce(
+                    s(
+                        "✗ Room sedang ditutup, lampiran tidak bisa dikirim sampai pemilik membuka lagi.",
+                        "✗ The room is closed, attachments cannot be sent until the owner reopens it."
+                    ),
+                    error = true
+                )
+                return false
+            }
+            if (room.myRole == "observer") {
+                announce(
+                    s(
+                        "✗ Kamu pengamat di room ini: bisa membaca, tidak bisa kirim lampiran.",
+                        "✗ You are an observer in this room: you can read, but not send attachments."
+                    ),
+                    error = true
+                )
+                return false
+            }
+            return true
+        }
+
         private fun sendMedia(room: SavedRoom) {
             captureDrafts()
             if (replyToId > 0L) {
@@ -6540,9 +6885,15 @@ class MainActivity : AppCompatActivity() {
                     // or dedupes on the server).
                     pendingMediaList.removeAll(sent.toSet())
                     val captionSent = sent.contains(queue.first())
-                    if (captionSent) {
+                    if (captionSent &&
+                        room.draft.trim() == caption
+                    ) {
+                        // Text typed during the upload is a new
+                        // draft, not the sent caption.
                         room.draft = ""
-                        messageField?.setText("")
+                        if (openSlug == room.slug) {
+                            messageField?.setText("")
+                        }
                         persistAll()
                     }
                     if (failures.isEmpty()) {
@@ -6564,8 +6915,12 @@ class MainActivity : AppCompatActivity() {
                             summary + "\n" + failures.joinToString("\n")
                         announce(mediaProgress, error = true)
                     }
-                    render()
-                    refreshDetail(room, silent = true, initial = false)
+                    if (openSlug == room.slug && overlay != null) {
+                        render()
+                        refreshDetail(
+                            room, silent = true, initial = false
+                        )
+                    }
                 }
             }.start()
         }
@@ -6581,6 +6936,523 @@ class MainActivity : AppCompatActivity() {
             return File(dir, sha256Hex(meta.id.toByteArray(Charsets.UTF_8)).take(32) + ".$ext")
         }
 
+        /** Sampled decode so a huge image never OOMs the card. */
+        private fun decodeSampledBitmap(
+            file: File?,
+            bytes: ByteArray?,
+            maxDim: Int
+        ): android.graphics.Bitmap? {
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            if (file != null) {
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+            } else if (bytes != null) {
+                BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.size, bounds
+                )
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return null
+            }
+            var sample = 1
+            while (bounds.outWidth / sample > maxDim ||
+                bounds.outHeight / sample > maxDim
+            ) {
+                sample *= 2
+            }
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sample
+            }
+            return if (file != null) {
+                BitmapFactory.decodeFile(file.absolutePath, options)
+            } else {
+                BitmapFactory.decodeByteArray(
+                    bytes!!, 0, bytes.size, options
+                )
+            }
+        }
+
+        /** Bounded text read: never load a 25 MB file to show 2 KB. */
+        private fun readTextPreview(
+            file: File,
+            maxBytes: Int
+        ): Pair<String, Boolean> = try {
+            file.inputStream().use { input ->
+                val buffer = ByteArray(maxBytes + 1)
+                var count = 0
+                while (count < buffer.size) {
+                    val read = input.read(
+                        buffer, count, buffer.size - count
+                    )
+                    if (read < 0) break
+                    count += read
+                }
+                String(
+                    buffer, 0, minOf(count, maxBytes),
+                    Charsets.UTF_8
+                ) to (count > maxBytes)
+            }
+        } catch (_: Exception) {
+            "" to false
+        }
+
+        /**
+         * Play/pause for voice notes and audio attachments.
+         * The player is released when the card leaves the window
+         * (room switch, re-render) so audio never plays on
+         * invisibly.
+         */
+        private fun audioPlayerButton(
+            name: String,
+            file: File?,
+            uri: Uri?
+        ): Button {
+            var player: android.media.MediaPlayer? = null
+            lateinit var button: Button
+            fun resetLabel() {
+                button.text = s("▶ Putar $name", "▶ Play $name")
+            }
+            button = fullButton("") {
+                try {
+                    val current = player
+                    if (current != null && current.isPlaying) {
+                        current.pause()
+                        button.text = s(
+                            "▶ Lanjut putar $name",
+                            "▶ Resume $name"
+                        )
+                        return@fullButton
+                    }
+                    if (current == null) {
+                        player = android.media.MediaPlayer().apply {
+                            if (file != null) {
+                                setDataSource(file.absolutePath)
+                            } else if (uri != null) {
+                                setDataSource(
+                                    this@MainActivity, uri
+                                )
+                            }
+                            setOnCompletionListener {
+                                resetLabel()
+                            }
+                            setOnErrorListener { _, _, _ ->
+                                announce(
+                                    s(
+                                        "✗ $name tidak bisa diputar di HP ini. Buka di aplikasi lain atau simpan filenya.",
+                                        "✗ $name cannot be played on this phone. Open it in another app or save the file."
+                                    ),
+                                    error = true
+                                )
+                                resetLabel()
+                                true
+                            }
+                            prepare()
+                        }
+                    }
+                    player?.start()
+                    button.text = s("⏸ Jeda $name", "⏸ Pause $name")
+                } catch (e: Exception) {
+                    announce(
+                        s(
+                            "✗ $name tidak bisa diputar di HP ini (${e.message ?: "format tidak didukung"}). Buka di aplikasi lain atau simpan filenya.",
+                            "✗ $name cannot be played on this phone (${e.message ?: "unsupported format"}). Open it in another app or save the file."
+                        ),
+                        error = true
+                    )
+                    resetLabel()
+                }
+            }
+            resetLabel()
+            button.addOnAttachStateChangeListener(
+                object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) =
+                        Unit
+
+                    override fun onViewDetachedFromWindow(v: View) {
+                        try {
+                            player?.release()
+                        } catch (_: Exception) {
+                            // Already released.
+                        }
+                        player = null
+                    }
+                }
+            )
+            return button
+        }
+
+        private fun openMediaExternal(
+            meta: RoomMediaMeta,
+            file: File
+        ) {
+            try {
+                val uri = androidx.core.content.FileProvider
+                    .getUriForFile(
+                        this@MainActivity,
+                        "$packageName.fileprovider", file
+                    )
+                startActivity(
+                    Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(
+                            uri,
+                            effectiveMediaMime(meta.mime, meta.name)
+                        )
+                        addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                )
+            } catch (e: Exception) {
+                announce(
+                    s(
+                        "✗ Tidak ada aplikasi untuk membuka ${meta.name} di HP ini.",
+                        "✗ No app on this phone can open ${meta.name}."
+                    ),
+                    error = true
+                )
+            }
+        }
+
+        /**
+         * Real save to the download folder (not the preview
+         * cache): started toast, then the saved toast +
+         * notification carry the ACTUAL final file name.
+         */
+        private fun saveMediaToDownloads(
+            meta: RoomMediaMeta,
+            file: File,
+            announceStart: Boolean = true
+        ) {
+            val mime = effectiveMediaMime(meta.mime, meta.name)
+            if (announceStart) toastDownloadStarted(meta.name, mime)
+            io.execute {
+                try {
+                    val saved = saveDownloadStream(
+                        meta.name, mime
+                    ) { file.inputStream() }
+                    onDownloadSaved(saved)
+                } catch (e: Exception) {
+                    onDownloadFailed(e, meta.name, mime)
+                }
+            }
+        }
+
+        /**
+         * Attachment viewer popup (desktop parity): tap a card
+         * preview or its View button for a big image / player /
+         * full text, with Save and Open-in-another-app right
+         * there. File kinds get an honest icon + meta, never a
+         * dead frame.
+         */
+        private fun showMediaViewer(
+            meta: RoomMediaMeta,
+            file: File
+        ) {
+            val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+            }
+            box.addView(
+                wrapLabel(
+                    "${meta.name} · " + if (meta.size > 0) {
+                        formatMediaBytes(meta.size)
+                    } else {
+                        s(
+                            "ukuran tidak diketahui",
+                            "unknown size"
+                        )
+                    },
+                    color = ink
+                )
+            )
+            when (plan) {
+                MediaRenderPlan.IMAGE -> {
+                    val bitmap = decodeSampledBitmap(
+                        file, null, 2048
+                    )
+                    if (bitmap != null) {
+                        box.addView(
+                            ImageView(this@MainActivity).apply {
+                                setImageBitmap(bitmap)
+                                adjustViewBounds = true
+                                maxHeight =
+                                    (resources.displayMetrics
+                                        .heightPixels * 0.62f).toInt()
+                                scaleType =
+                                    ImageView.ScaleType.FIT_CENTER
+                                contentDescription = meta.name
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT
+                                    )
+                            }
+                        )
+                    } else {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "🖼 Pratinjau gambar tidak bisa ditampilkan di HP ini. Buka di aplikasi lain di bawah.",
+                                    "🖼 The image preview cannot be shown on this phone. Open it in another app below."
+                                ),
+                                color = ink
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.VIDEO -> {
+                    val errorLabel = wrapLabel(
+                        s(
+                            "🎬 Video tidak bisa diputar di HP ini. Buka di aplikasi lain di bawah.",
+                            "🎬 This video cannot be played on this phone. Open it in another app below."
+                        ),
+                        color = danger
+                    ).apply { visibility = View.GONE }
+                    val video = VideoView(this@MainActivity).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            dp(320)
+                        )
+                        setVideoPath(file.absolutePath)
+                        val controller =
+                            MediaController(this@MainActivity)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        setOnErrorListener { _, _, _ ->
+                            visibility = View.GONE
+                            errorLabel.visibility = View.VISIBLE
+                            true
+                        }
+                        seekTo(1)
+                    }
+                    box.addView(video)
+                    box.addView(errorLabel)
+                }
+                MediaRenderPlan.AUDIO -> {
+                    box.addView(
+                        wrapLabel("🎙 ${meta.name}", color = ink)
+                    )
+                    box.addView(
+                        audioPlayerButton(meta.name, file, null)
+                    )
+                }
+                MediaRenderPlan.TEXT -> {
+                    val (text, truncated) = readTextPreview(
+                        file, 256 * 1024
+                    )
+                    box.addView(
+                        wrapLabel(
+                            text.ifBlank { "📄 ${meta.name}" },
+                            color = ink
+                        ).apply { setTextIsSelectable(true) }
+                    )
+                    if (truncated) {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "… (dipotong di sini; simpan file untuk isi lengkapnya)",
+                                    "… (cut off here; save the file for the full contents)"
+                                )
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.FILE -> {
+                    box.addView(
+                        wrapLabel(
+                            if (meta.name.lowercase(Locale.US)
+                                    .endsWith(".pdf")
+                            ) {
+                                "📕 ${meta.name}"
+                            } else {
+                                "📎 ${meta.name}"
+                            },
+                            size = 20f, color = ink
+                        )
+                    )
+                    box.addView(
+                        wrapLabel(
+                            s(
+                                "Jenis file ini tidak punya pratinjau di dalam aplikasi. Simpan, atau buka di aplikasi lain.",
+                                "This file type has no in-app preview. Save it, or open it in another app."
+                            )
+                        )
+                    )
+                }
+            }
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(meta.name)
+                .setView(
+                    ScrollView(this@MainActivity).apply {
+                        addView(box)
+                    }
+                )
+                .setPositiveButton(
+                    s("Simpan", "Save")
+                ) { _, _ -> saveMediaToDownloads(meta, file) }
+                .setNeutralButton(
+                    s("Buka di aplikasi lain", "Open in another app")
+                ) { _, _ -> openMediaExternal(meta, file) }
+                .setNegativeButton(s("Tutup", "Close"), null)
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
+        /** Viewer for a not-yet-sent attachment (bytes in memory). */
+        private fun showPendingViewer(pending: PendingMedia) {
+            val plan = mediaRenderPlan(
+                pending.kind, pending.mime, pending.name
+            )
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+            }
+            box.addView(
+                wrapLabel(
+                    "${pending.name} · " +
+                        formatMediaBytes(
+                            pending.bytes.size.toLong()
+                        ) + s(
+                            " · belum terkirim",
+                            " · not sent yet"
+                        ),
+                    color = ink
+                )
+            )
+            when (plan) {
+                MediaRenderPlan.IMAGE -> {
+                    val bitmap = decodeSampledBitmap(
+                        null, pending.bytes, 2048
+                    )
+                    if (bitmap != null) {
+                        box.addView(
+                            ImageView(this@MainActivity).apply {
+                                setImageBitmap(bitmap)
+                                adjustViewBounds = true
+                                maxHeight =
+                                    (resources.displayMetrics
+                                        .heightPixels * 0.62f).toInt()
+                                scaleType =
+                                    ImageView.ScaleType.FIT_CENTER
+                                contentDescription = pending.name
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT
+                                    )
+                            }
+                        )
+                    } else {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "🖼 Pratinjau gambar tidak bisa ditampilkan di HP ini.",
+                                    "🖼 The image preview cannot be shown on this phone."
+                                ),
+                                color = ink
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.VIDEO -> {
+                    val errorLabel = wrapLabel(
+                        s(
+                            "🎬 Video tidak bisa diputar di HP ini.",
+                            "🎬 This video cannot be played on this phone."
+                        ),
+                        color = danger
+                    ).apply { visibility = View.GONE }
+                    val video = VideoView(this@MainActivity).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            dp(320)
+                        )
+                        setVideoURI(pending.uri)
+                        val controller =
+                            MediaController(this@MainActivity)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        setOnErrorListener { _, _, _ ->
+                            visibility = View.GONE
+                            errorLabel.visibility = View.VISIBLE
+                            true
+                        }
+                        seekTo(1)
+                    }
+                    box.addView(video)
+                    box.addView(errorLabel)
+                }
+                MediaRenderPlan.AUDIO -> {
+                    box.addView(
+                        wrapLabel("🎙 ${pending.name}", color = ink)
+                    )
+                    box.addView(
+                        audioPlayerButton(
+                            pending.name, null, pending.uri
+                        )
+                    )
+                }
+                MediaRenderPlan.TEXT -> {
+                    val text = String(
+                        pending.bytes.copyOf(
+                            minOf(pending.bytes.size, 256 * 1024)
+                        ),
+                        Charsets.UTF_8
+                    )
+                    box.addView(
+                        wrapLabel(
+                            text.ifBlank { "📄 ${pending.name}" },
+                            color = ink
+                        ).apply { setTextIsSelectable(true) }
+                    )
+                    if (pending.bytes.size > 256 * 1024) {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "… (dipotong di sini)",
+                                    "… (cut off here)"
+                                )
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.FILE -> {
+                    box.addView(
+                        wrapLabel(
+                            "📎 ${pending.name}",
+                            size = 20f, color = ink
+                        )
+                    )
+                    box.addView(
+                        wrapLabel(
+                            s(
+                                "Jenis file ini tidak punya pratinjau di dalam aplikasi.",
+                                "This file type has no in-app preview."
+                            )
+                        )
+                    )
+                }
+            }
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(pending.name)
+                .setView(
+                    ScrollView(this@MainActivity).apply {
+                        addView(box)
+                    }
+                )
+                .setNegativeButton(s("Tutup", "Close"), null)
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
         private fun showMediaFile(
             meta: RoomMediaMeta,
             file: File,
@@ -6593,6 +7465,13 @@ class MainActivity : AppCompatActivity() {
             val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
             when (plan) {
                 MediaRenderPlan.VIDEO -> {
+                    val errorLabel = wrapLabel(
+                        s(
+                            "🎬 ${meta.name} tidak bisa diputar di HP ini. Buka di aplikasi lain di bawah.",
+                            "🎬 ${meta.name} cannot be played on this phone. Open it in another app below."
+                        ),
+                        color = danger
+                    ).apply { visibility = View.GONE }
                     val video = VideoView(this@MainActivity).apply {
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(240)
@@ -6602,33 +7481,20 @@ class MainActivity : AppCompatActivity() {
                             MediaController(this@MainActivity)
                         controller.setAnchorView(this)
                         setMediaController(controller)
+                        // No system "can't play" dialog over the
+                        // room: say it in the card, keep Open/Save.
+                        setOnErrorListener { _, _, _ ->
+                            visibility = View.GONE
+                            errorLabel.visibility = View.VISIBLE
+                            true
+                        }
                         seekTo(1)
                     }
                     container.addView(video)
+                    container.addView(errorLabel)
                 }
                 MediaRenderPlan.IMAGE -> {
-                    val bounds = BitmapFactory.Options().apply {
-                        inJustDecodeBounds = true
-                    }
-                    BitmapFactory.decodeFile(file.absolutePath, bounds)
-                    var sample = 1
-                    while (bounds.outWidth / sample > 1024 ||
-                        bounds.outHeight / sample > 1024
-                    ) {
-                        sample *= 2
-                    }
-                    val bitmap = if (bounds.outWidth > 0 &&
-                        bounds.outHeight > 0
-                    ) {
-                        BitmapFactory.decodeFile(
-                            file.absolutePath,
-                            BitmapFactory.Options().apply {
-                                inSampleSize = sample
-                            }
-                        )
-                    } else {
-                        null
-                    }
+                    val bitmap = decodeSampledBitmap(file, null, 1024)
                     if (bitmap != null) {
                         container.addView(
                             ImageView(this@MainActivity).apply {
@@ -6637,7 +7503,15 @@ class MainActivity : AppCompatActivity() {
                                 maxHeight = dp(360)
                                 scaleType =
                                     ImageView.ScaleType.FIT_CENTER
-                                contentDescription = meta.name
+                                contentDescription = s(
+                                    "${meta.name}. Ketuk untuk lihat besar.",
+                                    "${meta.name}. Tap to view large."
+                                )
+                                isClickable = true
+                                isFocusable = true
+                                setOnClickListener {
+                                    showMediaViewer(meta, file)
+                                }
                                 layoutParams =
                                     LinearLayout.LayoutParams(
                                         ViewGroup.LayoutParams
@@ -6662,12 +7536,18 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 }
+                MediaRenderPlan.AUDIO -> {
+                    container.addView(
+                        wrapLabel("🎙 ${meta.name}", color = ink)
+                    )
+                    container.addView(
+                        audioPlayerButton(meta.name, file, null)
+                    )
+                }
                 MediaRenderPlan.TEXT -> {
-                    val preview = try {
-                        file.readText(Charsets.UTF_8).take(2000)
-                    } catch (_: Exception) {
-                        ""
-                    }
+                    val (preview, truncated) = readTextPreview(
+                        file, 2000
+                    )
                     container.addView(
                         wrapLabel(
                             if (preview.isBlank()) {
@@ -6676,8 +7556,24 @@ class MainActivity : AppCompatActivity() {
                                 preview
                             },
                             color = ink
-                        ).apply { setTextIsSelectable(true) }
+                        ).apply {
+                            setTextIsSelectable(true)
+                            isClickable = true
+                            setOnClickListener {
+                                showMediaViewer(meta, file)
+                            }
+                        }
                     )
+                    if (truncated) {
+                        container.addView(
+                            wrapLabel(
+                                s(
+                                    "… (pratinjau dipotong; ketuk teks atau Lihat untuk isi lebih lengkap)",
+                                    "… (preview cut off; tap the text or View for more)"
+                                )
+                            )
+                        )
+                    }
                 }
                 MediaRenderPlan.FILE -> {
                     container.addView(
@@ -6694,46 +7590,25 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             }
+            // View popup first (desktop parity), then Open in
+            // another app, then a real Save to the download
+            // folder — the preview cache alone is not a download.
+            container.addView(
+                fullButton(
+                    s(
+                        "Lihat ${meta.name}",
+                        "View ${meta.name}"
+                    )
+                ) { showMediaViewer(meta, file) }
+            )
             container.addView(
                 fullButton(
                     s(
                         "Buka ${meta.name} di aplikasi lain",
                         "Open ${meta.name} in another app"
                     )
-                ) {
-                    try {
-                        val uri = androidx.core.content.FileProvider
-                            .getUriForFile(
-                                this@MainActivity,
-                                "$packageName.fileprovider", file
-                            )
-                        startActivity(
-                            Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(
-                                    uri,
-                                    effectiveMediaMime(
-                                        meta.mime, meta.name
-                                    )
-                                )
-                                addFlags(
-                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                )
-                            }
-                        )
-                    } catch (e: Exception) {
-                        setStatus(
-                            s(
-                                "✗ Tidak ada aplikasi untuk membuka ${meta.name} di HP ini.",
-                                "✗ No app on this phone can open ${meta.name}."
-                            ),
-                            error = true
-                        )
-                    }
-                }
+                ) { openMediaExternal(meta, file) }
             )
-            // Preview cache is not a download: offer a real save
-            // to the download folder, named, with the same
-            // success/failure announcement as page downloads.
             container.addView(
                 fullButton(
                     s(
@@ -6746,32 +7621,44 @@ class MainActivity : AppCompatActivity() {
                                 effectiveMediaMime(meta.mime, meta.name)
                             )
                     )
-                ) {
-                    val mime = effectiveMediaMime(meta.mime, meta.name)
-                    toastDownloadStarted(meta.name, mime)
-                    io.execute {
-                        try {
-                            val saved = saveDownloadStream(
-                                meta.name, mime
-                            ) { file.inputStream() }
-                            onDownloadSaved(saved)
-                        } catch (e: Exception) {
-                            onDownloadFailed(e, meta.name, mime)
-                        }
-                    }
-                }
+                ) { saveMediaToDownloads(meta, file) }
             )
         }
 
+        /**
+         * Fetch attachment bytes into the preview cache, then
+         * show the card. With [saveAfter] (the Download button)
+         * the file is ALSO saved to the real download folder
+         * with the started/saved toast + notification naming
+         * the actual final file — "Unduh" must never mean
+         * "quietly cached, tap Save again".
+         */
         private fun downloadAndShowMedia(
             room: SavedRoom,
             meta: RoomMediaMeta,
-            container: LinearLayout
+            container: LinearLayout,
+            saveAfter: Boolean = false
         ) {
+            if (meta.id.isEmpty()) {
+                container.removeAllViews()
+                container.addView(
+                    wrapLabel(
+                        s(
+                            "📎 ${meta.name} — lampiran ini tidak bisa diunduh (id-nya hilang dari data server). Minta pengirim mengirim ulang.",
+                            "📎 ${meta.name} — this attachment cannot be downloaded (its id is missing from the server data). Ask the sender to send it again."
+                        ),
+                        color = danger
+                    )
+                )
+                return
+            }
             if (!mediaDownloading.add(meta.id)) {
                 // Another container is fetching it: wait for the
                 // cache instead of leaving this card stuck on
-                // "Memuat media…" forever.
+                // "Memuat media…" forever. The cache file is
+                // only written after size/sha verification, so a
+                // size match is enough here — re-hashing up to
+                // 25 MB on the UI thread froze the room.
                 Thread {
                     var waited = 0
                     while (mediaDownloading.contains(meta.id) && waited < 120) {
@@ -6780,12 +7667,21 @@ class MainActivity : AppCompatActivity() {
                     val cached = mediaCacheFile(meta)
                     runOnUiThread {
                         if (!container.isAttachedToWindow) return@runOnUiThread
-                        if (cached.exists() && cached.length() == meta.size &&
-                            sha256Hex(cached.readBytes()) == meta.sha256
+                        if (cached.exists() && cached.length() > 0 &&
+                            (meta.size <= 0 ||
+                                cached.length() == meta.size)
                         ) {
                             showMediaFile(meta, cached, container)
+                            if (saveAfter) {
+                                saveMediaToDownloads(
+                                    meta, cached,
+                                    announceStart = false
+                                )
+                            }
                         } else {
-                            downloadAndShowMedia(room, meta, container)
+                            downloadAndShowMedia(
+                                room, meta, container, saveAfter
+                            )
                         }
                     }
                 }.start()
@@ -6797,11 +7693,21 @@ class MainActivity : AppCompatActivity() {
                 var failure: String? = null
                 val target = mediaCacheFile(meta)
                 try {
-                    val chunks = ((meta.size + MEDIA_CHUNK_BYTES - 1) /
-                        MEDIA_CHUNK_BYTES).toInt()
+                    // Size may be unknown on old/agent rows: the
+                    // first chunk answer carries chunks+size, so
+                    // learn it there instead of fetching zero
+                    // chunks and calling the file empty.
+                    var chunks = if (meta.size > 0) {
+                        ((meta.size + MEDIA_CHUNK_BYTES - 1) /
+                            MEDIA_CHUNK_BYTES).toInt()
+                    } else {
+                        1
+                    }
+                    var expected = meta.size
                     val part = File(target.absolutePath + ".part")
                     part.outputStream().use { out ->
-                        for (seq in 0 until chunks) {
+                        var seq = 0
+                        while (seq < chunks) {
                             val body = authBody(room)
                                 .put("p_media_id", meta.id)
                                 .put("p_seq", seq)
@@ -6814,17 +7720,45 @@ class MainActivity : AppCompatActivity() {
                                 failure = rpcErrorMessage(code, raw)
                                 break
                             }
+                            val json = JSONObject(raw)
+                            if (seq == 0) {
+                                val serverChunks =
+                                    json.optInt("chunks", 0)
+                                val serverSize =
+                                    json.optLong("size", 0L)
+                                if (serverChunks > 0) {
+                                    chunks = serverChunks
+                                }
+                                if (serverSize > 0) {
+                                    expected = serverSize
+                                }
+                                if (chunks > 50 ||
+                                    expected > 25L * 1024 * 1024
+                                ) {
+                                    failure = s(
+                                        "✗ ${meta.name} lebih besar dari batas lampiran 25 MB, tidak diunduh.",
+                                        "✗ ${meta.name} is larger than the 25 MB attachment limit and was not downloaded."
+                                    )
+                                    break
+                                }
+                            }
                             val data = Base64.decode(
-                                JSONObject(raw).optString("data_b64"),
+                                json.optString("data_b64"),
                                 Base64.DEFAULT
                             )
                             out.write(data)
+                            seq++
                         }
                     }
                     if (failure == null) {
-                        val bytes = part.readBytes()
-                        if (bytes.size.toLong() != meta.size ||
-                            sha256Hex(bytes) != meta.sha256
+                        val length = part.length()
+                        val shaOk = meta.sha256.isEmpty() ||
+                            part.inputStream().use {
+                                sha256Hex(it)
+                            } == meta.sha256
+                        if (length <= 0 ||
+                            (expected > 0 && length != expected) ||
+                            !shaOk
                         ) {
                             part.delete()
                             failure = s(
@@ -6856,6 +7790,25 @@ class MainActivity : AppCompatActivity() {
                         return@runOnUiThread
                     }
                     if (failText != null) {
+                        if (saveAfter) {
+                            // A tapped Download that fails is
+                            // announced like any download:
+                            // toast + notification, name +
+                            // intended folder.
+                            announce(failText, error = true)
+                            val mime = effectiveMediaMime(
+                                meta.mime, meta.name
+                            )
+                            EventNotifications
+                                .notifyDownloadFailed(
+                                    this@MainActivity, store,
+                                    downloadDisplayLabel(
+                                        meta.name, mime
+                                    ),
+                                    intendedDownloadLocation(mime),
+                                    failText
+                                )
+                        }
                         container.removeAllViews()
                         container.addView(
                             wrapLabel(failText, color = danger)
@@ -6866,16 +7819,24 @@ class MainActivity : AppCompatActivity() {
                                 container.addView(
                                     wrapLabel(
                                         s(
-                                            "Memuat media…",
-                                            "Loading media…"
+                                            "Memuat media… ${meta.name}",
+                                            "Loading media… ${meta.name}"
                                         )
                                     )
                                 )
-                                downloadAndShowMedia(room, meta, container)
+                                downloadAndShowMedia(
+                                    room, meta, container, saveAfter
+                                )
                             }
                         )
                     } else {
                         showMediaFile(meta, target, container)
+                        if (saveAfter) {
+                            saveMediaToDownloads(
+                                meta, target,
+                                announceStart = false
+                            )
+                        }
                     }
                 }
             }.start()
@@ -6888,7 +7849,14 @@ class MainActivity : AppCompatActivity() {
         ) {
             card.addView(
                 wrapLabel(
-                    "${meta.name} · ${formatMediaBytes(meta.size)}",
+                    "${meta.name} · " + if (meta.size > 0) {
+                        formatMediaBytes(meta.size)
+                    } else {
+                        s(
+                            "ukuran tidak diketahui",
+                            "unknown size"
+                        )
+                    },
                     color = ink
                 )
             )
@@ -6896,16 +7864,36 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
             }
             card.addView(container)
-            val file = mediaCacheFile(meta)
             val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
-            if (file.exists() && file.length() == meta.size &&
-                sha256Hex(file.readBytes()) == meta.sha256
+            if (meta.id.isEmpty()) {
+                // Card always renders (desktop parity); only the
+                // download is honestly impossible.
+                container.addView(
+                    wrapLabel(
+                        s(
+                            "📎 Lampiran ini tidak bisa diunduh (id-nya hilang dari data server). Minta pengirim mengirim ulang.",
+                            "📎 This attachment cannot be downloaded (its id is missing from the server data). Ask the sender to send it again."
+                        ),
+                        color = danger
+                    )
+                )
+                return
+            }
+            val file = mediaCacheFile(meta)
+            // Cache files are written only after verification;
+            // a size match shows instantly. (Re-hashing every
+            // cached attachment on the UI thread at render time
+            // froze rooms with many images.)
+            if (file.exists() && file.length() > 0 &&
+                (meta.size <= 0 || file.length() == meta.size)
             ) {
                 showMediaFile(meta, file, container)
             } else if (plan == MediaRenderPlan.FILE) {
                 // Generic files (zip, pdf, ...) are not pulled
-                // down just to render the stream; the button
-                // downloads, then offers Open. Images/videos/
+                // down just to render the stream. The Download
+                // button fetches AND saves to the download
+                // folder, announced with the real final name;
+                // then Open/View appear. Images/videos/audio/
                 // text still preview automatically — including
                 // a PNG that arrived as kind "file".
                 container.addView(
@@ -6923,20 +7911,36 @@ class MainActivity : AppCompatActivity() {
                 container.addView(
                     fullButton(
                         s(
-                            "Unduh ${meta.name}",
-                            "Download ${meta.name}"
+                            "Unduh ${meta.name} ke " +
+                                intendedDownloadLocation(
+                                    effectiveMediaMime(
+                                        meta.mime, meta.name
+                                    )
+                                ),
+                            "Download ${meta.name} to " +
+                                intendedDownloadLocation(
+                                    effectiveMediaMime(
+                                        meta.mime, meta.name
+                                    )
+                                )
                         )
                     ) {
+                        toastDownloadStarted(
+                            meta.name,
+                            effectiveMediaMime(meta.mime, meta.name)
+                        )
                         container.removeAllViews()
                         container.addView(
                             wrapLabel(
                                 s(
-                                    "Memuat media… ${meta.name}",
-                                    "Loading media… ${meta.name}"
+                                    "Mengunduh ${meta.name}…",
+                                    "Downloading ${meta.name}…"
                                 )
                             )
                         )
-                        downloadAndShowMedia(room, meta, container)
+                        downloadAndShowMedia(
+                            room, meta, container, saveAfter = true
+                        )
                     }
                 )
             } else {
@@ -7057,12 +8061,18 @@ class MainActivity : AppCompatActivity() {
                     "Saver — checks every 15 minutes"
                 )
             )
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle(s(
+            choiceDialog(
+                title = s(
                     "Kecepatan balas $name",
                     "$name's reply speed"
-                ))
-                .setItems(choices) { _, which ->
+                ),
+                message = s(
+                    "Teks setup disalin sesudah memilih; tempel ke akun itu sekali.",
+                    "The setup text is copied after you choose; paste it into that account once."
+                ),
+                choices = choices.toList(),
+                negativeLabel = s("Batal", "Cancel")
+            ) { which ->
                     val fast = which == 0
                     // Short invite: one sentence + link; detail in SKILL.md.
                     val mode = if (fast) "fast" else "saver"
@@ -7076,9 +8086,7 @@ class MainActivity : AppCompatActivity() {
                         "✓ Teks setup $name tersalin — tempel ke akun itu sekali.",
                         "✓ $name's setup text copied — paste it into that account once."
                     ))
-                }
-                .setNegativeButton(s("Batal", "Cancel"), null)
-                .show()
+            }
         }
 
         private fun copyMemberLink(room: SavedRoom, name: String) {
@@ -8669,11 +9677,20 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(hubInboxNote)
         // Panel kartu auto-approve menunggu pilihan percaya.
+        // Capped + scrollable: many pending cards used to push
+        // the account list and footer off-screen entirely.
         hubPendingContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
         }
-        content.addView(hubPendingContainer)
+        hubPendingScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(hubPendingContainer)
+        }
+        content.addView(hubPendingScroll)
         // Daftar recycle bergrup PIN + A-Z: hanya baris
         // terlihat yang dirender, fast-scroll rel A-Z.
         val adapter = HubAdapter()
@@ -8894,8 +9911,7 @@ class MainActivity : AppCompatActivity() {
             it is OrgRow.AccountRow || it is OrgRow.FolderRow
         }
         hubClearButton?.visibility = if (
-            !hasOrgContent &&
-            (hubQuery.isNotBlank() || hubFilter != HubFilter.ALL)
+            hubQuery.isNotBlank() || hubFilter != HubFilter.ALL
         ) {
             View.VISIBLE
         } else {
@@ -9087,7 +10103,11 @@ class MainActivity : AppCompatActivity() {
             )
         }
         projectsClearSearchButton?.visibility =
-            if (noMatch) View.VISIBLE else View.GONE
+            if (projectsQuery.isNotBlank()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
     }
 
     private fun hubSortLabel(sort: HubSort): String = when (sort) {
@@ -13301,9 +14321,15 @@ class MainActivity : AppCompatActivity() {
                     openHub(HubFilter.ALL)
                     hubChipsRow?.let { highlightTourTarget(it) }
                 }
-                else -> {
+                2 -> {
                     showTab(DeckTab.PRIVACY)
                     routeCard?.let { highlightTourTarget(it) }
+                }
+                else -> {
+                    // Shortcut akun + room replies: the account
+                    // list is where the shortcut menu lives.
+                    openHub(HubFilter.ALL)
+                    hubListView?.let { highlightTourTarget(it) }
                 }
             }
         } else {
@@ -13577,6 +14603,11 @@ class MainActivity : AppCompatActivity() {
             popupLastHost = null
             popupDialog = AlertDialog.Builder(this@MainActivity)
                 .setView(popup)
+                // Visible way out: Back/outside-tap alone was
+                // undiscoverable, especially mid sign-in.
+                .setNegativeButton(s("Tutup popup", "Close popup")) {
+                    _, _ -> closePopup()
+                }
                 .setOnDismissListener { closePopup() }
                 .show()
             transport.webView = popup
@@ -14470,18 +15501,39 @@ class MainActivity : AppCompatActivity() {
             setText(initial)
             setSelection(text.length)
             hint = s("Nama", "Name")
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+            contentDescription = hint
         }
         val pad = dp(20)
         val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(pad, dp(8), pad, 0)
             addView(input)
         }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(title)
-            .setView(container)
-            .setPositiveButton(positive) { _, _ -> onOk(sanitizeName(input.text.toString())) }
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(positive, null)
             .setNegativeButton(s("Batal", "Cancel"), null)
-            .show()
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val raw = input.text.toString().trim()
+                if (raw.isEmpty()) {
+                    // Empty used to become a silent invented
+                    // "Tanpa nama" account/profile.
+                    input.error = s(
+                        "Tulis namanya dulu.",
+                        "Write a name first."
+                    )
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                onOk(sanitizeName(raw))
+            }
     }
 
     private fun addAccountDialog() {
@@ -14806,7 +15858,7 @@ class MainActivity : AppCompatActivity() {
         if (sig == lastHubPendingSig) return
         lastHubPendingSig = sig
         container.removeAllViews()
-        container.visibility =
+        hubPendingScroll?.visibility =
             if (pendingAutoApprove.isEmpty()) View.GONE else View.VISIBLE
         for (card in pendingAutoApprove) {
             val account = accounts.firstOrNull { it.id == card.accountId }
@@ -14885,14 +15937,14 @@ class MainActivity : AppCompatActivity() {
             }
             if (!card.checkout) {
                 if (card.site.isNotEmpty()) {
-                    addAction(s("Percaya situs ini", "Trust this site")) {
+                    addAction(s("Percaya situs ${card.site}", "Trust site ${card.site}")) {
                         trustAutoApprove(
                             account, "site", card.site, card.site
                         )
                     }
                 }
                 card.category?.let { category ->
-                    addAction(s("Percaya aksi ini", "Trust this action")) {
+                    addAction(s("Percaya aksi ${autoApproveCategoryLabel(category)}", "Trust action ${autoApproveCategoryLabel(category)}")) {
                         trustAutoApprove(
                             account, "category", category,
                             autoApproveCategoryLabel(category)
@@ -14900,18 +15952,38 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 if (card.chat.isNotEmpty()) {
-                    addAction(s("Percaya chat ini", "Trust this chat")) {
+                    addAction(s("Percaya chat ${card.chat}", "Trust chat ${card.chat}")) {
                         trustAutoApprove(
                             account, "chat", card.chat, card.chat
                         )
                     }
                 }
             }
-            addAction(s("Buka akun", "Open account")) {
+            addAction(s("Buka akun ${account.name}", "Open account ${account.name}")) {
                 switchAccount(account.id)
             }
             box.addView(actions)
             container.addView(box)
+        }
+        // Cap the panel at ~40% of the screen; the rest scrolls
+        // inside it instead of evicting list + footer.
+        hubPendingScroll?.post {
+            val scroll = hubPendingScroll ?: return@post
+            val cap = minOf(
+                dp(380),
+                (resources.displayMetrics.heightPixels * 0.4f).toInt()
+            )
+            val contentHeight = container.height
+            val params = scroll.layoutParams
+            val target = if (contentHeight > cap) {
+                cap
+            } else {
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+            if (params.height != target) {
+                params.height = target
+                scroll.layoutParams = params
+            }
         }
     }
 
@@ -15913,9 +16985,16 @@ class MainActivity : AppCompatActivity() {
             negativeLabel = s("Tutup", "Close")
         ) { which ->
             val profile = ordered[which]
-            AlertDialog.Builder(this)
-                .setTitle(profile.name)
-                .setItems(arrayOf(s("Pakai profil ini", "Use this profile"), s("Ganti nama", "Rename"), s("Hapus profil", "Delete profile"))) { _, action ->
+            choiceDialog(
+                title = profile.name,
+                message = profile.endpoint,
+                choices = listOf(
+                    s("Pakai profil ini", "Use this profile"),
+                    s("Ganti nama", "Rename"),
+                    s("Hapus profil", "Delete profile")
+                ),
+                negativeLabel = s("Batal", "Cancel")
+            ) { action ->
                     when (action) {
                         0 -> {
                             store.selectedProfileId = profile.id
@@ -15931,9 +17010,7 @@ class MainActivity : AppCompatActivity() {
                                             }
                         2 -> confirmDeleteProfile(profile)
                     }
-                }
-                .setNegativeButton(s("Batal", "Cancel"), null)
-                .show()
+            }
         }
     }
 
@@ -17668,7 +18745,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun diagnosticsDialog() {
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(s("Diagnostik", "Diagnostics"))
             .setMessage(diagnosticsReport())
             .setPositiveButton(s("Bagikan", "Share")) { _, _ ->
@@ -17681,6 +18758,9 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton(s("Tutup", "Close"), null)
             .show()
+        // The report is meant to be shared/copied: selectable.
+        dialog.findViewById<TextView>(android.R.id.message)
+            ?.setTextIsSelectable(true)
     }
 
     private fun shareDiagnostics() {
@@ -17827,11 +18907,13 @@ class MainActivity : AppCompatActivity() {
         // Callback async (download/import/update) bisa tiba sesudah
         // Activity ditutup: dialog di window mati = crash.
         if (isFinishing || isDestroyed) return
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(title)
             .setMessage(message)
             .setPositiveButton(s("Tutup", "Close"), null)
             .show()
+        dialog.findViewById<TextView>(android.R.id.message)
+            ?.setTextIsSelectable(true)
     }
 
     private fun toast(message: String) {

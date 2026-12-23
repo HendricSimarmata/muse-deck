@@ -681,6 +681,9 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
   // reload/back/forward are handled here as well as in the toolbar.
   try {{
     window.addEventListener('keydown', function (event) {{
+      // Synthetic keydowns from page script must not reload,
+      // navigate, or switch accounts.
+      if (!event.isTrusted) return;
       var mod = event.ctrlKey || event.metaKey;
       if ((mod && (event.key === 'r' || event.key === 'R')) || event.key === 'F5') {{
         event.preventDefault();

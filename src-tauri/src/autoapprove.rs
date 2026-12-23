@@ -650,7 +650,10 @@ impl LogEntry {
             .chars()
             .take(SUMMARY_CAP)
             .collect();
-        if !matches!(self.matched_by.as_str(), "site" | "category" | "chat") {
+        if !matches!(
+            self.matched_by.as_str(),
+            "site" | "category" | "chat" | "smart"
+        ) {
             self.matched_by = String::new();
         }
         Some(self)
@@ -736,10 +739,9 @@ fn percent_decode(raw: &str) -> Option<String> {
                 out.push(u8::from_str_radix(hex, 16).ok()?);
                 i += 3;
             }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
+            // No '+'-as-space: the page encodes with
+            // encodeURIComponent, where a literal '+' stays '+'
+            // and a space is %20.
             byte => {
                 out.push(byte);
                 i += 1;
@@ -1000,9 +1002,14 @@ pub fn update_script(enabled: bool, allow_loopback: bool) -> String {
 /// Click script eval'd by Rust after a trusted decision. It
 /// re-finds the exact card by fingerprint, re-verifies the
 /// visible Allow+Deny pair, that the reported summary really is
-/// part of the card text, and the checkout guard on the full
-/// card text, then clicks Allow once and confirms back. A card
-/// that changed or vanished is a miss, never a guess.
+/// part of the card text, and the checkout + destructive guards
+/// on the full card text, then clicks Allow once and confirms
+/// back. A card that changed or vanished is a miss, never a
+/// guess. The destructive re-check lives here, outside
+/// `PAGE_CORE`: Rust only ever saw the 240-char summary, so
+/// destructive wording past that cap (or added after the report)
+/// must still gate at click time. Keep the word list in sync
+/// with `is_destructive_text`.
 pub fn click_script(fingerprint: &str, summary: &str, allow_loopback: bool) -> String {
     let loopback_check = if allow_loopback {
         " || host === '127.0.0.1' || host === 'localhost'"
@@ -1025,6 +1032,8 @@ pub fn click_script(fingerprint: &str, summary: &str, allow_loopback: bool) -> S
         encodeURIComponent(JSON.stringify(payload)));
     }} catch (e) {{}}
   }}
+  var DESTRUCTIVE = /(^|[^a-z0-9])(delete|erase|remove permanently|destroy|format|uninstall|revoke|wipe|drop table|terminate|password|credential|secret key|api key|hapus permanen|menghapus|hapus semua|cabut akses|kata sandi|kredensial|kunci rahasia)([^a-z0-9]|$)/;
+  function isDestructive(text) {{ return DESTRUCTIVE.test(text.toLowerCase()); }}
   var target = {fp_json};
   var probe = {probe_json};
   if (window.__museDeckAutoApproveClicked[target]) return;
@@ -1035,6 +1044,7 @@ pub fn click_script(fingerprint: &str, summary: &str, allow_loopback: bool) -> S
     if (card.fingerprint !== target) continue;
     if (probe && card.text.indexOf(probe) < 0) break;
     if (isCheckout(card.text)) break;
+    if (isDestructive(card.text)) break;
     window.__museDeckAutoApproveClicked[target] = true;
     card.allowBtn.click();
     send('clicked', {{ fingerprint: target }});
@@ -1407,6 +1417,13 @@ mod tests {
         assert_eq!(cleaned[0].chat, "");
         assert_eq!(cleaned[0].summary.chars().count(), SUMMARY_CAP);
         assert_eq!(cleaned[0].matched_by, "");
+        // "smart" is a real matched_by the click path writes; the
+        // sanitizer must not blank it on load/backup.
+        let smart = sanitize_log(vec![LogEntry {
+            matched_by: "smart".to_string(),
+            ..cleaned[0].clone()
+        }]);
+        assert_eq!(smart[0].matched_by, "smart");
     }
 
     #[test]
@@ -1440,6 +1457,17 @@ mod tests {
             parse_signal(&clicked),
             Some(Signal::Clicked("abc123".to_string()))
         );
+        // encodeURIComponent leaves a literal '+' alone; decoding
+        // it as a space corrupts summaries like "C++" and the
+        // click probe then misses the card.
+        let plus = Url::parse(
+            "https://muse.ai/__muse-deck-approve/card?d=%7B%22fingerprint%22%3A%22abc123%22%2C%22site%22%3A%22example.com%22%2C%22summary%22%3A%22Allow%20C++%20on%20example.com%3F%20Allow%20Deny%22%7D",
+        )
+        .unwrap();
+        match parse_signal(&plus) {
+            Some(Signal::Card(card)) => assert!(card.summary.contains("C++"), "{}", card.summary),
+            other => panic!("expected card, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1457,6 +1485,11 @@ mod tests {
         assert!(!update.contains("127.0.0.1"));
         let click = click_script("abc123", "Allow Muse to open example.com?", false);
         assert!(click.contains("isCheckout(card.text)"));
+        // Destructive wording past the 240-char summary cap must
+        // still gate at click time, on the full card text.
+        assert!(click.contains("isDestructive(card.text)"));
+        assert!(click.contains("delete"));
+        assert!(click.contains("hapus permanen"));
         assert!(click.contains("__museDeckAutoApproveClicked[target] = true"));
         // Every native checkout keyword is also in the page copy.
         for keyword in CHECKOUT_KEYWORDS {

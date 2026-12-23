@@ -26,8 +26,13 @@ pub fn broadcast_script(text: &str) -> String {
   }}
   setTimeout(() => {{
     const btns = [...document.querySelectorAll('button')];
-    const send = btns.find(b => /send|kirim/i.test(b.getAttribute('aria-label') || ''))
-      || btns.filter(b => !b.disabled).pop();
+    // Only a send-labelled button is ever clicked. The old
+    // fallback (last enabled button on the page) could hit an
+    // unrelated, possibly destructive control when Muse renames
+    // the send button; a missed send leaves the text in the
+    // composer for the user instead.
+    const send = btns.find(b => !b.disabled &&
+      /send|kirim/i.test(b.getAttribute('aria-label') || ''));
     if (send) send.click();
   }}, 350);
 }})()"#
@@ -84,6 +89,9 @@ mod tests {
         let s = broadcast_script("hi \"x\" </script>");
         assert!(s.contains("\\\"x\\\""));
         assert!(!s.contains("hi \"x\""));
+        // No blind fallback to the last enabled button: when no
+        // send-labelled button exists, nothing is clicked.
+        assert!(!s.contains(".pop()"), "{s}");
     }
 
     #[test]

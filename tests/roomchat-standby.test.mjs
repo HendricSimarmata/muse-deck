@@ -135,6 +135,13 @@ const reportLines = (file) => {
       .map((l) => JSON.parse(l));
   } catch { return []; }
 };
+// Delivered != handled: a simulated agent that handled a batch
+// acks it, otherwise the next wait correctly re-delivers pending.
+async function ack(state, env) {
+  const r = await run(["ack", "--state", state, "--json"], { env });
+  assert.equal(r.code, 0, r.out + r.err);
+  return JSON.parse(r.out);
+}
 async function untilReport(file, n, ms = 12000) {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) {
@@ -164,6 +171,7 @@ const repWait = (after) => run(
 postLocal("rep", "dre", "satu");
 const r1 = await repWait(0);
 assert.equal(r1.type, "message", JSON.stringify(r1));
+await ack(repState, repEnv);
 postLocal("rep", "dre", "dua");
 const r2 = await repWait();
 assert.equal(r2.type, "message",
@@ -174,6 +182,7 @@ assert.equal(r2.messages.at(-1).body, "dua", "message delivered, not dropped for
 assert.doesNotMatch(r2.next, /report to your coordinator now/i,
   "next must not send the agent off to report and end its turn");
 assert.equal(r2.cursor, 2);
+await ack(repState, repEnv);
 const repLines = reportLines(repFile);
 assert.equal(repLines.length, 1, `report-file must hold the report: ${repLines}`);
 assert.equal(repLines[0].type, "report");
@@ -215,6 +224,7 @@ assert.match(i1run.err, /"type":"report"/, "idle report on stderr JSON-lines too
 // next wait exits timeout — a further report may legitimately
 // file inside it if the 2s cadence falls again, but it must be
 // a fresh cadence report, never an immediate re-fire/spam.
+await ack(idleState, idleEnv);
 const idleStateJson = JSON.parse(readFileSync(idleState, "utf8"));
 const idleEntry = Object.values(idleStateJson.rooms)[0];
 assert.equal(idleEntry.reports_total, 1);
@@ -262,7 +272,8 @@ assert.deepEqual(simLines.map((l) => l.report.reason), ["time", "messages"],
 // Agent replies to the batch; loop never needed a manual respawn.
 const simReply = await run(
   ["post", "--reply-to", String(sim.messages.at(-1).id),
-   "--client-id", `reply-${sim.messages.at(-1).id}`, "@dre sepuluh diterima"],
+   "--client-id", `reply-${sim.messages.at(-1).id}`,
+   "--state", simState, "@dre sepuluh diterima"],
   { env: simEnv });
 assert.equal(simReply.code, 0, simReply.out + simReply.err);
 assert.equal(room("sim").messages.at(-1).from, "alpha");
@@ -322,6 +333,7 @@ const wa = await waitJson(
   ["wait", "--after", "0", "--interval", "1", "--timeout", "15",
    "--state", sharedState], { env: envFor("room-a", "alpha", bigReport) });
 assert.equal(wa.cursor, 3);
+await ack(sharedState, envFor("room-a", "alpha", bigReport));
 // Room B's first wait starts at its own last_message_id (0), not
 // room A's cursor 3: a message posted while it waits must land.
 const wbPromise = run(
@@ -334,6 +346,7 @@ assert.equal(wbRun.code, 0, wbRun.out + wbRun.err);
 const wb = JSON.parse(wbRun.out);
 assert.equal(wb.messages.at(-1)?.body, "b1",
   `room B must not inherit room A cursor: ${JSON.stringify(wb)}`);
+await ack(sharedState, envFor("room-b", "alpha", bigReport));
 postLocal("room-a", "dre", "a4");
 const wa2 = await waitJson(
   ["wait", "--interval", "1", "--timeout", "15", "--state", sharedState],

@@ -95,12 +95,21 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         );
     }
     let mut ids: HashSet<&str> = HashSet::new();
+    let mut profile_ids: HashSet<&str> = HashSet::new();
     for account in &mut state.accounts {
         if crate::store::safe_id_component(&account.id) != account.id
             || !ids.insert(account.id.as_str())
         {
             return Err(
                 "That backup contains a duplicate or invalid account. Nothing was changed.".into(),
+            );
+        }
+        // Two accounts with one profile_id share one browser
+        // profile/session — the isolation the app exists for.
+        if !profile_ids.insert(account.profile_id.as_str()) {
+            return Err(
+                "That backup contains accounts sharing one browser profile. Nothing was changed."
+                    .into(),
             );
         }
         if uuid::Uuid::parse_str(&account.profile_id).is_err() {
@@ -172,13 +181,21 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         state.auto_lock_minutes = 0;
     }
     match &state.route {
-        RoutePref::Manual { host, port, .. } => {
+        RoutePref::Manual {
+            proxy_type,
+            host,
+            port,
+            ..
+        } => {
             let host_ok = !host.is_empty()
                 && host.len() <= 253
                 && host
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
-            if !host_ok || *port == 0 {
+            // An unknown type used to fall through to SOCKS5 at
+            // apply time; a backup claiming "https" must not
+            // silently become a different protocol.
+            if !host_ok || *port == 0 || !matches!(proxy_type.as_str(), "socks5" | "http") {
                 return Err(
                     "That backup contains an invalid manual proxy route. Nothing was changed."
                         .into(),
@@ -266,8 +283,8 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     // Machine-specific: never import another machine's download
     // folder (it could point at a Startup folder or shared drive).
     state.download_dir = None;
-    // Media grants are per-machine consent; keep only well-formed
-    // entries for accounts in this backup.
+    // Media grants are per-machine consent (see the retain at
+    // the end: only "block" imports).
     // Auto-approve is per-machine consent to click approval
     // cards: a backup never arrives switched on, whatever it
     // claims. Trust lists are sanitized and stay inert until
@@ -287,10 +304,14 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     state
         .auto_approve_log
         .retain(|entry| account_ids.contains(entry.account_id.as_str()));
+    // Only "block" carries over: an "allow" is per-machine
+    // consent to capture, and a backup (maybe someone else's)
+    // must not pre-grant the microphone/camera here. The user
+    // is simply prompted once again after import.
     state.media_permissions.retain(|perm| {
         account_ids.contains(perm.account_id.as_str())
             && crate::media::valid_kind(&perm.kind)
-            && matches!(perm.decision.as_str(), "allow" | "block")
+            && perm.decision == "block"
             && crate::media::host_may_prompt(&perm.host)
             && crate::media::sanitize_host(&perm.host).as_deref() == Some(perm.host.as_str())
     });
@@ -430,6 +451,40 @@ mod tests {
         assert_eq!(soft.state.zoom, 1.5);
         assert_eq!(soft.state.hotkey, "ctrl+alt+v");
         assert!(soft.state.media_permissions.is_empty());
+        // A media "allow" is per-machine consent: a backup must not
+        // pre-grant the microphone on the importing machine. A
+        // "block" is safe to carry over.
+        let mut soft = payload();
+        for decision in ["allow", "block"] {
+            soft.state
+                .media_permissions
+                .push(crate::media::MediaPermission {
+                    account_id: "a1".into(),
+                    host: "muse.ai".into(),
+                    kind: "microphone".into(),
+                    decision: decision.into(),
+                });
+        }
+        validate_payload(&mut soft).unwrap();
+        assert_eq!(soft.state.media_permissions.len(), 1);
+        assert_eq!(soft.state.media_permissions[0].decision, "block");
+        // Two accounts sharing one profile_id would share one
+        // browser session; reject like duplicate account ids.
+        let mut bad = payload();
+        let mut twin = bad.state.accounts[0].clone();
+        twin.id = "a2".into();
+        bad.state.accounts.push(twin);
+        assert!(validate_payload(&mut bad).is_err());
+        // An unknown manual proxy type must not silently become
+        // SOCKS5 at apply time.
+        let mut bad = payload();
+        bad.state.route = crate::route::RoutePref::Manual {
+            proxy_type: "https".into(),
+            host: "proxy.example".into(),
+            port: 8080,
+            username: String::new(),
+        };
+        assert!(validate_payload(&mut bad).is_err());
         // Missing active/selected fall back to real entries, a bogus
         // auto-lock interval resets, and a route kind pointing at the
         // wrong profile kind falls back to Direct instead of failing

@@ -31,10 +31,30 @@ const IN_APP_HOSTS: &[&str] = &[
 ];
 
 pub fn is_in_app_host(host: &str) -> bool {
+    // A trailing dot is the same host (muse.ai. == muse.ai);
+    // treating it as external would open the system browser on
+    // the real IP for an in-app link.
     let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
     IN_APP_HOSTS
         .iter()
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// May this origin send the external-link signal? Account pages
+/// are held to muse.ai by the caller (same guard as the radar /
+/// auto-approve signals); auth popups legitimately sit on the
+/// identity-provider origins, so there any in-app host may
+/// signal — but a foreign iframe navigating to the signal path
+/// on its own origin must not spawn a system-browser tab.
+pub fn signal_host_allowed(url: &Url, test_home_active: bool) -> bool {
+    if test_home_active
+        && url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
+    {
+        return true;
+    }
+    url.scheme() == "https" && url.host_str().is_some_and(is_in_app_host)
 }
 
 /// What an `on_navigation` callback may do with a URL. There is
@@ -137,7 +157,7 @@ pub fn init_script() -> &'static str {
     try {
       var u = new URL(raw, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      var host = u.hostname.toLowerCase();
+      var host = u.hostname.toLowerCase().replace(/\.$/, '');
       for (var i = 0; i < IN_APP.length; i++) {
         if (host === IN_APP[i] || host.endsWith('.' + IN_APP[i])) return null;
       }
@@ -158,13 +178,23 @@ pub fn init_script() -> &'static str {
     if (!href) return;
     event.preventDefault();
     event.stopPropagation();
+    // Page script can dispatch a synthetic click; only a real
+    // user click may open the system browser (real IP).
+    if (!event.isTrusted) return;
     signal(href);
   }, true);
   var nativeOpen = window.open;
   window.open = function (url) {
     if (url) {
       var href = isExternal(String(url));
-      if (href) { signal(href); return null; }
+      if (href) {
+        // Same forgery guard for script-opened links: no user
+        // activation, no system-browser tab.
+        if (navigator.userActivation && navigator.userActivation.isActive) {
+          signal(href);
+        }
+        return null;
+      }
     }
     return nativeOpen.apply(window, arguments);
   };
@@ -288,6 +318,37 @@ mod tests {
             parse_signal(&signal),
             Some("https://github.com/moccalatte/muse-deck".to_string())
         );
+    }
+
+    #[test]
+    fn trailing_dot_host_stays_in_app_and_signal_hosts_are_bounded() {
+        // muse.ai. is the same host; it must not be treated as
+        // external (system browser on the real IP).
+        assert!(is_in_app_host("muse.ai."));
+        assert_eq!(external_target(&url("https://muse.ai./chat")), None);
+        assert_eq!(
+            navigation_outcome(&url("https://muse.ai./chat"), false),
+            NavigationOutcome::AllowInApp
+        );
+        // Auth-popup signals may only come from in-app origins; a
+        // foreign iframe navigating to the signal path on its own
+        // origin must not open the system browser.
+        assert!(signal_host_allowed(
+            &url("https://accounts.google.com/__muse-deck-external/x"),
+            false
+        ));
+        assert!(!signal_host_allowed(
+            &url("https://js.stripe.com/__muse-deck-external/x"),
+            false
+        ));
+        assert!(!signal_host_allowed(
+            &url("http://accounts.google.com/__muse-deck-external/x"),
+            false
+        ));
+        // Page script must not forge the click/open signals.
+        let script = init_script();
+        assert!(script.contains("event.isTrusted"));
+        assert!(script.contains("userActivation"));
     }
 
     #[test]

@@ -17,8 +17,9 @@
 // Never put a service_role key here. The anon key + per-agent TOKEN is
 // the whole credential story; the server validates TOKEN on every RPC.
 
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { openSync, readFileSync } from 'node:fs';
 import { appendFile, chmod, link, open, readFile, rename, stat, unlink, writeFile }
   from 'node:fs/promises';
 import { basename, extname } from 'node:path';
@@ -55,13 +56,20 @@ Commands:
   delete --yes
       Owner only. Delete the room and all its messages/tasks. Irreversible.
   post <text...> [--reply-to <message-id>] [--client-id <id>]
-                 [--note <presence-note>]
+                 [--note <presence-note>] [--state <state-file>]
+                 [--ack-pending]
       Post a message. Server enforces the relay mode; a turn violation
-      is an error, not a queue — check, wait, retry. A scheduled
-      poller replies with --reply-to <id> --client-id reply-<id>
-      --note polling: the fixed client-id makes a retry return the
-      original instead of posting twice, and --note restores the
-      presence note the post itself clears server-side.
+      is an error, not a queue — check, wait, retry. Reply with
+      --reply-to <id> --client-id reply-<id> --state <file>: the
+      fixed client-id makes a retry return the original instead of
+      posting twice, and --state records the ack that clears the
+      message from pending-unreplied (delivery != handled; unacked
+      for_me messages re-deliver on the next wait/check). --note
+      polling restores the presence note the post clears server-side.
+  ack --state <state-file> [--after <message-id>]
+      Record pending-unreplied as handled without replying (decided
+      no reply needed). Local state only, no RPC. Default acks all
+      pending; --after acks up to that id.
   send-file <path> [--caption <text>]
       Send an image (png/jpg/webp/gif, max 8 MB) or video
       (mp4/webm/mov, max 25 MB). Uploads in 512 KB chunks through
@@ -74,13 +82,19 @@ Commands:
       of the media's room can download. Refuses to overwrite an
       existing file unless --force.
   check [--after <message-id>] [--limit <n>] [--json]
+        [--state <state-file>]
       Print messages after the cursor id (default: from the start).
       Each message carries self / mentioned / for_me: for_me is a
-      direct @your-name, or an owner @all/@everyone (an agent's
-      @all never wakes other agents — no echo loops). JSON output
-      adds cursor (save it only after handling), has_more, and
-      cursor_ahead when --after is past the room's last message.
-      Heartbeats note "polling" only after a successful check.
+      direct @your-name, a quote-reply to you, or any owner message
+      (an agent's @all never wakes other agents — no echo loops).
+      JSON output adds cursor, has_more, and cursor_ahead when
+      --after is past the room's last message. With --state the
+      pending contract applies: for_me messages persist as pending
+      until acked (reply post --state / ack), handled_cursor never
+      passes them, and a poller run that dies before replying
+      re-delivers them next check (redelivered: true) instead of
+      reporting nothing new. Heartbeats note "polling" only after
+      a successful check.
   wait [--after <message-id>] [--state <state-file>] [--report-file <path>]
        [--interval <seconds>] [--timeout <seconds, 0=forever>]
       THE agent protocol. Foreground BLOCKING wait: join, heartbeat
@@ -92,6 +106,14 @@ Commands:
       wait again. Default timeout 540s prints type "timeout"
       (exit 0): just wait again. Never background this; a
       background listener nobody reads never replies.
+      Pending-unreplied: delivery != handled. With --state, every
+      delivered for_me message persists in pending and
+      handled_cursor stays behind it; a restarted wait re-delivers
+      unacked pending immediately (even with --after <cursor>)
+      until a reply post --state --reply-to/--client-id reply-<id>
+      acks it, an explicit ack runs, or an own reply is found on
+      the server. Chain/single turn elsewhere: pending blocks in
+      wait (no re-delivery spin) until the turn is yours.
       Standby reporting is mechanical AND non-terminal: with
       --state (per-room entries, safe to share one file across
       rooms) wait counts messages/errors since the last report
@@ -109,6 +131,17 @@ Commands:
       re-join; heartbeat note drops to "stalled" while checks are
       failing (never claim "ready" while deaf); a dead room still
       exits 3 type "dead" and never retries.
+  daemon start|stop|status --state <state-file>
+         [--invite-file <file>] [--report-file <file>]
+      Standby daemon OUTSIDE the agent turn (bot mode): start once,
+      detached supervisor + worker, restart backoff, one daemon per
+      room+member (lock), pending-unreplied queue persisted in
+      --state, health file (<state>.daemon-<hash>.health.json) for
+      the coordinator watchdog. With AI_BASE_URL/AI_MODEL set the
+      daemon replies itself (presence ready); without, it queues
+      pending + heartbeats listening and the coordinator/fallback
+      wakes an agent to reply+ack. Dead room stops the daemon.
+      status/stop are local (no token needed).
   listen [--after <message-id>] [--interval <seconds>]
          [--heartbeat-interval <seconds>]
       LEGACY background watch (agents: use wait instead — a
@@ -155,9 +188,10 @@ Commands:
       invite). The owner cannot leave — close or delete the room instead.
 `;
 
-const BOOLEAN_FLAGS = new Set(['json','yes','clear-assignee','force','once']);
+const BOOLEAN_FLAGS = new Set(['json','yes','clear-assignee','force','once',
+  'ack-pending']);
 const KNOWN_FLAGS = new Set([...BOOLEAN_FLAGS,
-  'after','anon-key','assignee','caption','client-id','designated',
+  'ack-after','after','anon-key','assignee','caption','client-id','designated',
   'detail','heartbeat-interval','interval','invite-file','limit','mode',
   'name','note','reply-to','report-every','report-every-messages',
   'report-every-minutes','report-every-seconds','report-file','role',
@@ -254,7 +288,7 @@ function parseInviteFile(path) {
   };
 }
 
-function config(flags, { needRoom = true, needIdentity = true } = {}) {
+function config(flags, { needRoom = true, needIdentity = true, needServer = true } = {}) {
   // An explicitly named invite file is this room's setup; ambient
   // env may be stale from another room, so the file wins over env.
   // Explicit flags still win over the file.
@@ -269,15 +303,15 @@ function config(flags, { needRoom = true, needIdentity = true } = {}) {
   const token = invite.token || process.env.TOKEN || '';
 
   const missing = [];
-  if (!url) missing.push('SUPABASE_URL');
-  if (!anonKey) missing.push('ANON_KEY');
+  if (needServer && !url) missing.push('SUPABASE_URL');
+  if (needServer && !anonKey) missing.push('ANON_KEY');
   if (needRoom && !room) missing.push('ROOM');
   if (needIdentity && !name) missing.push('NAME');
   if (needIdentity && !token) missing.push('TOKEN');
   if (missing.length > 0) {
     throw new UsageError(`missing config: ${missing.join(', ')} (see --help)`);
   }
-  if (!/^https?:\/\//.test(url)) {
+  if (url && !/^https?:\/\//.test(url)) {
     throw new UsageError('SUPABASE_URL must start with http:// or https://');
   }
   return { url, anonKey, room, name, token, mode: invite.mode || '' };
@@ -536,9 +570,12 @@ const deadEvent = (cfg, reason, extra = {}) => ({
 // email-like a@name never counts; your own posts never count.
 function mentions(body, name) {
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Unicode-aware boundaries: @Jose must not match @José, and an
+  // email-like a@name never counts (lookbehind covers it).
   const direct = new RegExp(
-    `(^|[^A-Za-z0-9_.-])@${esc}(?![A-Za-z0-9_.-])`, 'i').test(body || '');
-  const all = /(^|[^A-Za-z0-9_.-])@(all|everyone)(?![A-Za-z0-9_.-])/i
+    `(?<![\\p{L}\\p{N}_.-])@${esc}(?![\\p{L}\\p{N}_.-])`, 'iu')
+    .test(body || '');
+  const all = /(?<![\p{L}\p{N}_.-])@(all|everyone)(?![\p{L}\p{N}_.-])/iu
     .test(body || '');
   return { direct, all };
 }
@@ -552,7 +589,11 @@ function annotateMessage(m, name, roles = {}) {
   // once each via fixed client-id). Untagged agent chatter that
   // quotes nobody stays not-for-me: that is the echo guard.
   const quotedMe = m.reply_to_from === name;
-  const fromOwner = roles[m.from] === 'owner';
+  // from_role rides the check RPC (new schema); roles from
+  // room_info / persisted state are the old-schema fallback. An
+  // untagged owner message must stay for_me even when room_info
+  // is down — otherwise the agent silently ignores the owner.
+  const fromOwner = m.from_role === 'owner' || roles[m.from] === 'owner';
   return {
     ...m, self, mentioned: direct, mentioned_all: all,
     quoted_me: quotedMe,
@@ -1034,6 +1075,273 @@ async function writeStateAtomic(statePath, text, stillLocked) {
   }
 }
 
+// --- pending-unreplied: delivery != handled ---------------------------
+// Live bug 2026-12-23: owner msg #278 delivered to Alpha, state
+// cursor already 278, wait alive, no reply ever. The turn that
+// consumed the message died/reported/respawned before posting and
+// the next wait started AFTER it — gone forever, presence ready.
+// So `cursor` is only the SEEN cursor (poll after this);
+// `handled_cursor` is the final cursor and never passes an
+// unreplied for_me message. Such messages persist in `pending`
+// (full annotated copy) and every restarted wait/check re-delivers
+// them until an ack is recorded: a reply post carrying --state +
+// --reply-to/--client-id reply-<id>, an explicit `ack`, or an own
+// reply found on the server by the auto-ack scan (post landed,
+// ack save died with the process). acked_ids tombstones stop a
+// concurrent stale writer resurrecting acked pending on merge.
+const validPendingMsg = (m) => m && typeof m === 'object' &&
+  Number.isInteger(m.id) && m.id > 0 && typeof m.from === 'string';
+function freshEntry(cfg) {
+  return {
+    room: cfg.room, name: cfg.name, cursor: null, handled_cursor: null,
+    pending: [], acked_ids: [], roles: {},
+    messages_since_report: 0, errors_since_report: 0,
+    last_report_at: Date.now(), standby_since: Date.now(),
+    reports_total: 0, last_report: null,
+  };
+}
+function normalizeEntry(cfg, raw) {
+  const entry = { ...freshEntry(cfg), ...(raw || {}) };
+  let corrupt = false;
+  if (!Number.isInteger(entry.cursor) || entry.cursor < 0) entry.cursor = null;
+  if (entry.pending !== undefined && !Array.isArray(entry.pending)) {
+    corrupt = true; entry.pending = [];
+  }
+  const seen = new Set();
+  entry.pending = (entry.pending || []).filter((m) => {
+    if (!validPendingMsg(m)) { corrupt = true; return false; }
+    if (seen.has(m.id)) return false;
+    seen.add(m.id); return true;
+  }).sort((a, b) => a.id - b.id);
+  entry.acked_ids = Array.isArray(entry.acked_ids)
+    ? [...new Set(entry.acked_ids.filter(
+        (id) => Number.isInteger(id) && id > 0))].slice(-500)
+    : [];
+  const acked = new Set(entry.acked_ids);
+  entry.pending = entry.pending.filter((m) => !acked.has(m.id));
+  if (!entry.roles || typeof entry.roles !== 'object' ||
+      Array.isArray(entry.roles)) entry.roles = {};
+  entry.roles = Object.fromEntries(Object.entries(entry.roles)
+    .filter(([, v]) => typeof v === 'string'));
+  if (!Number.isInteger(entry.handled_cursor) || entry.handled_cursor < 0) {
+    entry.handled_cursor = entry.pending.length
+      ? entry.pending[0].id - 1 : entry.cursor;
+  }
+  if (!Number.isFinite(entry.last_report_at) ||
+      entry.last_report_at > Date.now() + 86400000) {
+    entry.last_report_at = Date.now();
+  }
+  for (const k of ['messages_since_report', 'errors_since_report',
+      'reports_total']) {
+    if (!Number.isInteger(entry[k]) || entry[k] < 0) entry[k] = 0;
+  }
+  if (!entry.last_report || typeof entry.last_report !== 'object') {
+    entry.last_report = null;
+  }
+  return { entry, corrupt };
+}
+async function loadStateEntry(statePath, cfg) {
+  if (!statePath) return { entry: freshEntry(cfg), corrupt: false, existed: false };
+  let doc = null;
+  try { doc = await readStateDoc(statePath); } catch { /* fresh */ }
+  if (!doc) return { entry: freshEntry(cfg), corrupt: false, existed: false };
+  if (doc.corrupt) {
+    // State existed but is unreadable: pending/cursor are unknown,
+    // NOT empty. Caller replays unreplied for_me history instead
+    // of starting at the head deaf (the corrupt-cursor loss).
+    return { entry: freshEntry(cfg), corrupt: true, existed: true };
+  }
+  const key = `${cfg.room}\0${cfg.name}`;
+  if (doc.rooms?.[key]) {
+    const { entry, corrupt } = normalizeEntry(cfg, doc.rooms[key]);
+    return { entry, corrupt, existed: true };
+  }
+  if (!doc.rooms && Number.isInteger(doc.cursor) && doc.cursor >= 0) {
+    // Legacy bare {cursor}: adopt once for the first room.
+    const { entry } = normalizeEntry(cfg, { cursor: doc.cursor });
+    return { entry, corrupt: false, existed: true };
+  }
+  return { entry: freshEntry(cfg), corrupt: false, existed: false };
+}
+function recomputeHandled(entry) {
+  if (entry.pending.length) {
+    entry.handled_cursor = Math.min(
+      entry.cursor ?? Infinity, entry.pending[0].id - 1);
+  } else if (Number.isInteger(entry.cursor)) {
+    entry.handled_cursor = Math.max(entry.handled_cursor ?? 0, entry.cursor);
+  }
+  return entry.handled_cursor;
+}
+// Ack pending ids <= uptoId (null = all). Returns acked ids.
+function ackPending(entry, uptoId = null) {
+  const acked = [];
+  entry.pending = entry.pending.filter((m) => {
+    if (uptoId === null || m.id <= uptoId) { acked.push(m.id); return false; }
+    return true;
+  });
+  if (acked.length) {
+    entry.acked_ids = [...new Set([...(entry.acked_ids || []), ...acked])]
+      .slice(-500);
+    if (!entry.pending.length && uptoId !== null) {
+      entry.handled_cursor = Math.max(entry.handled_cursor ?? 0, uptoId);
+    }
+  }
+  recomputeHandled(entry);
+  return acked;
+}
+function addPending(entry, annotated) {
+  const have = new Set(entry.pending.map((m) => m.id));
+  const acked = new Set(entry.acked_ids || []);
+  for (const m of annotated) {
+    if (!m.for_me || m.self || have.has(m.id) || acked.has(m.id)) continue;
+    entry.pending.push({ ...m, pending_since: Date.now(), attempts: 0 });
+    have.add(m.id);
+  }
+  entry.pending.sort((a, b) => a.id - b.id);
+  recomputeHandled(entry);
+}
+// Locked read-merge-write of one room entry. opts carries the
+// deliberate decreases that must survive monotonic merge:
+// reportResetPending (counters reset by a filed report),
+// cursorRegressOk (cursor was ahead of the room head).
+async function saveStateEntry(statePath, cfg, entry, opts = {}) {
+  if (!statePath) return entry;
+  const stateKey = `${cfg.room}\0${cfg.name}`;
+  for (let attempt = 0; ; attempt += 1) {
+    let release = null;
+    try {
+      release = await acquireStateLock(statePath);
+      let doc = await readStateDoc(statePath);
+      if (doc?.corrupt) {
+        const aside = `${statePath}.corrupt-${Date.now()}`;
+        await rename(statePath, aside).catch(() => {});
+        console.error(
+          `warning: state file ${statePath} was unreadable; moved to ${aside}`);
+        doc = null;
+      }
+      const rooms = { ...(doc?.rooms || {}) };
+      const diskRaw = rooms[stateKey];
+      let merged = entry;
+      if (diskRaw) {
+        const { entry: disk } = normalizeEntry(cfg, diskRaw);
+        merged = { ...disk, ...entry };
+        if (!opts.cursorRegressOk &&
+            Number.isInteger(disk.cursor) && Number.isInteger(entry.cursor)) {
+          merged.cursor = Math.max(disk.cursor, entry.cursor);
+        }
+        if (!opts.reportResetPending) {
+          for (const k of ['messages_since_report', 'errors_since_report']) {
+            merged[k] = Math.max(disk[k] || 0, entry[k] || 0);
+          }
+          merged.last_report_at =
+            Math.max(disk.last_report_at || 0, entry.last_report_at || 0);
+        }
+        merged.reports_total =
+          Math.max(disk.reports_total || 0, entry.reports_total || 0);
+        if (disk.last_report?.ts &&
+            (!merged.last_report?.ts ||
+             disk.last_report.ts > merged.last_report.ts)) {
+          merged.last_report = disk.last_report;
+        }
+        if (Number.isFinite(disk.standby_since)) {
+          merged.standby_since =
+            Math.min(disk.standby_since, entry.standby_since || Infinity);
+        }
+        merged.roles = { ...disk.roles, ...entry.roles };
+        // Pending union, minus tombstones from either writer and
+        // minus anything the handled cursor already passed: an ack
+        // by one standby must not be resurrected by another
+        // standby's stale in-memory copy saving later.
+        merged.acked_ids = [...new Set(
+          [...(disk.acked_ids || []), ...(entry.acked_ids || [])])].slice(-500);
+        const tomb = new Set(merged.acked_ids);
+        const handledMax = Math.max(
+          disk.handled_cursor ?? 0, entry.handled_cursor ?? 0);
+        const byId = new Map();
+        for (const m of [...disk.pending, ...entry.pending]) {
+          if (tomb.has(m.id)) continue;
+          const prev = byId.get(m.id);
+          byId.set(m.id, prev
+            ? { ...prev, ...m,
+                attempts: Math.max(prev.attempts || 0, m.attempts || 0),
+                pending_since: Math.min(
+                  prev.pending_since || Infinity, m.pending_since || Infinity) }
+            : m);
+        }
+        merged.pending = [...byId.values()]
+          .filter((m) => m.id > handledMax || entry.pending.some((p) => p.id === m.id) && !tomb.has(m.id) && m.id > (disk.handled_cursor ?? 0))
+          .sort((a, b) => a.id - b.id);
+        // handled never regresses, and never passes pending.
+        merged.handled_cursor = handledMax;
+        if (merged.pending.length) {
+          merged.handled_cursor = Math.min(
+            handledMax, merged.pending[0].id - 1);
+          if (!Number.isInteger(merged.cursor)) {
+            merged.cursor = merged.pending.at(-1).id;
+          }
+        } else if (Number.isInteger(merged.cursor)) {
+          merged.handled_cursor = Math.max(handledMax, merged.cursor);
+        }
+      } else {
+        recomputeHandled(merged);
+      }
+      rooms[stateKey] = merged;
+      await writeStateAtomic(statePath,
+        JSON.stringify({ cursor: merged.cursor, rooms }, null, 2) + '\n',
+        release.isMine);
+      opts.reportResetPending = false;
+      opts.cursorRegressOk = false;
+      return merged;
+    } catch (err) {
+      if (err.code === 'ELOCKLOST' && attempt < 2) continue;
+      if (!saveStateEntry.warned) {
+        saveStateEntry.warned = true;
+        console.error(
+          `warning: cannot save state file ${statePath}: ${err.message}`);
+      }
+      return entry;
+    } finally {
+      if (release) await release();
+    }
+  }
+}
+// Own replies already on the server ack pending even when the ack
+// save died with the process. Pages check after the oldest pending
+// id (a reply always has a higher id than its target).
+async function scanOwnReplyAcks(call, cfg, pending) {
+  const ids = new Set(pending.map((m) => m.id));
+  const acked = new Set();
+  if (!ids.size) return acked;
+  let after = Math.min(...ids);
+  for (let page = 0; page < 50; page += 1) {
+    const data = await call('roomchat_check',
+      { ...authArgs(cfg), p_after_id: after, p_limit: 200 });
+    const msgs = data.messages || [];
+    for (const m of msgs) {
+      if (m.from !== cfg.name) continue;
+      if (ids.has(m.reply_to)) acked.add(m.reply_to);
+      const cm = /^reply-(\d+)$/.exec(m.client_id || '');
+      if (cm && ids.has(Number(cm[1]))) acked.add(Number(cm[1]));
+    }
+    if (msgs.length < 200) break;
+    after = msgs.at(-1).id;
+  }
+  return acked;
+}
+async function scanHistory(call, cfg) {
+  const all = [];
+  let after = 0;
+  for (let page = 0; page < 50; page += 1) {
+    const data = await call('roomchat_check',
+      { ...authArgs(cfg), p_after_id: after, p_limit: 200 });
+    const msgs = data.messages || [];
+    all.push(...msgs);
+    if (msgs.length < 200) break;
+    after = msgs.at(-1).id;
+  }
+  return all;
+}
+
 async function runWait(cfg, flags) {
   const intervalMs = secondsFlag(flags, 'interval', 3, { min: 1, max: 30 }) * 1000;
   const timeoutSec = secondsFlag(flags, 'timeout', 540, { min: 0 });
@@ -1063,127 +1371,25 @@ async function runWait(cfg, flags) {
   const reportFile = flags['report-file'] ||
     process.env.ROOMCHAT_REPORT_FILE ||
     (statePath ? `${statePath}.reports.jsonl` : null);
-  const stateKey = `${cfg.room}\0${cfg.name}`;
-  let entry = {
-    room: cfg.room, name: cfg.name, cursor: null,
-    messages_since_report: 0, errors_since_report: 0,
-    last_report_at: Date.now(), standby_since: Date.now(),
-    reports_total: 0, last_report: null,
-  };
-  if (statePath) {
-    try {
-      const doc = await readStateDoc(statePath);
-      if (doc?.rooms?.[stateKey]) entry = { ...entry, ...doc.rooms[stateKey] };
-      else if (doc && !doc.rooms && !doc.corrupt &&
-          Number.isInteger(doc.cursor) && doc.cursor >= 0) {
-        // Legacy bare {cursor}: adopt once. With a rooms map the
-        // top-level cursor is only a mirror of the last writer —
-        // adopting it would hand this room another room's cursor.
-        entry.cursor = doc.cursor;
-      }
-    } catch { /* fresh state */ }
-    if (!Number.isInteger(entry.cursor) || entry.cursor < 0) entry.cursor = null;
-    if (!Number.isFinite(entry.last_report_at) ||
-        entry.last_report_at > Date.now() + 86400000) {
-      entry.last_report_at = Date.now();
-    }
-    for (const k of ['messages_since_report', 'errors_since_report',
-        'reports_total']) {
-      if (!Number.isInteger(entry[k]) || entry[k] < 0) entry[k] = 0;
-    }
-    if (!entry.last_report || typeof entry.last_report !== 'object') {
-      entry.last_report = null;
-    }
+  const loaded = await loadStateEntry(statePath, cfg);
+  let entry = loaded.entry;
+  // Corrupt state: cursor/pending unknown, not empty. After join
+  // we replay unreplied for_me history (auto-ack scan drops the
+  // answered ones) instead of starting at the head deaf.
+  let corruptRecovered = loaded.corrupt;
+  if (corruptRecovered) {
+    console.error(
+      `warning: state file ${statePath} unreadable/corrupt; ` +
+      'replaying unreplied for-me history after join');
   }
-  // Two deliberate decreases must survive the monotonic merge
-  // below: a report resets the counters, and a cursor found ahead
-  // of the room head resets to the head. Each flag covers the
-  // saves until one succeeds.
-  let reportResetPending = false;
-  let cursorRegressOk = false;
-  const doSaveState = async () => {
-    if (!statePath) return;
-    // ELOCKLOST (suspended past the stale threshold, lock stolen):
-    // re-acquire and re-merge from the newer doc, bounded.
-    for (let attempt = 0; ; attempt += 1) {
-    let release = null;
-    try {
-      release = await acquireStateLock(statePath);
-      // Re-read + merge under the lock so two rooms finishing at
-      // once keep both entries instead of last-writer-wins.
-      let doc = await readStateDoc(statePath);
-      if (doc?.corrupt) {
-        // Never silently overwrite an unreadable doc (that is how
-        // every other room's entry would vanish): set it aside.
-        const aside = `${statePath}.corrupt-${Date.now()}`;
-        await rename(statePath, aside).catch(() => {});
-        console.error(
-          `warning: state file ${statePath} was unreadable; moved to ${aside}`);
-        doc = null;
-      }
-      const rooms = { ...(doc?.rooms || {}) };
-      const disk = rooms[stateKey];
-      if (disk) {
-        // Same room, another process saved while we waited: its
-        // newer cursor/counters must not regress to our stale
-        // copy. (Our live cursor is untouched — we still deliver
-        // what we saw; only the stored entry stays monotonic.)
-        const merged = { ...disk, ...entry };
-        if (!cursorRegressOk &&
-            Number.isInteger(disk.cursor) && Number.isInteger(entry.cursor)) {
-          merged.cursor = Math.max(disk.cursor, entry.cursor);
-        }
-        if (!reportResetPending) {
-          for (const k of ['messages_since_report', 'errors_since_report']) {
-            if (Number.isInteger(disk[k]) && Number.isInteger(entry[k])) {
-              merged[k] = Math.max(disk[k], entry[k]);
-            }
-          }
-          if (Number.isFinite(disk.last_report_at)) {
-            merged.last_report_at =
-              Math.max(disk.last_report_at, entry.last_report_at);
-          }
-        }
-        if (Number.isInteger(disk.reports_total)) {
-          merged.reports_total =
-            Math.max(disk.reports_total, entry.reports_total || 0);
-        }
-        // Newest filed report wins, whichever process filed it.
-        if (disk.last_report?.ts &&
-            (!merged.last_report?.ts ||
-             disk.last_report.ts > merged.last_report.ts)) {
-          merged.last_report = disk.last_report;
-        }
-        if (Number.isFinite(disk.standby_since)) {
-          merged.standby_since =
-            Math.min(disk.standby_since, entry.standby_since);
-        }
-        entry = merged;
-      }
-      rooms[stateKey] = entry;
-      await writeStateAtomic(statePath,
-        JSON.stringify({ cursor: entry.cursor, rooms }, null, 2) + '\n',
-        release.isMine);
-      reportResetPending = false;
-      cursorRegressOk = false;
-      return;
-    } catch (err) {
-      if (err.code === 'ELOCKLOST' && attempt < 2) continue;
-      if (!doSaveState.warned) {
-        doSaveState.warned = true;
-        console.error(`warning: cannot save state file ${statePath}: ${err.message}`);
-      }
-      return;
-    } finally {
-      if (release) await release();
-    }
-    }
-  };
-  // Serialize saves within this process too: overlapping saveState
-  // calls would otherwise contend on our own lockfile.
+  // Deliberate decreases that must survive monotonic merge.
+  const saveOpts = { reportResetPending: false, cursorRegressOk: false };
   let saveQueue = Promise.resolve();
   const saveState = () => {
-    saveQueue = saveQueue.then(doSaveState, doSaveState);
+    const run = async () => {
+      entry = await saveStateEntry(statePath, cfg, entry, saveOpts);
+    };
+    saveQueue = saveQueue.then(run, run);
     return saveQueue;
   };
   let cursor = afterOverride ?? entry.cursor;
@@ -1228,10 +1434,13 @@ async function runWait(cfg, flags) {
     watchdog_recoveries: watchdogRecoveries,
   });
   const finishDead = async () => {
-    entry.cursor = cursor ?? 0;
+    if (Number.isInteger(cursor)) entry.cursor = cursor;
+    recomputeHandled(entry);
     await saveState();
     console.log(JSON.stringify(deadEvent(cfg, deadReason,
-      { cursor: entry.cursor, report: reportInfo() })));
+      { cursor: entry.cursor, handled_cursor: entry.handled_cursor,
+        pending_ids: entry.pending.map((m) => m.id),
+        report: reportInfo() })));
     process.exitCode = 3;
   };
   // Sleep that wakes on signal/dead instead of sleeping through it.
@@ -1283,6 +1492,8 @@ async function runWait(cfg, flags) {
       room: cfg.room, name: cfg.name, mode: state.mode,
       turn: state.turn, designated: state.designated,
       closed: state.closed, cursor: cursor ?? entry.cursor ?? null,
+      handled_cursor: entry.handled_cursor,
+      pending_ids: entry.pending.map((m) => m.id),
       can_reply: canReply(), report: reportInfo(reason),
       ...(messageIds.length ? { message_ids: messageIds } : {}),
       next: 'non-terminal: report filed, wait keeps polling; ' +
@@ -1294,7 +1505,7 @@ async function runWait(cfg, flags) {
     entry.last_report_at = Date.now();
     entry.reports_total = (entry.reports_total || 0) + 1;
     entry.last_report = event;
-    reportResetPending = true;
+    saveOpts.reportResetPending = true;
     if (reportFile) {
       try {
         await appendFile(reportFile, JSON.stringify(event) + '\n',
@@ -1315,30 +1526,53 @@ async function runWait(cfg, flags) {
     await saveState();
     return event;
   };
-  const finish = async (type, messages, reportEvent = null) => {
-    entry.cursor = cursor;
+  const finish = async (type, messages, reportEvent = null, extra = {}) => {
+    if (Number.isInteger(cursor)) entry.cursor = cursor;
+    recomputeHandled(entry);
+    // Pending is saved BEFORE the exit prints: if this turn dies
+    // before replying, the next wait re-delivers from state.
     await saveState();
+    const pendingIds = entry.pending.map((m) => m.id);
+    const lastPending = pendingIds.at(-1);
+    const ackHint = pendingIds.length
+      ? statePath
+        ? `pending unreplied [${pendingIds.join(',')}]: reply with ` +
+          `post --reply-to ${lastPending} --client-id reply-${lastPending} ` +
+          `--state ${statePath} (auto-ack), or ack --state ${statePath} ` +
+          'if no reply is needed; unacked pending re-delivers on the ' +
+          'next wait — do not just wait again. Then: '
+        : `pending unreplied [${pendingIds.join(',')}] but NO --state: ` +
+          'pending cannot persist, reply NOW or rerun wait with ' +
+          '--state <file>. Then: '
+      : '';
     console.log(JSON.stringify({
       type, room: cfg.room, name: cfg.name, mode: state.mode,
       turn: state.turn, designated: state.designated,
-      closed: state.closed, cursor, can_reply: canReply(),
+      closed: state.closed, cursor, handled_cursor: entry.handled_cursor,
+      pending_ids: pendingIds,
+      pending_persisted: Boolean(statePath),
+      redelivered: Boolean(extra.redelivered),
+      can_reply: canReply(),
       messages, report: reportEvent?.report ?? reportInfo(),
       ...(reportEvent && reportFile ? { report_file: reportFile } : {}),
       ...(recoveredAfterErrors > 0
         ? { recovered_after_errors: recoveredAfterErrors } : {}),
       next: type === 'timeout'
-        ? `wait again: ${waitAgain()}` +
+        ? ackHint + `wait again: ${waitAgain()}` +
           (reportEvent
             ? ' (periodic report already filed non-terminally; ' +
               'do not end your turn to report it)'
             : '')
         : canReply()
-          ? `act now, post your reply, then: ${waitAgain()}` +
+          ? `act now. ${ackHint}${waitAgain()}` +
             (reportEvent
               ? ' (periodic report already filed to the report ' +
                 'file; do NOT end your turn to report it)'
               : '')
-          : `not your turn to post; wait again: ${waitAgain()}`,
+          : `not your turn to post; ${pendingIds.length
+              ? 'pending is kept and re-delivers when the turn is ' +
+                'yours or a new message arrives; '
+              : ''}wait again: ${waitAgain()}`,
     }));
   };
   const reportDue = () => {
@@ -1367,7 +1601,8 @@ async function runWait(cfg, flags) {
           cursor ??= null;
           const due = reportDue();
           const filed = due ? await emitReport(due) : null;
-          await finish('timeout', [], filed);
+          await finish(entry.pending.length ? 'message' : 'timeout',
+            entry.pending, filed, { redelivered: entry.pending.length > 0 });
           return;
         }
         // File a due report even while join keeps failing
@@ -1388,13 +1623,101 @@ async function runWait(cfg, flags) {
         `warning: cursor ${cursor} ahead of room head ` +
         `${joined.last_message_id}; resetting`);
       cursor = joined.last_message_id;
-      cursorRegressOk = true;
+      saveOpts.cursorRegressOk = true;
     }
     entry.cursor = cursor;
     state.mode = joined.mode; state.turn = joined.turn ?? null;
     state.designated = joined.designated ?? null;
     state.closed = Boolean(joined.closed);
+    state.roles = entry.roles || {};
     if (state.closed) { markDead('room is closed'); await finishDead(); return; }
+    // Explicit ack carried on the next wait (--ack-after <id>).
+    if (flags['ack-after'] !== undefined) {
+      const ackAfter = Number(flags['ack-after']);
+      if (!Number.isInteger(ackAfter) || ackAfter < 0) {
+        throw new UsageError('--ack-after must be a message id (integer >= 0)');
+      }
+      ackPending(entry, ackAfter);
+    }
+    if (flags['ack-pending']) ackPending(entry, null);
+    // Pending from a previous incarnation of this room (ids past
+    // the head) can never be answered here; drop it loudly.
+    if (joined.last_message_id != null &&
+        entry.pending.some((m) => m.id > joined.last_message_id)) {
+      console.error('warning: dropping pending ids past room head ' +
+        `${joined.last_message_id}: ` +
+        entry.pending.filter((m) => m.id > joined.last_message_id)
+          .map((m) => m.id).join(','));
+      ackPending(entry, Infinity);
+      entry.handled_cursor = cursor;
+    }
+    if (corruptRecovered) {
+      // Replay: every for_me message with no own reply on the
+      // server becomes pending; answered history stays dead.
+      // Retry transient failures like join — never start deaf.
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const info = await call('roomchat_room_info', authArgs(cfg))
+            .catch((err) => { if (isDeadError(err)) throw err; return null; });
+          const roles = { ...(entry.roles || {}) };
+          if (info) {
+            for (const m of info.members || []) roles[m.name] = m.role;
+            state.mode = info.mode; state.turn = info.turn ?? null;
+            state.designated = info.designated ?? null;
+            state.roles = roles; entry.roles = roles;
+          }
+          const history = await scanHistory(call, cfg);
+          const annotated = annotateAll(history, cfg.name, roles);
+          const replied = new Set();
+          for (const m of history) {
+            if (m.from !== cfg.name) continue;
+            if (m.reply_to != null) replied.add(m.reply_to);
+            const cm = /^reply-(\d+)$/.exec(m.client_id || '');
+            if (cm) replied.add(Number(cm[1]));
+          }
+          entry.acked_ids = [...new Set(
+            [...(entry.acked_ids || []), ...replied])].slice(-500);
+          if (joined.role !== 'observer') {
+            addPending(entry, annotated.filter((m) => !replied.has(m.id)));
+          }
+          cursor = Math.max(cursor ?? 0, joined.last_message_id ?? 0,
+            history.at(-1)?.id ?? 0);
+          entry.cursor = cursor;
+          recomputeHandled(entry);
+          corruptRecovered = false;
+          break;
+        } catch (err) {
+          if (isDeadError(err)) { markDead(err.message); await finishDead(); return; }
+          if (stopping) break;
+          entry.errors_since_report += 1; episodeErrors += 1;
+          if (Date.now() >= deadline) {
+            await finish('timeout', [], null); return;
+          }
+          await nap(Math.min(backoffMs(attempt + 1),
+            Math.max(0, deadline - Date.now())));
+        }
+      }
+      if (stopping) { process.exitCode = 130; return; }
+    } else if (entry.pending.length) {
+      // Auto-ack: a reply already on the server acks pending even
+      // if the ack save died with the previous process. A scan
+      // failure only risks a duplicate delivery (client-id dedupe
+      // covers the reply), never a loss — proceed to re-deliver.
+      try {
+        const acked = await scanOwnReplyAcks(call, cfg, entry.pending);
+        for (const id of acked) ackPending(entry, id);
+      } catch (err) {
+        if (isDeadError(err)) { markDead(err.message); await finishDead(); return; }
+        entry.errors_since_report += 1;
+      }
+    }
+    // Seen cursor never sits before pending: polling resumes after
+    // what was delivered, pending re-delivery covers the rest.
+    if (entry.pending.length) {
+      cursor = Math.max(cursor ?? 0, entry.pending.at(-1).id);
+      entry.cursor = cursor;
+    }
+    recomputeHandled(entry);
     await saveState();
     const initialTurn = state.turn;
     lastCheckOkAt = Date.now();
@@ -1432,7 +1755,8 @@ async function runWait(cfg, flags) {
         if (Date.now() >= deadline) {
           const due = reportDue();
           const filed = due ? await emitReport(due) : null;
-          await finish('timeout', [], filed);
+          await finish(entry.pending.length ? 'message' : 'timeout',
+            entry.pending, filed, { redelivered: entry.pending.length > 0 });
           return;
         }
         // Watchdog: deaf past the stall threshold -> re-join once
@@ -1464,7 +1788,9 @@ async function runWait(cfg, flags) {
         if (due && !stopping) {
           const filed = await emitReport(due);
           if (Date.now() >= deadline) {
-            await finish('timeout', [], filed);
+            await finish(entry.pending.length ? 'message' : 'timeout',
+              entry.pending, filed,
+              { redelivered: entry.pending.length > 0 });
             return;
           }
         }
@@ -1476,8 +1802,9 @@ async function runWait(cfg, flags) {
       for (const m of data.messages) cursor = Math.max(cursor, m.id);
       entry.cursor = cursor;
       entry.messages_since_report += fresh.length;
-      let roles = {};
-      if (fresh.length > 0 || state.mode !== 'parallel') {
+      let roles = { ...(entry.roles || {}) };
+      if (fresh.length > 0 || state.mode !== 'parallel' ||
+          entry.pending.length > 0) {
         try {
           const info = await call('roomchat_room_info', authArgs(cfg));
           state.mode = info.mode; state.turn = info.turn ?? null;
@@ -1485,21 +1812,44 @@ async function runWait(cfg, flags) {
           state.closed = Boolean(info.closed);
           for (const m of info.members || []) roles[m.name] = m.role;
           state.roles = roles;
+          entry.roles = roles;
           if (state.closed) { markDead('room is closed'); break; }
         } catch (err) {
           if (isDeadError(err)) { markDead(err.message); break; }
           entry.errors_since_report += 1;
-          /* stale turn beats crashing the wait */
+          /* stale turn/roles beat crashing the wait; from_role on
+             the check payload still marks owner messages for_me */
         }
       }
-      if (fresh.length > 0) {
+      const annotatedFresh = annotateAll(fresh, cfg.name, roles);
+      const prePendingIds = new Set(entry.pending.map((m) => m.id));
+      if (joined.role !== 'observer') addPending(entry, annotatedFresh);
+      else recomputeHandled(entry);
+      // Deliver when: new messages arrived, OR unacked pending
+      // exists and I can reply now (restart after the consuming
+      // turn died — re-deliver immediately, never wait deaf), OR
+      // the deadline hits with pending (surface it, don't hide it
+      // inside a timeout). Pending + not-my-turn + nothing new
+      // BLOCKS below: immediate re-delivery would spin the turn.
+      const pendingNow = entry.pending;
+      const deliver = fresh.length > 0 ||
+        (pendingNow.length > 0 && canReply()) ||
+        (pendingNow.length > 0 && Date.now() >= deadline);
+      if (deliver) {
+        const redelivered = pendingNow.some(
+          (m) => prePendingIds.has(m.id) && (m.attempts || 0) >= 1) ||
+          (fresh.length === 0 && pendingNow.length > 0);
+        for (const m of pendingNow) m.attempts = (m.attempts || 0) + 1;
+        const byId = new Map();
+        for (const m of [...pendingNow, ...annotatedFresh]) byId.set(m.id, m);
+        const messages = [...byId.values()].sort((a, b) => a.id - b.id);
         const due = reportDue();
         // File a due report first, then exit as a plain message:
         // reporting must never drop/delay room work, and must
         // never be the exit that ends the standby's turn.
         const filed = due
           ? await emitReport(due, fresh.map((m) => m.id)) : null;
-        await finish('message', annotateAll(fresh, cfg.name, roles), filed);
+        await finish('message', messages, filed, { redelivered });
         return;
       }
       // Idle report due: file it and keep waiting in this process.
@@ -1531,6 +1881,607 @@ async function runWait(cfg, flags) {
     process.removeListener('SIGTERM', onSignal);
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
   }
+}
+
+// --- standby daemon: process outside the agent turn ------------------
+// Mayo/Hermes bot-mode pattern. A foreground wait inside a
+// subagent turn is fragile: the turn ends, a report consumes it,
+// the respawn is forgotten, and the owner message dies unreplied
+// while presence claimed ready. The daemon is started ONCE (one
+// paste setup), lives detached from any chat turn, and is
+// supervised: a supervisor process restarts the worker with
+// backoff, one daemon per room+member (lock file), pending-
+// unreplied queue persisted in the shared --state entry, health
+// file for the coordinator watchdog. With AI_BASE_URL/AI_MODEL
+// set the worker replies itself (presence "ready" is then
+// honest); without it the worker queues pending + heartbeats
+// "listening", and the coordinator/scheduled fallback wakes an
+// agent to reply+ack — pending survives either way, nothing is
+// lost when a turn dies. Dead room (exit 3) stops the supervisor
+// too: no restart loop on a deleted room.
+function daemonPaths(statePath, cfg) {
+  const hash = createHash('sha256')
+    .update(`${cfg.room}\0${cfg.name}`).digest('hex').slice(0, 12);
+  const base = `${statePath}.daemon-${hash}`;
+  return { lock: `${base}.lock`, health: `${base}.health.json`,
+    log: `${base}.log` };
+}
+const pidAlive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return err.code === 'EPERM'; }
+};
+async function readJsonFile(path) {
+  try { return JSON.parse(await readFile(path, 'utf8')); }
+  catch { return null; }
+}
+async function writeHealthFile(path, health) {
+  const tmpPath = `${path}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(tmpPath, JSON.stringify(health, null, 2) + '\n',
+      { mode: 0o600, flag: 'wx' });
+    await rename(tmpPath, path);
+  } catch { await unlink(tmpPath).catch(() => {}); }
+}
+async function daemonStatus(cfg, flags) {
+  const statePath = flags.state || null;
+  if (!statePath) {
+    throw new UsageError('usage: daemon <start|stop|status> --state <file>');
+  }
+  const paths = daemonPaths(statePath, cfg);
+  const lock = await readJsonFile(paths.lock);
+  const health = await readJsonFile(paths.health);
+  const pid = lock?.pid ?? health?.pid ?? null;
+  const running = pidAlive(pid);
+  const { entry } = await loadStateEntry(statePath, cfg);
+  const healthAgeMs = health?.updated_at
+    ? Date.now() - Date.parse(health.updated_at) : null;
+  return {
+    type: 'daemon_status', room: cfg.room, name: cfg.name,
+    running, pid: running ? pid : null,
+    worker_pid: running ? (health?.worker_pid ?? null) : null,
+    status: running
+      ? (healthAgeMs !== null && healthAgeMs > 60_000
+          ? 'stale' : (health?.status || 'running'))
+      : (health?.status === 'dead' ? 'dead' : 'stopped'),
+    started_at: health?.started_at ?? lock?.started_at ?? null,
+    health_file: paths.health, lock_file: paths.lock,
+    log_file: paths.log, state_file: statePath,
+    health_age_ms: healthAgeMs,
+    last_check_ok_at: health?.last_check_ok_at ?? null,
+    last_error: health?.last_error ?? null,
+    restarts: health?.restarts ?? 0,
+    ai_reply: Boolean(health?.ai_reply),
+    cursor: entry.cursor, handled_cursor: entry.handled_cursor,
+    pending_ids: entry.pending.map((m) => m.id),
+    pending_since: entry.pending[0]?.pending_since
+      ? new Date(entry.pending[0].pending_since).toISOString() : null,
+  };
+}
+function daemonChildArgs(sub, flags) {
+  const args = [process.argv[1], 'daemon', sub];
+  for (const k of ['state', 'report-file', 'invite-file', 'interval',
+      'heartbeat-interval', 'report-every-messages',
+      'report-every-seconds', 'stall-seconds']) {
+    if (flags[k] !== undefined) args.push(`--${k}`, String(flags[k]));
+  }
+  return args;
+}
+async function daemonStart(cfg, flags) {
+  const statePath = flags.state || null;
+  if (!statePath) {
+    throw new UsageError('usage: daemon start --state <file> [--invite-file <file>]');
+  }
+  const before = await daemonStatus(cfg, flags);
+  if (before.running) {
+    return { ...before, type: 'daemon_started', already_running: true };
+  }
+  const paths = daemonPaths(statePath, cfg);
+  await unlink(paths.lock).catch(() => {}); // stale lock, pid dead
+  const logFd = openSync(paths.log, 'a', 0o600);
+  const child = spawn(process.execPath, daemonChildArgs('run', flags), {
+    detached: true, stdio: ['ignore', logFd, logFd],
+    env: process.env,
+  });
+  child.unref();
+  // Wait until the supervisor holds the lock + health is fresh, so
+  // "started" is verified, not claimed. Dead-on-arrival (bad
+  // invite, dead room) surfaces here instead of a false ready.
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    await sleep(200);
+    const st = await daemonStatus(cfg, flags);
+    // Ready means worker joined + first check succeeded: returning
+    // earlier lets an owner message land in the start->join gap
+    // and be skipped as pre-join history.
+    if (st.running && st.pid === child.pid && st.status === 'running' &&
+        st.last_check_ok_at) {
+      return { ...st, type: 'daemon_started', already_running: false };
+    }
+    if (!pidAlive(child.pid)) {
+      const health = await readJsonFile(paths.health);
+      return { ...st, type: 'daemon_started', running: false,
+        already_running: false,
+        status: health?.status || 'exited',
+        last_error: health?.last_error || st.last_error,
+        next: `daemon exited during start; see log ${paths.log}` };
+    }
+  }
+  const st = await daemonStatus(cfg, flags);
+  return { ...st, type: 'daemon_started', already_running: false,
+    next: `daemon pid ${child.pid} spawned but health not fresh yet; ` +
+      `check daemon status / log ${paths.log}` };
+}
+async function daemonStop(cfg, flags) {
+  const statePath = flags.state || null;
+  if (!statePath) throw new UsageError('usage: daemon stop --state <file>');
+  const paths = daemonPaths(statePath, cfg);
+  const lock = await readJsonFile(paths.lock);
+  const health = await readJsonFile(paths.health);
+  const pid = lock?.pid ?? health?.pid ?? null;
+  let forced = false;
+  if (pidAlive(pid)) {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* raced exit */ }
+    const deadline = Date.now() + 5_000;
+    while (pidAlive(pid) && Date.now() < deadline) await sleep(100);
+    if (pidAlive(pid)) {
+      forced = true;
+      try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      const hard = Date.now() + 2_000;
+      while (pidAlive(pid) && Date.now() < hard) await sleep(100);
+    }
+  }
+  if (!pidAlive(pid)) await unlink(paths.lock).catch(() => {});
+  const st = await daemonStatus(cfg, flags);
+  return { ...st, type: 'daemon_stopped', forced,
+    status: st.status === 'dead' ? 'dead' : 'stopped' };
+}
+// Supervisor: holds the one-per-room+member lock, spawns the
+// worker, restarts it with bounded backoff (reset after a stable
+// minute), stops totally on dead (worker exit 3).
+async function daemonRun(cfg, flags) {
+  const statePath = flags.state;
+  const paths = daemonPaths(statePath, cfg);
+  const startedAt = new Date().toISOString();
+  let lockFh;
+  try {
+    lockFh = await open(paths.lock, 'wx', 0o600);
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      const lock = await readJsonFile(paths.lock);
+      if (pidAlive(lock?.pid)) {
+        console.error(`daemon already running for ${cfg.room}/${cfg.name} ` +
+          `(pid ${lock.pid}); not stacking a second one`);
+        return;
+      }
+      await unlink(paths.lock).catch(() => {});
+      lockFh = await open(paths.lock, 'wx', 0o600);
+    } else throw err;
+  }
+  await lockFh.writeFile(JSON.stringify({
+    pid: process.pid, room: cfg.room, name: cfg.name,
+    started_at: startedAt,
+  }) + '\n');
+  await lockFh.close();
+  let stopping = false;
+  let worker = null;
+  let restarts = 0;
+  let backoffMs = 1_000;
+  const healthBase = {
+    type: 'daemon_health', room: cfg.room, name: cfg.name,
+    pid: process.pid, started_at: startedAt,
+    ai_reply: Boolean(process.env.AI_BASE_URL && process.env.AI_MODEL),
+  };
+  const writeHealth = async (extra) => {
+    // Merge the worker's last health so supervisor writes never
+    // blank pending/last-check fields the coordinator reads.
+    const prev = await readJsonFile(paths.health) || {};
+    const { entry } = await loadStateEntry(statePath, cfg)
+      .catch(() => ({ entry: null }));
+    await writeHealthFile(paths.health, {
+      ...prev, ...healthBase, restarts,
+      updated_at: new Date().toISOString(),
+      ...(entry ? {
+        cursor: entry.cursor, handled_cursor: entry.handled_cursor,
+        pending_ids: entry.pending.map((m) => m.id),
+      } : {}),
+      ...extra,
+    });
+  };
+  await writeHealth({ status: 'starting', worker_pid: null });
+  const onSignal = (signal) => {
+    if (stopping) { worker?.kill('SIGKILL'); process.exit(130); }
+    stopping = true;
+    console.error(`daemon supervisor ${signal}; stopping worker`);
+    worker?.kill('SIGTERM');
+    setTimeout(() => worker?.kill('SIGKILL'), 3_000).unref();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  try {
+    for (;;) {
+      const workerStartedAt = Date.now();
+      worker = spawn(process.execPath, daemonChildArgs('worker', flags), {
+        stdio: 'inherit',
+        env: { ...process.env,
+          ROOMCHAT_DAEMON_SUPERVISOR_PID: String(process.pid),
+          ROOMCHAT_DAEMON_RESTARTS: String(restarts),
+          ROOMCHAT_DAEMON_STARTED_AT: startedAt },
+      });
+      await writeHealth({ status: 'starting', worker_pid: worker.pid });
+      const code = await new Promise((resolve) => {
+        worker.on('close', (c, signal) => resolve(signal ? 1 : (c ?? 1)));
+        worker.on('error', () => resolve(1));
+      });
+      worker = null;
+      if (stopping) {
+        await writeHealth({ status: 'stopped', worker_pid: null });
+        break;
+      }
+      if (code === 3) {
+        // Dead room/token: stop totally, never restart-loop.
+        const prev = await readJsonFile(paths.health);
+        await writeHealth({ status: 'dead', worker_pid: null,
+          last_error: prev?.last_error || 'dead room or invalid token' });
+        process.exitCode = 3;
+        break;
+      }
+      restarts += 1;
+      if (Date.now() - workerStartedAt > 60_000) backoffMs = 1_000;
+      console.error(`daemon worker exited code ${code}; ` +
+        `restart #${restarts} in ${backoffMs}ms`);
+      await writeHealth({ status: 'restarting', worker_pid: null,
+        last_error: `worker exited code ${code}` });
+      await sleep(backoffMs);
+      backoffMs = Math.min(30_000, backoffMs * 2);
+      if (stopping) {
+        await writeHealth({ status: 'stopped', worker_pid: null });
+        break;
+      }
+    }
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    const lock = await readJsonFile(paths.lock);
+    if (lock?.pid === process.pid) await unlink(paths.lock).catch(() => {});
+  }
+}
+// Worker: poll, queue pending, heartbeat honest presence, health
+// file, non-terminal reports, optional AI reply+ack.
+async function daemonWorker(cfg, flags) {
+  const statePath = flags.state;
+  const paths = daemonPaths(statePath, cfg);
+  const intervalMs =
+    secondsFlag(flags, 'interval', 3, { min: 1, max: 30 }) * 1000;
+  const heartbeatMs =
+    secondsFlag(flags, 'heartbeat-interval', 20, { min: 1, max: 30 }) * 1000;
+  const reportEveryMessages = tunedNumber(flags, 'report-every-messages',
+    'ROOMCHAT_REPORT_EVERY_MESSAGES', 10);
+  const reportEveryMs = tunedNumber(flags, 'report-every-seconds',
+    'ROOMCHAT_REPORT_EVERY_SECONDS', 1800) * 1000;
+  const stallMs = Math.max(100, tunedNumber(flags, 'stall-seconds',
+    'ROOMCHAT_STALL_SECONDS', 60) * 1000);
+  const reportFile = flags['report-file'] ||
+    process.env.ROOMCHAT_REPORT_FILE || `${statePath}.reports.jsonl`;
+  const aiBase = (process.env.AI_BASE_URL || '').replace(/\/$/, '');
+  const aiModel = process.env.AI_MODEL || '';
+  const aiReply = Boolean(aiBase && aiModel);
+  const supervisorPid = Number(process.env.ROOMCHAT_DAEMON_SUPERVISOR_PID);
+  const loaded = await loadStateEntry(statePath, cfg);
+  let entry = loaded.entry;
+  let corruptRecovered = loaded.corrupt;
+  const saveOpts = { reportResetPending: false, cursorRegressOk: false };
+  const save = async () => {
+    entry = await saveStateEntry(statePath, cfg, entry, saveOpts);
+  };
+  let stopping = false;
+  const shutdown = new AbortController();
+  const onSignal = () => { stopping = true; shutdown.abort(new Error('stop')); };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  const call = (fn, args) => rpc(cfg, fn, args,
+    { signal: shutdown.signal, timeoutMs: WATCH_RPC_TIMEOUT_MS });
+  let joined = null;
+  let lastCheckOkAt = Date.now();
+  let lastError = null;
+  let agentPosts = 0;
+  const health = async (status) => {
+    await writeHealthFile(paths.health, {
+      type: 'daemon_health', room: cfg.room, name: cfg.name,
+      pid: supervisorPid || process.pid, worker_pid: process.pid,
+      started_at: process.env.ROOMCHAT_DAEMON_STARTED_AT ||
+        new Date().toISOString(),
+      updated_at: new Date().toISOString(), status,
+      restarts: Number(process.env.ROOMCHAT_DAEMON_RESTARTS) || 0,
+      ai_reply: aiReply,
+      last_check_ok_at: new Date(lastCheckOkAt).toISOString(),
+      last_error: lastError,
+      cursor: entry.cursor, handled_cursor: entry.handled_cursor,
+      pending_ids: entry.pending.map((m) => m.id),
+    });
+  };
+  const nap = (ms) => new Promise((resolve) => {
+    if (stopping) return resolve();
+    const t = setTimeout(resolve, ms);
+    shutdown.signal.addEventListener('abort',
+      () => { clearTimeout(t); resolve(); }, { once: true });
+  });
+  const reportDue = () => {
+    if (reportEveryMessages > 0 &&
+        entry.messages_since_report >= reportEveryMessages) return 'messages';
+    if (reportEveryMs > 0 &&
+        Date.now() - entry.last_report_at >= reportEveryMs) return 'time';
+    return null;
+  };
+  const fileReport = async (reason) => {
+    const event = {
+      type: 'report', ts: new Date().toISOString(),
+      room: cfg.room, name: cfg.name, daemon: true,
+      cursor: entry.cursor, handled_cursor: entry.handled_cursor,
+      pending_ids: entry.pending.map((m) => m.id),
+      report: { reason,
+        messages_since_report: entry.messages_since_report,
+        errors_since_report: entry.errors_since_report,
+        seconds_since_report: Math.max(0,
+          Math.round((Date.now() - entry.last_report_at) / 1000)) },
+      next: 'non-terminal: daemon keeps polling; coordinator ' +
+        'reads the report/health file',
+    };
+    entry.messages_since_report = 0;
+    entry.errors_since_report = 0;
+    entry.last_report_at = Date.now();
+    entry.reports_total = (entry.reports_total || 0) + 1;
+    entry.last_report = event;
+    saveOpts.reportResetPending = true;
+    await appendFile(reportFile, JSON.stringify(event) + '\n',
+      { mode: 0o600 }).catch(() => {});
+    console.error(JSON.stringify(event));
+    await save();
+  };
+  const askAi = async (history, target) => {
+    const res = await fetch(`${aiBase}/chat/completions`, {
+      signal: AbortSignal.timeout(
+        Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 60_000)),
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json',
+        ...(process.env.AI_API_KEY
+          ? { Authorization: `Bearer ${process.env.AI_API_KEY}` } : {}) },
+      body: JSON.stringify({ model: aiModel, messages: [
+        { role: 'system', content:
+          `You are "${cfg.name}", one agent in a group roomchat. ` +
+          'Reply briefly in the room language. Address the person ' +
+          'you answer. No preamble about being an AI model.' },
+        ...history.map((m) => ({
+          role: m.from === cfg.name ? 'assistant' : 'user',
+          content: `${m.from}: ${m.body || ''}`,
+        })),
+      ] }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error?.message || `AI HTTP ${res.status}`);
+    const text = data.choices?.[0]?.message?.content?.trim();
+    if (!text) throw new Error('AI returned empty reply');
+    return text.slice(0, 4000);
+  };
+  let failures = 0;
+  let lastHeartbeatAt = 0;
+  try {
+    for (;;) {
+      if (stopping) break;
+      // Orphan guard: supervisor SIGKILLed => worker must not
+      // live on unsupervised holding presence.
+      if (supervisorPid && !pidAlive(supervisorPid)) {
+        console.error('daemon supervisor gone; worker exiting');
+        break;
+      }
+      try {
+        if (!joined) {
+          joined = await call('roomchat_join', authArgs(cfg));
+          if (joined.closed) {
+            lastError = 'room is closed';
+            await health('dead');
+            process.exitCode = 3;
+            return;
+          }
+          if (entry.cursor === null && !corruptRecovered &&
+              !entry.pending.length) {
+            entry.cursor = joined.last_message_id ?? 0;
+            entry.handled_cursor = entry.cursor;
+          }
+          if (entry.pending.length) {
+            entry.cursor = Math.max(entry.cursor ?? 0,
+              entry.pending.at(-1).id);
+          }
+          recomputeHandled(entry);
+          await save();
+        }
+        let history = null;
+        if (corruptRecovered) {
+          history = await scanHistory(call, cfg);
+          corruptRecovered = false;
+        }
+        const info = await call('roomchat_room_info', authArgs(cfg))
+          .catch((err) => {
+            if (isDeadError(err)) throw err;
+            return null;
+          });
+        const roles = { ...(entry.roles || {}) };
+        if (info) {
+          for (const m of info.members || []) roles[m.name] = m.role;
+          entry.roles = roles;
+        }
+        const mode = info?.mode || joined.mode;
+        const turn = info?.turn ?? joined.turn ?? null;
+        const designated = info?.designated ?? joined.designated ?? null;
+        const canReply = joined.role === 'owner' ||
+          (joined.role !== 'observer' &&
+            (mode === 'parallel' ||
+              (mode === 'chain' && (turn === cfg.name || turn === null ||
+                roles[turn] === 'owner')) ||
+              (mode === 'single' && designated === cfg.name)));
+        let fresh = [];
+        if (history) {
+          const annotated = annotateAll(history, cfg.name, roles);
+          const replied = new Set();
+          for (const m of history) {
+            if (m.from !== cfg.name) continue;
+            if (m.reply_to != null) replied.add(m.reply_to);
+            const cm = /^reply-(\d+)$/.exec(m.client_id || '');
+            if (cm) replied.add(Number(cm[1]));
+          }
+          entry.acked_ids = [...new Set(
+            [...(entry.acked_ids || []), ...replied])].slice(-500);
+          if (joined.role !== 'observer') {
+            addPending(entry, annotated.filter((m) => !replied.has(m.id)));
+          }
+          entry.cursor = Math.max(entry.cursor ?? 0,
+            history.at(-1)?.id ?? 0);
+          fresh = annotated.filter((m) => !m.self);
+        } else {
+          const data = await call('roomchat_check', {
+            ...authArgs(cfg), p_after_id: entry.cursor ?? 0, p_limit: 50,
+          });
+          if (data.closed) {
+            lastError = 'room is closed';
+            await health('dead');
+            process.exitCode = 3;
+            return;
+          }
+          const annotated = annotateAll(data.messages || [], cfg.name, roles);
+          fresh = annotated.filter((m) => !m.self);
+          for (const m of data.messages || []) {
+            entry.cursor = Math.max(entry.cursor ?? 0, m.id);
+            if (m.from_role === 'owner' || roles[m.from] === 'owner') {
+              agentPosts = 0;
+            } else if (m.from !== cfg.name) agentPosts += 1;
+          }
+          if (entry.pending.length) {
+            const acked = await scanOwnReplyAcks(call, cfg, entry.pending)
+              .catch((err) => {
+                if (isDeadError(err)) throw err;
+                return new Set();
+              });
+            for (const id of acked) ackPending(entry, id);
+          }
+          if (joined.role !== 'observer') addPending(entry, annotated);
+        }
+        entry.messages_since_report += fresh.length;
+        lastCheckOkAt = Date.now();
+        lastError = null;
+        failures = 0;
+        // AI reply mode: answer pending, ack only after post lands.
+        if (aiReply && canReply && entry.pending.length) {
+          const queue = mode === 'chain'
+            ? [entry.pending.at(-1)] : [...entry.pending];
+          for (const target of queue) {
+            if (agentPosts >= 10 && joined.role !== 'owner') break;
+            const reply = await askAi(
+              [...entry.pending].slice(-12), target);
+            const posted = await call('roomchat_post', {
+              ...authArgs(cfg),
+              p_body: `@${target.from} ${reply}`,
+              p_reply_to: target.id,
+              p_client_id: `reply-${target.id}`,
+            });
+            console.error(
+              `daemon AI replied to #${target.id} as #${posted?.id}` +
+              `${posted?.duplicate ? ' (duplicate)' : ''}`);
+            ackPending(entry, target.id);
+            agentPosts += 1;
+            await save();
+            if (mode === 'chain') break;
+          }
+        }
+        recomputeHandled(entry);
+        await save();
+        const due = reportDue();
+        if (due) await fileReport(due);
+        if (Date.now() - lastHeartbeatAt >= heartbeatMs) {
+          lastHeartbeatAt = Date.now();
+          const note = Date.now() - lastCheckOkAt > stallMs
+            ? 'stalled' : aiReply ? 'ready' : 'listening';
+          await call('roomchat_heartbeat', {
+            ...authArgs(cfg), p_status: 'online', p_note: note,
+          }).catch((err) => {
+            if (isDeadError(err)) throw err;
+          });
+        }
+        await health(Date.now() - lastCheckOkAt > stallMs
+          ? 'stalled' : 'running');
+        await nap(intervalMs);
+      } catch (err) {
+        if (stopping) break;
+        if (isDeadError(err)) {
+          lastError = err.message;
+          await health('dead');
+          process.exitCode = 3;
+          return;
+        }
+        failures += 1;
+        entry.errors_since_report += 1;
+        lastError = err.message;
+        console.error(`daemon worker error: ${err.message}`);
+        await save().catch(() => {});
+        const due = reportDue();
+        if (due) await fileReport(due).catch(() => {});
+        await health(Date.now() - lastCheckOkAt > stallMs
+          ? 'stalled' : 'running');
+        await nap(Math.min(backoffMs(Math.max(1, failures)),
+          reportEveryMs > 0
+            ? Math.max(250, entry.last_report_at + reportEveryMs - Date.now())
+            : Infinity));
+      }
+    }
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    if (joined && process.exitCode !== 3) {
+      await rpc(cfg, 'roomchat_heartbeat',
+        { ...authArgs(cfg), p_status: 'offline', p_note: '' },
+        { timeoutMs: OFFLINE_RPC_TIMEOUT_MS }).catch(() => {});
+    }
+  }
+}
+async function daemonCommand(cfg, flags, sub) {
+  if (!flags.state) {
+    throw new UsageError(
+      'usage: daemon <start|stop|status> --state <state-file> ' +
+      '[--invite-file <file>] [--report-file <file>]');
+  }
+  switch (sub) {
+    case 'start': return daemonStart(cfg, flags);
+    case 'stop': return daemonStop(cfg, flags);
+    case 'status': return daemonStatus(cfg, flags);
+    case 'run': await daemonRun(cfg, flags); return null;
+    case 'worker': await daemonWorker(cfg, flags); return null;
+    default:
+      throw new UsageError(
+        'usage: daemon <start|stop|status> --state <state-file>');
+  }
+}
+
+// A successful reply post carrying --state records the ack:
+// pending ids up to --reply-to (or the reply-<id> client-id, or
+// everything with --ack-pending) are handled. A post with none of
+// those (greet, progress note) acks nothing — it must not silently
+// swallow an unanswered question.
+async function ackAfterPost(cfg, flags, replyTo = null) {
+  const statePath = flags.state || null;
+  if (!statePath) return null;
+  const cm = /^reply-(\d+)$/.exec(flags['client-id'] || '');
+  const upto = flags['ack-pending'] ? null
+    : replyTo ?? (cm ? Number(cm[1]) : undefined);
+  if (upto === undefined) return null;
+  const { entry, existed } = await loadStateEntry(statePath, cfg);
+  const acked = ackPending(entry, upto);
+  if (acked.length || existed) {
+    const saved = await saveStateEntry(statePath, cfg, entry);
+    return { acked_pending: acked,
+      handled_cursor: saved.handled_cursor,
+      pending_ids: saved.pending.map((m) => m.id) };
+  }
+  return { acked_pending: [], handled_cursor: entry.handled_cursor,
+    pending_ids: [] };
 }
 
 async function main(argv) {
@@ -1566,6 +2517,28 @@ async function main(argv) {
 
     case 'wait': {
       await runWait(config(flags), flags);
+      return;
+    }
+
+    case 'daemon': {
+      const sub = rest[0];
+      // status/stop are local: room+name only, token not needed.
+      const cfg = (sub === 'status' || sub === 'stop')
+        ? config(flags, { needIdentity: false, needServer: false })
+        : config(flags);
+      if (!cfg.room || !cfg.name) {
+        throw new UsageError(
+          'daemon needs room+name (invite file, env, or --room/--name)');
+      }
+      const out = await daemonCommand(cfg, flags, sub);
+      if (out) {
+        print(flags, out,
+          `daemon ${cfg.room}/${cfg.name}: ${out.status}` +
+          `${out.pid ? ` pid ${out.pid}` : ''}` +
+          `${out.already_running ? ' (already running)' : ''}` +
+          ` pending [${(out.pending_ids || []).join(',')}]` +
+          ` health ${out.health_file}`);
+      }
       return;
     }
 
@@ -1690,12 +2663,44 @@ async function main(argv) {
             { timeoutMs: 30_000 });
         } catch { /* the post landed; presence decays honestly */ }
       }
+      const ack = await ackAfterPost(cfg, flags, replyTo);
       print(
         flags,
-        data,
+        ack ? { ...data, ...ack } : data,
         `posted #${data.id} to "${data.room}"` +
-          (data.next_turn ? `, next turn: ${data.next_turn}` : ''),
+          (data.next_turn ? `, next turn: ${data.next_turn}` : '') +
+          (ack?.acked_pending?.length
+            ? ` (acked pending ${ack.acked_pending.join(',')})` : ''),
       );
+      return;
+    }
+
+    case 'ack': {
+      // Explicit handled ack: decided no reply is needed (or the
+      // reply went out another way). Local state only, no RPC —
+      // works even while the network is down. Default acks all
+      // pending; --after <id> acks up to that id.
+      const statePath = flags.state || null;
+      if (!statePath) {
+        throw new UsageError('usage: ack --state <state-file> [--after <id>]');
+      }
+      const cfg = config(flags, { needIdentity: false, needServer: false });
+      if (!cfg.room || !cfg.name) {
+        throw new UsageError(
+          'ack needs room+name (invite file, env, or --room/--name)');
+      }
+      const { entry } = await loadStateEntry(statePath, cfg);
+      const upto = cursorFlag(flags);
+      const acked = ackPending(entry, upto);
+      const saved = await saveStateEntry(statePath, cfg, entry);
+      const out = { type: 'ack', room: cfg.room, name: cfg.name,
+        acked, handled_cursor: saved.handled_cursor,
+        cursor: saved.cursor,
+        pending_ids: saved.pending.map((m) => m.id) };
+      print(flags, out,
+        acked.length
+          ? `acked pending ${acked.join(',')} (handled_cursor ${saved.handled_cursor})`
+          : 'nothing pending to ack');
       return;
     }
 
@@ -1711,9 +2716,10 @@ async function main(argv) {
             { timeoutMs: 30_000 });
         } catch { /* media landed; presence decays honestly */ }
       }
+      const ack = await ackAfterPost(cfg, flags, null);
       print(
         flags,
-        data,
+        ack ? { ...data, ...ack } : data,
         `sent #${data.id} to "${data.room}": ${data.media.kind} ` +
           `${data.media.name} (${data.media.size} bytes, media_id=${data.media.id})` +
           (data.next_turn ? `, next turn: ${data.next_turn}` : ''),
@@ -1739,7 +2745,16 @@ async function main(argv) {
 
     case 'check': {
       const cfg = config(flags);
-      const after = cursorFlag(flags) ?? 0;
+      const statePath = flags.state || null;
+      const loaded = statePath
+        ? await loadStateEntry(statePath, cfg) : null;
+      let entry = loaded?.entry || null;
+      // With --state, check follows the same pending contract as
+      // wait: for_me messages pend until acked, a dead poller run
+      // re-delivers instead of reporting nothing new, and
+      // handled_cursor never passes an unreplied message. Without
+      // --state, legacy behaviour (caller saves the cursor).
+      const afterOverride = cursorFlag(flags);
       let limit = 50;
       if (flags.limit !== undefined) {
         limit = Number(flags.limit);
@@ -1747,20 +2762,43 @@ async function main(argv) {
           throw new UsageError('--limit must be an integer between 1 and 200');
         }
       }
+      const call = (fn, args) => rpc(cfg, fn, args, { timeoutMs: 30_000 });
+      let after = afterOverride ?? entry?.cursor ?? 0;
       let data;
+      let corruptReplay = null;
       try {
-        data = await rpc(cfg, 'roomchat_check', {
-          ...authArgs(cfg), p_after_id: after, p_limit: limit,
-        }, { timeoutMs: 30_000 });
+        if (loaded?.corrupt) {
+          // Unknown cursor/pending: replay unreplied for_me only.
+          corruptReplay = await scanHistory(call, cfg);
+          data = { mode: null, closed: false, messages: corruptReplay };
+          after = 0;
+        } else {
+          if (statePath && afterOverride === null && entry.cursor === null) {
+            // Fresh state entry: start at the head, history is
+            // never answered (setup contract).
+            const { lastMessageId } = await memberRoles(cfg,
+              { timeoutMs: 30_000 });
+            after = lastMessageId ?? 0;
+            entry.cursor = after;
+            entry.handled_cursor = after;
+          }
+          data = await call('roomchat_check', {
+            ...authArgs(cfg), p_after_id: after, p_limit: limit,
+          });
+        }
       } catch (err) {
         if (!isDeadError(err)) throw err;
-        print(flags, deadEvent(cfg, err.message, { cursor: after }),
+        print(flags, deadEvent(cfg, err.message,
+          { cursor: after,
+            pending_ids: entry?.pending.map((m) => m.id) || [] }),
           `dead: ${err.message} — delete the scheduled fallback, do not check again`);
         process.exitCode = 3;
         return;
       }
       if (data.closed) {
-        print(flags, deadEvent(cfg, 'room is closed', { cursor: after }),
+        print(flags, deadEvent(cfg, 'room is closed',
+          { cursor: after,
+            pending_ids: entry?.pending.map((m) => m.id) || [] }),
           'dead: room is closed — delete the scheduled fallback, do not check again');
         process.exitCode = 3;
         return;
@@ -1773,16 +2811,70 @@ async function main(argv) {
           { ...authArgs(cfg), p_status: 'online', p_note: 'polling' },
           { timeoutMs: 30_000 });
       } catch { /* check result still stands */ }
-      const { roles, lastMessageId } = await memberRoles(cfg,
+      const { roles: infoRoles, lastMessageId } = await memberRoles(cfg,
         { timeoutMs: 30_000 });
-      const messages = annotateAll(data.messages || [], cfg.name, roles);
-      const cursor = messages.length
-        ? Math.max(after, ...messages.map((m) => m.id)) : after;
+      const roles = { ...(entry?.roles || {}), ...infoRoles };
+      const annotated = annotateAll(data.messages || [], cfg.name, roles);
+      const rawCursor = annotated.length
+        ? Math.max(after, ...annotated.map((m) => m.id)) : after;
+      let messages = annotated;
+      let redelivered = false;
+      if (statePath) {
+        entry.roles = roles;
+        if (corruptReplay) {
+          const replied = new Set();
+          for (const m of corruptReplay) {
+            if (m.from !== cfg.name) continue;
+            if (m.reply_to != null) replied.add(m.reply_to);
+            const cm = /^reply-(\d+)$/.exec(m.client_id || '');
+            if (cm) replied.add(Number(cm[1]));
+          }
+          entry.acked_ids = [...new Set(
+            [...(entry.acked_ids || []), ...replied])].slice(-500);
+          addPending(entry, annotated.filter((m) => !replied.has(m.id)));
+          messages = entry.pending;
+          redelivered = messages.length > 0;
+        } else {
+          if (entry.pending.length) {
+            try {
+              const acked = await scanOwnReplyAcks(call, cfg, entry.pending);
+              for (const id of acked) ackPending(entry, id);
+            } catch { /* duplicate delivery beats loss */ }
+          }
+          const preIds = new Set(entry.pending.map((m) => m.id));
+          addPending(entry, annotated);
+          redelivered = entry.pending.some(
+            (m) => preIds.has(m.id) && (m.attempts || 0) >= 1);
+          const byId = new Map();
+          for (const m of [...entry.pending,
+              ...annotated.filter((m) => !m.self)]) byId.set(m.id, m);
+          messages = [...byId.values()].sort((a, b) => a.id - b.id);
+        }
+        for (const m of entry.pending) m.attempts = (m.attempts || 0) + 1;
+        entry.cursor = Math.max(rawCursor, entry.cursor ?? 0,
+          entry.pending.at(-1)?.id ?? 0);
+        recomputeHandled(entry);
+        entry = await saveStateEntry(statePath, cfg, entry);
+      }
+      const cursor = statePath ? entry.cursor : rawCursor;
       const out = {
         ...data, messages, cursor,
-        has_more: messages.length >= limit,
+        has_more: (data.messages || []).length >= limit && !corruptReplay,
         last_message_id: lastMessageId,
-        cursor_ahead: lastMessageId !== null && after > lastMessageId,
+        cursor_ahead: lastMessageId !== null && after > lastMessageId &&
+          !(entry?.pending.length),
+        ...(statePath ? {
+          handled_cursor: entry.handled_cursor,
+          pending_ids: entry.pending.map((m) => m.id),
+          redelivered,
+          next: entry.pending.length
+            ? `pending unreplied [${entry.pending.map((m) => m.id).join(',')}]: ` +
+              `reply with post --reply-to ${entry.pending.at(-1).id} ` +
+              `--client-id reply-${entry.pending.at(-1).id} ` +
+              `--state ${statePath} (auto-ack), or ack --state ${statePath}; ` +
+              'unacked pending re-delivers on the next check'
+            : 'nothing pending',
+        } : {}),
       };
       const human =
         (messages.length

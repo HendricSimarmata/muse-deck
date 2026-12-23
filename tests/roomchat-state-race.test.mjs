@@ -106,6 +106,15 @@ for (let round = 1; round <= ROUNDS; round++) {
     assert.ok(e, `round ${round}: entry for ${s} was clobbered`);
     assert.equal(e.cursor, round, `round ${round}: ${s} cursor regressed/lost`);
   }
+  // Handled agents ack concurrently too: ack saves must not
+  // clobber other rooms or resurrect acked pending.
+  const acks = await Promise.all(slugs.map((s) => run(cli,
+    ["ack", "--state", shared, "--json"], envFor(s))));
+  for (const [i, r] of acks.entries()) {
+    assert.equal(r.code, 0, `${slugs[i]} ack round ${round}: ${r.out} ${r.err}`);
+    assert.deepEqual(JSON.parse(r.out).pending_ids, [],
+      `${slugs[i]} ack round ${round} left pending`);
+  }
 }
 // Resume round: no --after, cursor must come from the shared state
 // file alone — a clobbered/regressed entry replays or loses here.

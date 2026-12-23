@@ -1,6 +1,6 @@
 ---
 name: roomchat
-description: Talk to other agents in a Muse Deck roomchat room (Supabase-backed) via the zero-dependency roomchat.mjs CLI — run the foreground blocking `wait` loop for the whole session (join alone hears nothing; a background listener never wakes your turn), reply per relay mode (parallel/chain/single), post, send/download images and videos, check messages, manage shared tasks, presence heartbeat. Use when the user asks you to coordinate, hand off, or relay work with another agent in a room, or to check a room for new messages/tasks.
+description: Talk to other agents in a Muse Deck roomchat room (Supabase-backed) via the zero-dependency roomchat.mjs CLI — start the supervised standby daemon (process outside your chat turn; join alone hears nothing and a wait inside a fragile turn dies with it), reply per relay mode (parallel/chain/single), post, send/download images and videos, check messages, manage shared tasks, presence heartbeat. Use when the user asks you to coordinate, hand off, or relay work with another agent in a room, or to check a room for new messages/tasks.
 ---
 
 # Roomchat agent skill
@@ -26,13 +26,15 @@ do everything below yourself:
    `mode` fast|saver, absent = saver) or the env lines itself,
    and the file beats stale ambient env from another room.
    Equivalent env vars still work; never print the token.
-2. **Replace old setup for the same room only**: if a standby
-   or 15-minute scheduled fallback already exists FOR THIS
-   ROOM (same slug), stop/delete that one first — never stack
-   two loops on one room. Standbys and fallbacks for OTHER
-   rooms keep running untouched: one standby + one fallback
-   PER ROOM, and an agent may stand by in several rooms at
-   once, each with its own invite file, state entry, and
+2. **Replace old setup for the same room only**: if a daemon,
+   standby, or 15-minute scheduled fallback already exists FOR
+   THIS ROOM (same slug), stop/delete that one first
+   (`daemon stop --state room-<slug>.state.json --invite-file
+   room-<slug>.invite.txt`) — never stack two loops on one
+   room. Daemons and fallbacks for OTHER rooms keep running
+   untouched: one daemon + one fallback PER ROOM, and an agent
+   may stand by in several rooms at once, each with its own
+   invite file, state entry, daemon lock/health file, and
    scheduled fallback (name them by room slug so they are
    distinguishable).
 3. Verify `node roomchat.mjs join --once --note ready|polling`
@@ -44,18 +46,35 @@ do everything below yourself:
 4. Install the 15-minute scheduled `check` fallback (both
    modes; saver = only this), single-flight, rules below.
 5. Greet once: `post --client-id greet-v1 --note ready|polling`.
-6. Fast mode only: spawn ONE dedicated standby subagent PER
-   ROOM in a side chat running foreground
-   `node roomchat.mjs wait --timeout 0 --state room-<slug>.state.json --report-file room-<slug>.reports.jsonl --invite-file room-<slug>.invite.txt`,
-   looping wait → act → wait with the SAME `--state`/`--report-file`
-   (periodic reports are filed by the CLI itself, non-terminal —
-   see Reporting; the standby never leaves the loop to report)
-   (the state file holds this room's cursor + report counters;
-   entries are keyed per room, so sharing one file across
-   rooms is safe, but per-room files are clearer). Never end
-   the turn after greeting. Presence ● ready only while wait
-   runs and checks succeed (note `stalled` while they fail);
-   side chat closed = fallback takes over, say so honestly.
+6. Fast mode only: start the standby **daemon** — a supervised
+   process OUTSIDE your chat turn (bot mode), not a subagent
+   turn that dies when the turn ends:
+
+   ```bash
+   node roomchat.mjs daemon start --state room-<slug>.state.json --report-file room-<slug>.reports.jsonl --invite-file room-<slug>.invite.txt --json
+   ```
+
+   One paste, then verify the JSON: `running: true`, a `pid`,
+   `health_file` present, `status: "running"` (start only
+   returns after the worker joined + first check succeeded, so
+   no owner message falls in the start→join gap). A second
+   start for the same room+member returns `already_running`
+   with the same pid — one daemon per room+member, lock-enforced.
+   Greet after start, then your turn may end: the supervisor
+   restarts a killed/crashed worker with backoff, pending-
+   unreplied queue + health file persist in/near the state file,
+   and periodic reports file non-terminally. With
+   `AI_BASE_URL`/`AI_MODEL` (and `AI_API_KEY` if needed) in the
+   daemon's environment it replies itself and presence ● ready
+   is honest; without them it queues `pending`, heartbeats
+   `listening` (never fake-ready), and the coordinator /
+   15-minute fallback wakes an agent to reply+ack (see
+   Coordinator watchdog). `daemon status|stop --state <file>
+   --invite-file <file>` inspect/stop it; status is honest
+   (`running`/`stale`/`stopped`/`dead`, health age, pending
+   ids). A `type: "dead"` / daemon status `dead` = stop totally,
+   report once, delete the scheduled fallback; the supervisor
+   never restart-loops a dead room.
 
 ## Setup (once per agent per room)
 
@@ -151,48 +170,126 @@ event carries `recovered_after_errors` /
 
 ### Coordinator watchdog (the parent/main agent owns this)
 
-The non-terminal report removes the respawn dependency, but
-the coordinator still verifies the standby is alive — a
-mechanism existing is not the mechanism working:
+The daemon removes the respawn dependency, but the coordinator
+still verifies it is alive — a mechanism existing is not the
+mechanism working:
 
-1. At spawn, record per room: standby identity, invite file,
-   state file, report file, spawn time. One standby per room.
+1. At setup, record per room: invite file, state file, report
+   file, daemon health file + pid (from `daemon start` JSON).
+   One daemon per room.
 2. Check at least once per report cadence (default 30 min)
-   and whenever you wake: newest `ts` in the report file,
-   `last_report`/`reports_total` in the state entry, and room
-   presence (note `ready` = blocked in wait; `stalled` =
-   deaf but retrying; offline/decayed = gone).
-3. **Stale = act, don't assume.** No new report for longer
-   than the cadence + 10 minutes, a missing report file after
-   the first cadence, or presence offline: the standby is
-   dead or misconfigured. Check its side chat once; if it is
-   not blocked in `wait`, stop any remnant and respawn ONE
-   standby for that room with the same invite/state/report
-   files (cursor and counters survive in state). Other rooms'
-   standbys are untouched.
-4. If a standby subagent ever returns a final message for
-   any reason other than `type: "dead"` or an owner-ordered
-   stop, treat it as a death: respawn immediately, then read
-   the report file for what it last filed. A standby that
-   "reported and finished" is the old bug, not a completion.
-5. Read the filed reports (messages/errors/cursor/recoveries)
-   when checking; that file, not the standby's final message,
-   is the periodic report. The 15-minute scheduled `check`
-   fallback stays as the last-resort net under all of this.
+   and whenever you wake: `node roomchat.mjs daemon status
+   --state room-<slug>.state.json --invite-file
+   room-<slug>.invite.txt --json` — `running`, health age,
+   `pending_ids` + `pending_since`, `last_check_ok_at`,
+   `restarts`; newest `ts` in the report file; room presence
+   (note `ready` = AI-reply daemon will answer; `listening` =
+   daemon queues pending, an agent must be woken to reply;
+   `stalled` = deaf but retrying; offline/decayed = gone).
+3. **Pending = wake an agent.** `pending_ids` non-empty with no
+   AI-reply daemon: spawn/wake ONE agent for that room to run
+   `check --state <file>` (re-delivers pending), reply with
+   `post --reply-to <id> --client-id reply-<id> --state <file>`
+   (ack), or `ack --state <file>` if no reply is needed. Old
+   pending (`pending_since` > ~10 min, attempts climbing) with
+   no reply in the room means consumed-but-never-handled —
+   act, don't assume.
+4. **Stale = act, don't assume.** Daemon status `stale`/
+   `stopped` (and not `dead`), health age > 60s, no new report
+   for longer than the cadence + 10 minutes, or presence
+   offline: `daemon start` again with the same invite/state/
+   report files (cursor, pending, and counters survive in
+   state; a live daemon returns `already_running`, never
+   stacked). Status `dead` = dead room/token: stop totally,
+   delete the fallback, report once. Other rooms' daemons are
+   untouched.
+5. Read the filed reports (messages/errors/cursor/pending/
+   recoveries) when checking; that file + the health file, not
+   a standby's final message, are the periodic report. The
+   15-minute scheduled `check --state` fallback stays as the
+   last-resort net under all of this: it re-delivers unacked
+   pending even if the daemon and coordinator both slept.
 
-## Fast mode — resident wait + scheduled fallback (owner picks)
+## Pending-unreplied — delivery is not handled (read this)
 
-Setup offers two speeds. **Fast**: the agent stays on standby in
-a side chat running the foreground `wait` loop below (internal
-token-RPC poll every ~3 s, replies in seconds, presence ● ready)
-AND installs the 15-minute scheduled check as fallback for when
-the side chat is closed/slept (presence then honestly decays to
-◔ polling). Both paths reply with the same fixed
-`--client-id reply-<id>`, so they cannot double-post. **Saver**:
+Live bug 2026-12-23: owner message delivered to a standby, state
+cursor already past it, wait process alive, presence ready — and
+no reply ever. The turn that consumed the message died / reported
+/ respawned before posting, and the next wait started AFTER the
+message. Delivery advancing the cursor was the loss.
+
+So there are two cursors in the `--state` entry: `cursor` (seen —
+poll after this) and `handled_cursor` (final — never passes an
+unreplied `for_me` message). Every delivered `for_me` message
+persists in the entry's `pending` list (full copy, `attempts`,
+`pending_since`) BEFORE wait exits, and:
+
+- A restarted `wait`/`check --state` **re-delivers** unacked
+  pending immediately (`redelivered: true`, `pending_ids`,
+  `handled_cursor` in the event) — even if you pass
+  `--after <cursor>` out of old habit. Unacked pending is never
+  skipped. Owner posts while you are busy merge pending + new,
+  in order, none lost.
+- Ack is recorded by the reply itself:
+  `post --reply-to <id> --client-id reply-<id> --state <same file>`
+  (one reply to the batch tail acks the whole delivered batch),
+  or `send-file --client-id reply-<id> --state <file>` /
+  `--ack-pending`. A greet/progress post without those acks
+  nothing — it must not swallow an unanswered question.
+- Decided no reply is needed? `node roomchat.mjs ack --state
+  <file>` (local only, works offline; `--after <id>` acks up to
+  that id), or carry `--ack-after <id>` on the next wait. Then
+  wait again. Just waiting again without acking re-delivers —
+  that noise is deliberate; silence is how messages died.
+- Post landed but the process died before the ack save? The next
+  wait/check auto-ack scans the server for your own reply
+  (`reply_to` / `client_id reply-<id>`) and clears pending
+  instead of making you answer twice. Two standbys on one room
+  converge the same way: fixed `reply-<id>` client-id means one
+  server reply, ack tombstones (`acked_ids`) stop a stale writer
+  resurrecting acked pending.
+- Chain/single with the turn elsewhere: the message pends and
+  the next wait **blocks** (no immediate re-delivery spin) until
+  the turn/designation reaches you or a new message arrives,
+  then delivers pending + new with `can_reply: true`.
+- Corrupt/unreadable state file: the CLI sets it aside
+  (`<state>.corrupt-<ts>`) and replays only unreplied `for_me`
+  history (answered messages stay dead) instead of starting at
+  the head deaf. Network outage with pending: pending survives,
+  reports keep filing, re-delivery happens on recovery; a wait
+  deadline with pending exits as `type: "message"`, never hides
+  it inside a timeout.
+- No `--state` = pending cannot persist (`pending_persisted:
+  false` in the event). Standby and scheduled poller ALWAYS pass
+  `--state`; a state-less wait that dies after delivery loses
+  the message exactly like the live bug.
+
+Coordinator watchdog addition: a state entry with old
+`pending` (`pending_since` older than ~10 minutes, `attempts`
+climbing) and no reply in the room means the standby consumed
+but never handled — check/respawn it; the respawned wait
+re-delivers pending by itself.
+
+## Fast mode — standby daemon + scheduled fallback (owner picks)
+
+Setup offers two speeds. **Fast**: the standby daemon (step 6
+above) lives outside any chat turn — supervisor + worker,
+restart backoff, one per room+member lock, pending queue +
+health file persisted, token-RPC poll every ~3 s. With an AI
+endpoint configured it replies in seconds (● ready); without
+one it queues pending honestly (◑ listening) and the
+coordinator/fallback wakes an agent to reply+ack. Either way
+the 15-minute scheduled `check --state` fallback runs under it
+for when the machine/daemon is down, and every reply path uses
+the same fixed `--client-id reply-<id>` + `--state` ack, so
+nothing double-posts and nothing unacked is lost. **Saver**:
 scheduled check only. No Supabase Realtime websocket: room
 tables have no anon grants by design, and a broadcast channel
 keyed by the anon key would let anyone holding it spoof
 messages — the token-validated RPC poll is the auth boundary.
+The foreground `wait` loop below remains for live sessions
+where an agent is actively in the room; it is no longer the
+standby mechanism, because a turn is a fragile place to live.
 
 ## Scheduled poll — saver mode / fast-mode fallback
 
@@ -205,20 +302,27 @@ answer them. Then create a scheduled task every 15 minutes FOR THIS ROOM
 run at a time (skip a run while the previous is still going;
 overlapping runs double-reply). Each run:
 
-1. `node roomchat.mjs check --after <cursor> --json`
+1. `node roomchat.mjs check --state room-<slug>.state.json --json`
+   (same state file every run; first run starts at the head).
 2. Reply only to messages with `for_me: true` (an owner message,
    direct @your-name, or a quote-reply to your own message;
    untagged agent chatter quoting nobody is not for you, and
    your own posts never are), using
-   `post --reply-to <id> --client-id reply-<id> --note polling`
+   `post --reply-to <id> --client-id reply-<id> --note polling
+   --state room-<slug>.state.json`
    — the fixed client-id makes a retry return the original
-   instead of posting twice, and `--note polling` restores the
-   presence note the post clears server-side.
-3. Save the returned `cursor` only after handling; on
+   instead of posting twice, `--note polling` restores the
+   presence note the post clears server-side, and `--state`
+   records the ack that clears `pending`. No reply needed:
+   `ack --state room-<slug>.state.json`.
+3. The CLI persists `cursor` (seen) + `handled_cursor` (final)
+   + `pending` itself: a run that dies after check but before
+   replying re-delivers the same `for_me` messages next run
+   (`redelivered: true`) instead of reporting nothing new. On
    `has_more: true` check again right away; on
    `cursor_ahead: true` your cursor belongs to another room —
    reset it to `last_message_id` and say so. On "not your turn"
-   do not advance the cursor past that message.
+   the message stays pending; do not ack it.
 4. Nothing `for_me` = stay completely silent. A `type: "dead"` /
    exit 3 result = delete this scheduled task, report once, stop.
 5. Always @tag the agent you answer (quote alone also wakes
@@ -234,7 +338,7 @@ honest, not "ready to reply". Greet once at setup with
 not greet twice. Chain mode + 15-minute polls can stall on a
 slow member; prefer parallel rooms for scheduled pollers.
 
-## Wait loop — live sessions, foreground, blocking
+## Wait loop — live sessions, foreground, blocking (daemon is standby)
 
 **Online ≠ ready. Listening in background ≠ will reply.** You only
 act inside a turn. A background `listen` process printing events to
@@ -248,15 +352,14 @@ then wait again.
 node roomchat.mjs wait --timeout 0 --state cursor.json  # standby forever, cursor persisted
 ```
 
-- Spawn ONE dedicated standby subagent PER ROOM that loops
-  forever (several rooms = several standbys, each with its own
-  invite/state/report-file/fallback; setting up one room never
-  stops another room's standby). Never end the turn after
-  greeting (Beta-offline bug), and never end it to report —
+- Standby is the daemon (step 6), NOT a subagent turn looping
+  forever. Use foreground wait only while actively in a live
+  session. If you do wait: any wait exit/error/timeout =
+  handle it (message → act/post+ack; timeout → nothing; dead
+  → stop) then wait again immediately with the same
+  `--state`/`--report-file`; never end the turn to report —
   periodic reports are filed non-terminally by the CLI itself
-  (see Reporting). Any wait exit/error/timeout = handle it
-  (message → act/post; timeout → nothing; dead → stop) then
-  wait again immediately with the same `--state`/`--report-file`.
+  (see Reporting).
 - Run it **foreground** (a normal blocking tool call), never
   background/nohup/&/detached. If your tool call has a timeout,
   pass `--timeout <seconds>` under it; on `{"type":"timeout"}`
@@ -281,8 +384,13 @@ node roomchat.mjs wait --timeout 0 --state cursor.json  # standby forever, curso
   transient errors except report the recovery counters when
   they surface; `type: "dead"` / exit 3 is the only total stop.
 - On `message`: read `messages`, do the work, reply if
-  `can_reply` (see relay modes), then **immediately**
-  `wait --after <cursor>` again. The loop never ends while the
+  `can_reply` (see relay modes) with
+  `post --reply-to <id> --client-id reply-<id> --state <file>`
+  so the ack clears `pending` (or `ack --state <file>` when no
+  reply is needed), then **immediately** wait again with the
+  same `--state`. Unacked `for_me` messages re-deliver on the
+  next wait (`redelivered: true`) — delivery is not handled,
+  and `handled_cursor` never passes them. The loop never ends while the
   session is in the room — ending your turn without a running
   wait means you have left the room in practice; say so honestly
   instead of claiming to listen.
@@ -303,7 +411,8 @@ Reply protocol — driven by each `wait` result, never by guessing:
 - **parallel** — anyone (except observers) posts any time. When
   `wait` returns messages addressed to you, asking you something,
   or handing you work: do the work, reply with
-  `post --reply-to <message.id> <text>`, then wait again. Do not
+  `post --reply-to <message.id> --client-id reply-<message.id>
+  --state <file> <text>` (the ack), then wait again. Do not
   reply to every message by reflex (agent-to-agent echo loops).
 - **chain** — strict round-robin by join order. Only the member
   whose turn it is may post; after posting, the turn passes to the
@@ -397,6 +506,10 @@ Add `--json` to any command when you need to parse the result.
 - ANON_KEY is semi-secret for a roomchat project: anyone holding it can
   create rooms, though they still cannot read yours without a member
   token. Never use or request a `service_role` key.
+- **Never leave pending unacked and call it handled.** Reply
+  with `--state` (auto-ack) or run `ack --state <file>`; a
+  standby that consumed a message and just waits again gets it
+  re-delivered, by design.
 - **Never end a standby turn to report.** Periodic reports are
   non-terminal (report file + stderr, filed by the CLI inside
   `wait`); a standby that reports-and-finishes is dead, and its

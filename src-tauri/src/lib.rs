@@ -534,11 +534,15 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
         let mut store = state.store.lock().unwrap();
         let mut changed = false;
         if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
-            if account.weekly_used_pct != weekly_used_pct
-                || account.additional_millions != additional_millions
+            // Partial scans merge: None means "not seen this tick",
+            // never erase a known half.
+            let merged_weekly = weekly_used_pct.or(account.weekly_used_pct);
+            let merged_additional = additional_millions.or(account.additional_millions);
+            if account.weekly_used_pct != merged_weekly
+                || account.additional_millions != merged_additional
             {
-                account.weekly_used_pct = weekly_used_pct;
-                account.additional_millions = additional_millions;
+                account.weekly_used_pct = merged_weekly;
+                account.additional_millions = merged_additional;
                 changed = true;
             }
         }
@@ -1127,6 +1131,20 @@ fn handle_permission_request(
         PermissionKind::Microphone => Some("microphone"),
         PermissionKind::Camera => Some("camera"),
         PermissionKind::Geolocation => {
+            // Same locked + host gates as mic/camera below: while
+            // locked the hidden page's JS keeps running and must
+            // not collect the real position to upload after
+            // unlock, and identity-provider pages never get it.
+            if *app.state::<AppState>().locked.lock().unwrap() {
+                return PermissionResponse::Deny;
+            }
+            let host_ok = host.and_then(media::sanitize_host).is_some_and(|host| {
+                media::host_may_prompt(&host)
+                    || (test_home_active() && matches!(host.as_str(), "127.0.0.1" | "localhost"))
+            });
+            if !host_ok {
+                return PermissionResponse::Deny;
+            }
             let state = app.state::<AppState>();
             let store = state.store.lock().unwrap();
             return if store.state.isolation.geolocation == "system" {
@@ -1265,7 +1283,7 @@ fn handle_download_event(
                 download::release_destination(path);
             }
             match (success, path) {
-                (true, Some(path)) => {
+                (true, Some(path)) if path.is_file() => {
                     let final_path = download::finalize(&path);
                     // Activity detail is the extension only: file
                     // names can carry chat titles and stay out.
@@ -1389,10 +1407,15 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             }
             // External-link signal from the init script: open in the
             // system browser, never navigate the account page away.
+            // Same host binding as radar/auto-approve: a foreign
+            // iframe navigating to the signal path on its own
+            // origin must not spawn a system-browser tab.
             if extlink::is_signal(url) {
-                if let Some(target) = extlink::parse_signal(url) {
-                    if let Ok(parsed) = Url::parse(&target) {
-                        open_external_system(&app_nav, &parsed);
+                if radar::signal_host_allowed(url, test_home_active()) {
+                    if let Some(target) = extlink::parse_signal(url) {
+                        if let Ok(parsed) = Url::parse(&target) {
+                            open_external_system(&app_nav, &parsed);
+                        }
                     }
                 }
                 return false;
@@ -1401,6 +1424,11 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             // (Ctrl+1..9 / Ctrl+Tab inside the page): intercept,
             // deny the navigation, switch in the shell instead.
             if let Some(target) = url.path().strip_prefix("/__muse-deck-switch/") {
+                // Host-bound like the other signals: only the
+                // muse.ai page itself may switch accounts.
+                if !radar::signal_host_allowed(url, test_home_active()) {
+                    return false;
+                }
                 // Only the exact signals the init script sends; any
                 // other path under the prefix is not a switch.
                 if !matches!(
@@ -1515,9 +1543,14 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     return false;
                 }
                 if extlink::is_signal(url) {
-                    if let Some(target) = extlink::parse_signal(url) {
-                        if let Ok(parsed) = Url::parse(&target) {
-                            open_external_system(&app_close, &parsed);
+                    // The popup legitimately sits on identity-
+                    // provider origins; a foreign iframe origin
+                    // still must not signal.
+                    if extlink::signal_host_allowed(url, test_home_active()) {
+                        if let Some(target) = extlink::parse_signal(url) {
+                            if let Ok(parsed) = Url::parse(&target) {
+                                open_external_system(&app_close, &parsed);
+                            }
                         }
                     }
                     return false;
@@ -2094,10 +2127,17 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                         }
                     }
                 };
-                let scheme = if proxy_type == "http" {
-                    "http"
-                } else {
-                    "socks5"
+                // Unknown types fail closed instead of silently
+                // becoming SOCKS5 (crafted state/backup).
+                let scheme = match proxy_type.as_str() {
+                    "http" => "http",
+                    "socks5" => "socks5",
+                    _ => {
+                        return Err(
+                            "That manual proxy type is not supported. Pick SOCKS5 or HTTP and apply again. Account traffic stays blocked."
+                                .to_string(),
+                        );
+                    }
                 };
                 let auth = if username.is_empty() {
                     String::new()
@@ -3721,6 +3761,22 @@ async fn set_modal_open(app: AppHandle, open: bool) -> Result<(), String> {
 
 const MAX_CONF_BYTES: usize = 256 * 1024;
 
+/// Read a user-picked text file with a hard cap enforced while
+/// reading, not just by a metadata check beforehand: metadata
+/// can race a swap/symlink, and a huge file must never be loaded
+/// whole just to be rejected for size afterwards. `Ok(None)`
+/// means the file is over the cap.
+fn read_text_capped(path: &str, max_bytes: usize) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(max_bytes as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
 fn config_hash(text: &str) -> String {
     // FNV-1a over the normalized text: duplicate detection only.
     // The config contains a high-entropy private key, so the hash
@@ -3851,16 +3907,12 @@ async fn import_profile(
     path: String,
     profile_id: Option<String>,
 ) -> Result<Snapshot, String> {
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > MAX_CONF_BYTES as u64 {
-            return Err(
-                "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you."
-                    .to_string(),
-            );
-        }
-    }
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| format!("Could not read that file: {e}"))?;
+    let text = read_text_capped(&path, MAX_CONF_BYTES)
+        .map_err(|e| format!("Could not read that file: {e}"))?
+        .ok_or_else(|| {
+            "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you."
+                .to_string()
+        })?;
     import_profile_inner(&app, provider, name, text, profile_id)
 }
 
@@ -4084,14 +4136,18 @@ async fn save_ssh_profile(app: AppHandle, input: SshProfileInput) -> Result<Snap
     };
     sshroute::validate_ssh_fields(&host, port, &username, lang)?;
     let secret = if let Some(path) = key_path.filter(|p| !p.trim().is_empty()) {
-        let key_text = std::fs::read_to_string(&path).map_err(|_| {
-            if lang == "id" {
-                "File private key itu tidak bisa dibaca. Pilih file private key OpenSSH (bukan .pub).".to_string()
-            } else {
-                "That private key file could not be read. Pick the OpenSSH private key (not the .pub file).".to_string()
-            }
-        })?;
-        if key_text.len() > 64 * 1024 || !key_text.contains("PRIVATE KEY") {
+        // Capped while reading: an oversized file is rejected
+        // without ever being loaded whole.
+        let key_text = read_text_capped(&path, 64 * 1024)
+            .map_err(|_| {
+                if lang == "id" {
+                    "File private key itu tidak bisa dibaca. Pilih file private key OpenSSH (bukan .pub).".to_string()
+                } else {
+                    "That private key file could not be read. Pick the OpenSSH private key (not the .pub file).".to_string()
+                }
+            })?
+            .unwrap_or_default();
+        if !key_text.contains("PRIVATE KEY") {
             return Err(if lang == "id" {
                 "File itu sepertinya bukan private key SSH. Pilih file private key OpenSSH (bukan .pub).".to_string()
             } else {
@@ -4151,9 +4207,19 @@ async fn save_ssh_profile(app: AppHandle, input: SshProfileInput) -> Result<Snap
 
 #[tauri::command]
 async fn delete_alt_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     let reapply = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
+        // Validate before touching the vault: vault keys share
+        // one namespace, so an unchecked id could delete the
+        // manual-proxy password, a WireGuard config, or a stored
+        // cookie through this command.
+        if !store.state.alt_profiles.iter().any(|p| p.id == profile_id) {
+            return Err("That route profile no longer exists.".to_string());
+        }
         let was_active = store.state.route.alt_profile_id() == Some(profile_id.as_str());
         store.state.alt_profiles.retain(|p| p.id != profile_id);
         store.vault_remove(&profile_id)?;
@@ -4175,6 +4241,9 @@ async fn delete_alt_profile(app: AppHandle, profile_id: String) -> Result<Snapsh
 /// next connection records the new fingerprint trust-on-first-use.
 #[tauri::command]
 async fn reset_ssh_host_key(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4182,7 +4251,7 @@ async fn reset_ssh_host_key(app: AppHandle, profile_id: String) -> Result<Snapsh
             .state
             .alt_profiles
             .iter_mut()
-            .find(|p| p.id == profile_id)
+            .find(|p| p.id == profile_id && p.kind == "ssh")
         else {
             return Err("That SSH profile no longer exists.".to_string());
         };
@@ -4794,7 +4863,6 @@ async fn clear_auto_approve_log(app: AppHandle, account_id: String) -> Result<Sn
             .state
             .auto_approve_log
             .retain(|entry| entry.account_id != account_id);
-        store.state.forget_account_references(&account_id);
         store.save_state()?;
     }
     emit_state(&app);
@@ -4980,6 +5048,10 @@ async fn broadcast_to_account(
 
 #[tauri::command]
 async fn export_chat(app: AppHandle, account_id: String) -> Result<(), String> {
+    // Export writes chat contents to Downloads; never while locked.
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     let account = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -5063,6 +5135,9 @@ async fn set_media_permission(
     kind: String,
     decision: String,
 ) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     let host = media::sanitize_host(&host).ok_or("Invalid site host.")?;
     let test_loopback = test_home_active() && matches!(host.as_str(), "127.0.0.1" | "localhost");
     if !media::valid_kind(&kind) || (!media::host_may_prompt(&host) && !test_loopback) {
@@ -5134,6 +5209,10 @@ async fn revoke_media_permission(
     host: String,
     kind: String,
 ) -> Result<Snapshot, String> {
+    // Revoking is the safe direction, so it stays available
+    // while locked; normalize the host so the once-grant key
+    // matches however the caller spelled it.
+    let host = media::sanitize_host(&host).unwrap_or(host);
     {
         let state = app.state::<AppState>();
         state
@@ -5503,6 +5582,9 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
 /// replaced (the helper relaunches Muse Deck afterwards).
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Result<(), String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     // One install at a time: concurrent clicks used to race two
     // downloads into the same temp file and launch two installers.
     static INSTALL_IN_PROGRESS: std::sync::atomic::AtomicBool =
@@ -5685,6 +5767,9 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
 
 #[tauri::command]
 async fn export_backup(app: AppHandle, password: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     let (payload, skipped) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -5742,6 +5827,9 @@ async fn export_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
 
 #[tauri::command]
 async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     let mut builder = app
         .dialog()
@@ -5763,13 +5851,9 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
     let Some(path) = path else {
         return Err("Import cancelled.".to_string());
     };
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 16 * 1024 * 1024 {
-            return Err("That file is too large to be a Muse Deck backup.".to_string());
-        }
-    }
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| format!("Could not read that file: {e}"))?;
+    let text = read_text_capped(&path, 16 * 1024 * 1024)
+        .map_err(|e| format!("Could not read that file: {e}"))?
+        .ok_or_else(|| "That file is too large to be a Muse Deck backup.".to_string())?;
     let mut payload = backup::decrypt_backup(&text, &password)?;
     backup::validate_payload(&mut payload)?;
     // Validate every profile config before touching current data.

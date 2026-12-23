@@ -482,6 +482,11 @@ class Store(context: Context) {
             .apply()
     }
 
+    /** Clear the recent-downloads list only; files stay put. */
+    fun clearRecentDownloads() {
+        prefs.edit().remove(KEY_RECENT_DOWNLOADS).apply()
+    }
+
     var notifyDownloads: Boolean
         get() = prefs.getBoolean(KEY_NOTIFY_DOWNLOAD, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_DOWNLOAD, value).apply()

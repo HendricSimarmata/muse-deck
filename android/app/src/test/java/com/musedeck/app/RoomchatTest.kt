@@ -228,7 +228,7 @@ class RoomchatTest {
     }
 
     @Test
-    fun `media meta parses only complete server shapes`() {
+    fun `media meta always renders a card`() {
         val meta = parseMediaMeta(
             JSONObject(
                 "{\"id\":\"abc\",\"kind\":\"video\"," +
@@ -239,7 +239,98 @@ class RoomchatTest {
         assertEquals("clip.mp4", meta?.name)
         assertEquals(1716L, meta?.size)
         assertNull(parseMediaMeta(null))
-        assertNull(parseMediaMeta(JSONObject("{\"id\":\"abc\"}")))
+        // Incomplete agent/old rows still get a card (desktop
+        // normalizeMedia parity): missing fields are normalized,
+        // never a vanished attachment.
+        val incomplete = parseMediaMeta(
+            JSONObject("{\"id\":\"abc\"}")
+        )
+        assertEquals("abc", incomplete?.id)
+        assertEquals("attachment", incomplete?.name)
+        assertEquals(0L, incomplete?.size)
+        assertEquals("", incomplete?.sha256)
+        // Size as a string, kind audio, no sha/name.
+        val voice = parseMediaMeta(
+            JSONObject(
+                "{\"id\":\"v1\",\"kind\":\"voice\"," +
+                    "\"mime\":\"audio/ogg\",\"size\":\"2048\"}"
+            )
+        )
+        assertEquals(2048L, voice?.size)
+        assertEquals("attachment.ogg", voice?.name)
+        assertEquals(
+            MediaRenderPlan.AUDIO,
+            mediaRenderPlan(voice!!.kind, voice.mime, voice.name)
+        )
+        // Invalid id: card renders, download is honestly off.
+        val noId = parseMediaMeta(
+            JSONObject(
+                "{\"id\":\"../evil\",\"name\":\"a.zip\"," +
+                    "\"size\":10}"
+            )
+        )
+        assertEquals("", noId?.id)
+        assertEquals("a.zip", noId?.name)
+    }
+
+    @Test
+    fun `audio attachments get a player plan`() {
+        assertEquals(
+            MediaRenderPlan.AUDIO,
+            mediaRenderPlan("file", "audio/ogg", "voice.ogg")
+        )
+        assertEquals(
+            MediaRenderPlan.AUDIO,
+            mediaRenderPlan(
+                "file", "application/octet-stream", "nota.m4a"
+            )
+        )
+        assertEquals(
+            MediaRenderPlan.AUDIO,
+            mediaRenderPlan("audio", "", "x.bin")
+        )
+        assertEquals(
+            "audio/ogg",
+            effectiveMediaMime("application/octet-stream", "v.opus")
+        )
+    }
+
+    @Test
+    fun `pasted generic names become real unique names`() {
+        assertEquals(
+            "pasted-20261223-101500.png",
+            pastedFileName(
+                "image.png", "image/png", "20261223-101500"
+            )
+        )
+        assertEquals(
+            "pasted-20261223-101500-2.jpg",
+            pastedFileName(
+                "", "image/jpeg", "20261223-101500", index = 1
+            )
+        )
+        assertEquals(
+            "pasted-20261223-101500.png",
+            pastedFileName(
+                "lampiran.png", "image/png", "20261223-101500"
+            )
+        )
+        // A real copied file name is kept exactly.
+        assertEquals(
+            "laporan-akhir.pdf",
+            pastedFileName(
+                "laporan-akhir.pdf", "application/pdf",
+                "20261223-101500"
+            )
+        )
+        assertEquals(
+            sha256Hex("abc".toByteArray()),
+            sha256Hex(
+                java.io.ByteArrayInputStream(
+                    "abc".toByteArray()
+                )
+            )
+        )
     }
 
     @Test

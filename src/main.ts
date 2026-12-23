@@ -2333,8 +2333,12 @@ function usageLine(account: Account, full = false): string {
     else parts.push(t("usageWeeklyShort", { pct: left }));
   }
   if (typeof bonus === "number") {
+    // Short row form rounds big balances to whole B ("+32B"):
+    // "100% · +31.5B" ellipsizes in the ~71px main column when
+    // the A–Z rail is up, clipping the number it exists to
+    // show. The full title keeps the exact tenth.
     const amount = bonus >= 1000
-      ? `${(bonus / 1000).toFixed(bonus % 1000 ? 1 : 0)}B`
+      ? `${(bonus / 1000).toFixed(full && bonus % 1000 ? 1 : 0)}B`
       : `${bonus}M`;
     // "+250M" next to the weekly percent: "Bonus 250M" still
     // clipped in the row; the full label is in the title.
@@ -2370,11 +2374,16 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
       ? t("chipSleeping")
       : sessionLabel(account);
   const usageFull = usageLine(account, true);
+  // Never seen yet: the row itself must say how to reveal the
+  // numbers. A bare "—" with the hint hiding in a tooltip read
+  // as "broken" — the short form fits the column, the full
+  // instruction stays in title/aria-label.
+  const usageHint = uiLanguage() === "id" ? "Buka Usage" : "Open Usage";
   li.setAttribute(
     "aria-label",
-    `${account.name} — ${statusText}${usageFull ? ` — ${usageFull}` : ""}`,
+    `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}`,
   );
-  li.title = `${account.name} — ${statusText}${usageFull ? ` — ${usageFull}` : ""}`;
+  li.title = `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}`;
   const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
   const on = !account.sleeping;
   li.innerHTML = `
@@ -2385,7 +2394,7 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
     </span>
     <span class="account-main">
       <span class="account-name">${escapeHtml(account.name)}</span>
-      <span class="account-usage" title="${escapeHtml(usageFull || t("usageUnknown"))}">${escapeHtml(usageLine(account) || "—")}</span>
+      <span class="account-usage" title="${escapeHtml(usageFull || t("usageUnknown"))}">${escapeHtml(usageLine(account) || usageHint)}</span>
     </span>
     <span class="country-code" aria-hidden="true">${escapeHtml(currentCountryCode || "—")}</span>
     <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"

@@ -105,7 +105,7 @@ ok("chain: wait exits in-turn with owner message, can_reply, note=ready");
 // Alpha replies (its turn), then waits again; beta's wait returns
 // alpha's reply but can_reply only after turn passes to beta.
 const betaWait = run("beta", waitArgs(1));
-await sleep(300);
+for (let i = 0; i < 50 && room.notes.beta !== "ready"; i++) await sleep(100);
 assert.equal(room.notes.beta, "ready");
 const alphaPost = await run("alpha", ["post", "halo dre, alpha di sini"]);
 assert.equal(alphaPost.code, 0, alphaPost.err);

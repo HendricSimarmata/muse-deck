@@ -230,16 +230,64 @@ interface RoomMedia {
 /** How an attachment renders in the stream. Kind "file" (txt, PDF,
  *  zip, …) must never fall into the <img> branch — that was the
  *  field bug: only the file name showed, nothing clickable. */
+export type MediaPlan = "image" | "video" | "audio" | "text" | "file";
 export function mediaRenderPlan(
   kind: string, mime: string, name: string,
-): "image" | "video" | "text" | "file" {
+): MediaPlan {
   const m = (mime || "").toLowerCase();
+  const n = name || "";
   if (kind === "image" || m.startsWith("image/")) return "image";
   if (kind === "video" || m.startsWith("video/")) return "video";
-  if (m.startsWith("text/") || /\.(txt|md|log|csv|json)$/i.test(name || "")) {
+  // Voice notes arrive as kind "file" + audio mime (or a bare
+  // .ogg/.m4a name): they still deserve a player, not a paperclip.
+  if (kind === "audio" || kind === "voice" || m.startsWith("audio/")
+    || /\.(ogg|opus|mp3|wav|m4a|aac|flac)$/i.test(n)) return "audio";
+  if (m.startsWith("text/") || /\.(txt|md|log|csv|json)$/i.test(n)) {
     return "text";
   }
   return "file";
+}
+
+/** Attachment metadata as it can really arrive: old-schema rows,
+ *  agent uploads, and hand-edited exports omit fields, send size
+ *  as a string, or carry no name at all. Normalizing here means
+ *  the card ALWAYS renders — one malformed attachment must never
+ *  throw inside appendMessages, because that wedged the poll
+ *  cursor and every later message silently never appeared. */
+export function normalizeMedia(raw: unknown): RoomMedia | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    return { id: "", kind: "file", mime: "", name: raw, size: 0, sha256: "" };
+  }
+  if (typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const size = Number(r.size ?? r.size_bytes);
+  return {
+    id: r.id == null ? "" : String(r.id),
+    kind: typeof r.kind === "string" ? r.kind : "",
+    mime: typeof r.mime === "string" ? r.mime : "",
+    name: typeof r.name === "string" ? r.name : "",
+    size: Number.isFinite(size) && size > 0 ? Math.floor(size) : 0,
+    sha256: typeof r.sha256 === "string" ? r.sha256 : "",
+  };
+}
+
+/** File name that survives a Windows Downloads folder: no path
+ *  separators or illegal characters, no reserved device names
+ *  (CON.txt), no trailing dots/spaces, length capped with the
+ *  extension kept. The card still shows the original name. */
+export function safeDownloadName(name: string): string {
+  let base = (name || "").split(/[\\/]/).pop() ?? "";
+  base = base.replace(/[<>:"|?*\u0000-\u001f]/g, "_")
+    .replace(/[. ]+$/, "").trim();
+  if (!base) return "download";
+  const dot = base.lastIndexOf(".");
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : "";
+  const safeStem = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)
+    ? `_${stem}` : stem;
+  const room = Math.max(1, 120 - ext.length);
+  return (safeStem.slice(0, room).replace(/[. ]+$/, "") || "download") + ext;
 }
 
 interface RoomMessage {
@@ -295,15 +343,19 @@ export function buildChatExport(
   return {
     app: "muse-deck", kind: "roomchat-export", version: 1,
     room: roomTitle, exported_at: exportedAt,
-    messages: messages.map((m) => ({
-      id: m.id, from: m.from, body: m.body || "",
-      created_at: m.created_at || "",
-      reply_to: m.reply_to ?? null,
-      media: m.media ? {
-        name: m.media.name, kind: m.media.kind,
-        mime: m.media.mime, size: m.media.size,
-      } : null,
-    })),
+    messages: messages.map((m) => {
+      const media = normalizeMedia(m.media);
+      return {
+        id: m.id, from: typeof m.from === "string" ? m.from : "",
+        body: typeof m.body === "string" ? m.body : "",
+        created_at: m.created_at || "",
+        reply_to: m.reply_to ?? null,
+        media: media ? {
+          name: media.name, kind: media.kind,
+          mime: media.mime, size: media.size,
+        } : null,
+      };
+    }),
   };
 }
 
@@ -857,14 +909,24 @@ function friendly(e: unknown): string {
 
 async function rpc(store: RoomStore, fn: string, body: Record<string, unknown>) {
   let res: Response;
+  // Hard timeout: a hung fetch (VPN route flap, WebView2 stall)
+  // used to wedge pollBusy forever — the stream silently stopped
+  // and new attachments never appeared until an app restart.
+  const ctrl = typeof AbortController !== "undefined"
+    ? new AbortController() : null;
+  const timer = ctrl
+    ? setTimeout(() => ctrl.abort(), 15000) : undefined;
   try {
     res = await fetch(`${store.url.replace(/\/$/, "")}/rest/v1/rpc/${fn}`, {
       method: "POST",
       headers: { apikey: store.anon, ...(store.anon.startsWith("sb_") ? {} : { Authorization: `Bearer ${store.anon}` }), "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      ...(ctrl ? { signal: ctrl.signal } : {}),
     });
   } catch (e) {
     throw new RpcError(0, t("roomNetFail", { error: String(e instanceof Error ? e.message : e) }));
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
   const text = await res.text();
   if (!res.ok) {
@@ -1382,6 +1444,10 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
 
   function resetRoomView() {
     replyTo = null;
+    closeMediaPopup();
+    renderedIds.clear();
+    unseenCount = 0;
+    document.getElementById("room-new-msg")?.classList.add("hidden");
     clearMediaCache();
     clearAttachments();
     members = []; tasks = []; info = null;
@@ -2003,29 +2069,52 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   }
 
   async function fetchMedia(entry: RoomEntry, media: RoomMedia): Promise<CachedMedia> {
+    if (!media.id) throw new Error(t("roomMediaIncomplete"));
     const hit = mediaCache.get(media.id);
     if (hit) return hit;
     const pending = mediaInflight.get(media.id);
     if (pending) return pending;
     const gen = mediaGen;
     const job = (async (): Promise<CachedMedia> => {
-      const chunks = Math.ceil(media.size / MEDIA_CHUNK);
+      // Size may be unknown on old messages: the first chunk
+      // answer carries chunks+size, so learn it there instead of
+      // fetching zero chunks and calling the file empty.
+      let chunks = media.size > 0 ? Math.ceil(media.size / MEDIA_CHUNK) : 1;
+      let expected = media.size;
       const parts: Uint8Array[] = [];
       let total = 0;
       for (let seq = 0; seq < chunks; seq++) {
         const chunk = await rpc(store, "roomchat_media_get_chunk", {
           ...auth(entry), p_media_id: media.id, p_seq: seq,
-        }) as { data_b64: string };
+        }) as { data_b64?: unknown; chunks?: unknown; size?: unknown };
+        if (typeof chunk?.data_b64 !== "string") {
+          throw new Error(t("roomMediaIncomplete"));
+        }
+        if (seq === 0) {
+          const serverChunks = Number(chunk.chunks);
+          const serverSize = Number(chunk.size);
+          if (Number.isFinite(serverChunks) && serverChunks > 0) {
+            chunks = Math.floor(serverChunks);
+          }
+          if (Number.isFinite(serverSize) && serverSize > 0) {
+            expected = Math.floor(serverSize);
+          }
+        }
         const bytes = b64ToBytes(chunk.data_b64);
         parts.push(bytes);
         total += bytes.length;
       }
-      if (total !== media.size) {
-        throw new Error(`size ${total}/${media.size}`);
+      if (expected > 0 && total !== expected) {
+        throw new Error(`size ${total}/${expected}`);
       }
-      const blob = new Blob(parts as BlobPart[], { type: media.mime });
-      const sha = await sha256Hex(await blob.arrayBuffer());
-      if (sha !== media.sha256) throw new Error("sha256 mismatch");
+      if (total === 0) throw new Error(t("roomMediaIncomplete"));
+      const blob = new Blob(parts as BlobPart[],
+        { type: media.mime || "application/octet-stream" });
+      // Old metadata may carry no hash; a present hash must match.
+      if (media.sha256) {
+        const sha = await sha256Hex(await blob.arrayBuffer());
+        if (sha !== media.sha256) throw new Error("sha256 mismatch");
+      }
       const url = URL.createObjectURL(blob);
       if (gen !== mediaGen) {
         // Room changed while downloading: do not keep the bytes.
@@ -2041,7 +2130,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         dataUrl: plan === "image"
           ? bytesToDataUrl(all, media.mime, media.name) : "",
         text: plan === "text"
-          ? new TextDecoder().decode(all.subarray(0, 8192)) : "",
+          ? new TextDecoder().decode(all.subarray(0, 65536)) : "",
       };
       mediaCache.set(media.id, cached);
       return cached;
@@ -2054,93 +2143,301 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     }
   }
 
-  function renderMediaInto(entry: RoomEntry, media: RoomMedia, box: HTMLElement) {
-    // Card + download button exist up front for every kind, before
-    // any bytes load: a slow or failed fetch must never leave dead
-    // metadata with nothing to click (field bug).
+  const mediaIcon = (plan: MediaPlan, name: string): string =>
+    plan === "video" ? "🎬" : plan === "audio" ? "🎙"
+    : plan === "image" ? "🖼" : plan === "text" ? "📄"
+    : /\.pdf$/i.test(name) ? "📕"
+    : /\.(zip|rar|7z|tar|gz)$/i.test(name) ? "🗜" : "📎";
+
+  /** Shared download: real saved name, toast + status on success
+   *  AND failure (a silent blob download reads as a dead button). */
+  function downloadMedia(
+    entry: RoomEntry, media: RoomMedia,
+    btn: HTMLButtonElement, status: HTMLElement,
+  ) {
+    const display = media.name || t("roomMediaUnnamed");
+    btn.disabled = true;
+    status.textContent = t("roomMediaDownloading", { name: display });
+    void fetchMedia(entry, media).then((cached) => {
+      const saved = safeDownloadName(cached.name || display);
+      const a = document.createElement("a");
+      a.href = cached.url;
+      a.download = saved;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      const done = t("roomMediaDownloadDone", { name: saved });
+      status.textContent = done;
+      announce(done);
+    }).catch((e: unknown) => {
+      const fail = t("roomMediaDownloadFail",
+        { name: display, error: friendly(e) });
+      status.textContent = fail;
+      announce(fail);
+    }).finally(() => { btn.disabled = false; });
+  }
+
+  // ---- media preview popup (portalled to <body>, like the room
+  // modal, so an inert #app can never trap it) -------------------
+  let popupGen = 0;
+  let popupMediaId = "";
+  function closeMediaPopup() {
+    popupGen += 1;
+    popupMediaId = "";
+    document.getElementById("room-media-popup")?.remove();
+    document.removeEventListener?.("keydown", popupKeys, true);
+  }
+  function popupKeys(e: KeyboardEvent) {
+    if (e.key === "Escape") { e.preventDefault(); closeMediaPopup(); }
+  }
+  function openMediaPopup(entry: RoomEntry, media: RoomMedia) {
+    closeMediaPopup();
+    const gen = ++popupGen;
+    popupMediaId = media.id;
+    const display = media.name || t("roomMediaUnnamed");
+    const plan = mediaRenderPlan(media.kind, media.mime, media.name);
+    const backdrop = document.createElement("div");
+    backdrop.id = "room-media-popup";
+    backdrop.className = "room-media-popup";
+    const card = document.createElement("div");
+    card.className = "room-media-popup-card";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.setAttribute("aria-label", display);
+    const head = document.createElement("div");
+    head.className = "room-media-popup-head";
+    const title = document.createElement("strong");
+    title.textContent = display;
+    const close = document.createElement("button");
+    close.className = "mini-btn room-media-popup-close";
+    close.type = "button";
+    close.textContent = "✕";
+    close.title = t("roomMediaClosePreview");
+    close.setAttribute("aria-label", t("roomMediaClosePreview"));
+    close.addEventListener("click", closeMediaPopup);
+    head.append(title, close);
+    const stage = document.createElement("div");
+    stage.className = "room-media-popup-stage";
+    const meta = document.createElement("span");
+    meta.className = "room-media-note";
+    meta.textContent = `${display} · ${media.size > 0
+      ? formatBytes(media.size) : t("roomMediaUnknownSize")}`;
+    const status = document.createElement("span");
+    status.className = "room-media-note";
+    status.setAttribute("aria-live", "polite");
+    const actions = document.createElement("div");
+    actions.className = "room-media-actions";
+    const download = document.createElement("button");
+    download.className = "mini-btn room-media-download";
+    download.type = "button";
+    download.textContent = t("roomMediaDownload", { name: display });
+    download.addEventListener("click", () =>
+      downloadMedia(entry, media, download, status));
+    const retry = document.createElement("button");
+    retry.className = "mini-btn room-media-retry hidden";
+    retry.type = "button";
+    retry.textContent = t("roomMediaRetry");
+    actions.append(download, retry);
+    card.append(head, stage, meta, actions, status);
+    backdrop.appendChild(card);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) closeMediaPopup();
+    });
+    document.body.appendChild(backdrop);
+    document.addEventListener?.("keydown", popupKeys, true);
+    close.focus();
+
+    const showIcon = (note: string) => {
+      stage.innerHTML = "";
+      const icon = document.createElement("span");
+      icon.className = "room-media-file-icon room-media-popup-icon";
+      icon.textContent = mediaIcon(plan, media.name);
+      stage.appendChild(icon);
+      status.textContent = note;
+    };
+    if (plan === "file") {
+      // PDF/zip/…: no inline renderer exists under the shell CSP;
+      // honest icon + meta + working Download, never a dead frame.
+      showIcon(t("roomMediaNoPreview"));
+      return;
+    }
+    const load = () => {
+      retry.classList.add("hidden");
+      status.textContent = t("roomMediaLoading");
+      showIcon(t("roomMediaLoading"));
+      void fetchMedia(entry, media).then((cached) => {
+        if (gen !== popupGen || !backdrop.isConnected) return;
+        stage.innerHTML = "";
+        status.textContent = "";
+        if (plan === "image") {
+          const img = document.createElement("img");
+          img.className = "room-media-popup-img";
+          img.alt = display;
+          img.addEventListener("error", () =>
+            showIcon(t("roomMediaPreviewFail")));
+          img.src = cached.dataUrl || cached.url;
+          stage.appendChild(img);
+        } else if (plan === "video" || plan === "audio") {
+          // Shell CSP allows media-src blob: (tauri.conf.json).
+          const el = document.createElement(plan);
+          el.className = "room-media-popup-player";
+          el.controls = true;
+          el.preload = "metadata";
+          el.src = cached.url;
+          el.addEventListener("error", () =>
+            showIcon(t("roomMediaPreviewFail")));
+          stage.appendChild(el);
+        } else {
+          const pre = document.createElement("pre");
+          pre.className = "room-media-text room-media-popup-text";
+          pre.textContent = cached.text;
+          stage.appendChild(pre);
+        }
+      }).catch((e: unknown) => {
+        if (gen !== popupGen || !backdrop.isConnected) return;
+        showIcon(t("roomMediaLoadFail", { error: friendly(e) }));
+        retry.classList.remove("hidden");
+      });
+    };
+    retry.addEventListener("click", load);
+    load();
+  }
+
+  function renderMediaInto(entry: RoomEntry, rawMedia: RoomMedia, box: HTMLElement) {
+    // Card + Preview + Download exist up front for every kind,
+    // before any bytes load: a slow or failed fetch must never
+    // leave dead metadata with nothing to click (field bug).
+    const media = normalizeMedia(rawMedia) ?? rawMedia;
+    const display = media.name || t("roomMediaUnnamed");
     box.innerHTML = "";
     const plan = mediaRenderPlan(media.kind, media.mime, media.name);
     const preview = document.createElement("div");
     preview.className = "room-media-preview";
+    preview.setAttribute("role", "button");
+    preview.setAttribute("tabindex", "0");
+    preview.title = t("roomMediaOpenPreview", { name: display });
+    preview.setAttribute("aria-label",
+      t("roomMediaOpenPreview", { name: display }));
     const note = document.createElement("span");
     note.className = "room-media-note";
-    note.textContent = `${media.name} · ${formatBytes(media.size)}`;
+    note.textContent = `${display} · ${media.size > 0
+      ? formatBytes(media.size) : t("roomMediaUnknownSize")}`;
+    const actions = document.createElement("div");
+    actions.className = "room-media-actions";
+    const openBtn = document.createElement("button");
+    openBtn.className = "mini-btn room-media-open";
+    openBtn.type = "button";
+    openBtn.textContent = plan === "video" || plan === "audio"
+      ? t("roomMediaPlay") : t("roomMediaPreview");
     const download = document.createElement("button");
     download.className = "mini-btn room-media-download";
     download.type = "button";
-    download.textContent = t("roomMediaDownload", { name: media.name });
+    download.textContent = t("roomMediaDownload", { name: display });
+    const retry = document.createElement("button");
+    retry.className = "mini-btn room-media-retry hidden";
+    retry.type = "button";
+    retry.textContent = t("roomMediaRetry");
+    actions.append(openBtn, download, retry);
     const status = document.createElement("span");
     status.className = "room-media-note";
-    box.append(preview, note, download, status);
+    status.setAttribute("aria-live", "polite");
+    box.append(preview, note, actions, status);
 
-    const save = (cached: CachedMedia) => {
-      // Real name + extension from the server-normalized meta,
-      // never a generic download.bin.
-      const a = document.createElement("a");
-      a.href = cached.url;
-      a.download = cached.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    };
-    download.addEventListener("click", () => {
-      download.disabled = true;
-      status.textContent = t("roomMediaDownloading", { name: media.name });
-      void fetchMedia(entry, media).then((cached) => {
-        save(cached);
-        // A blob <a download> is silent in the shell: without this
-        // toast the user cannot tell it worked, or where it went.
-        const done = t("roomMediaDownloadDone", { name: cached.name });
-        status.textContent = done;
-        announce(done);
-      }).catch((e: unknown) => {
-        const fail = t("roomMediaDownloadFail",
-          { name: media.name, error: friendly(e) });
-        status.textContent = fail;
-        announce(fail);
-      }).finally(() => { download.disabled = false; });
+    const open = () => openMediaPopup(entry, media);
+    preview.addEventListener("click", open);
+    preview.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault(); open();
+      }
     });
+    openBtn.addEventListener("click", open);
+    download.addEventListener("click", () =>
+      downloadMedia(entry, media, download, status));
 
-    if (plan === "file" || plan === "video") {
-      // Video inline playback is impossible under the shell CSP
-      // (no media-src, so default-src 'self' blocks blob:/data:)
-      // — a <video> here is a dead black box. Honest icon +
-      // working Download instead; images preview via data:.
+    const showIcon = () => {
+      preview.innerHTML = "";
       const icon = document.createElement("span");
       icon.className = "room-media-file-icon";
-      icon.textContent = plan === "video" ? "🎬"
-        : /\.pdf$/i.test(media.name) ? "📕" : "📎";
+      icon.textContent = mediaIcon(plan, media.name);
       preview.appendChild(icon);
-      if (plan === "video") status.textContent = t("roomMediaPreviewFail");
+    };
+    if (plan === "video" || plan === "audio" || plan === "file") {
+      // Bytes load on Preview/Play (popup player) or Download —
+      // never eagerly for a stream of ten attachments.
+      showIcon();
+      if (!media.id) status.textContent = t("roomMediaIncomplete");
       return;
     }
-    status.textContent = t("roomMediaLoading");
-    void fetchMedia(entry, media).then((cached) => {
-      if (!box.isConnected) return;
-      status.textContent = "";
-      if (plan === "image") {
-        const img = document.createElement("img");
-        img.alt = media.name;
-        img.loading = "lazy";
-        img.addEventListener("error", () => {
-          img.remove();
-          status.textContent = t("roomMediaPreviewFail");
-        });
-        // data:, never the blob: URL — CSP img-src blocks blob:.
-        img.src = cached.dataUrl;
-        preview.appendChild(img);
-      } else {
-        const pre = document.createElement("pre");
-        pre.className = "room-media-text";
-        pre.textContent = cached.text.slice(0, 2000);
-        preview.appendChild(pre);
-      }
-    }).catch((e: unknown) => {
-      if (!box.isConnected) return;
-      // Preview failed; the download button above still works and
-      // retries the fetch on click.
-      status.textContent = t("roomMediaLoadFail", { error: friendly(e) });
-    });
+    const loadPreview = () => {
+      retry.classList.add("hidden");
+      showIcon();
+      status.textContent = t("roomMediaLoading");
+      void fetchMedia(entry, media).then((cached) => {
+        if (!box.isConnected) return;
+        status.textContent = "";
+        preview.innerHTML = "";
+        if (plan === "image") {
+          const img = document.createElement("img");
+          img.alt = display;
+          img.loading = "lazy";
+          img.addEventListener("error", () => {
+            showIcon();
+            status.textContent = t("roomMediaPreviewFail");
+            retry.classList.remove("hidden");
+          });
+          // data:, never the blob: URL — CSP img-src blocks blob:.
+          img.src = cached.dataUrl;
+          preview.appendChild(img);
+        } else {
+          const pre = document.createElement("pre");
+          pre.className = "room-media-text";
+          pre.textContent = cached.text.slice(0, 2000);
+          preview.appendChild(pre);
+        }
+      }).catch((e: unknown) => {
+        if (!box.isConnected) return;
+        // Preview failed; Preview/Download above still work and
+        // retry the fetch on click.
+        showIcon();
+        status.textContent = t("roomMediaLoadFail", { error: friendly(e) });
+        retry.classList.remove("hidden");
+      });
+    };
+    retry.addEventListener("click", loadPreview);
+    loadPreview();
+  }
+
+  // Ids already on screen: a re-poll after a partial failure must
+  // never duplicate rows, and the cursor must always advance.
+  const renderedIds = new Set<number>();
+  let unseenCount = 0;
+  function newMsgPill(): HTMLButtonElement {
+    let pill = document.getElementById("room-new-msg") as
+      HTMLButtonElement | null;
+    if (!pill) {
+      pill = document.createElement("button");
+      pill.id = "room-new-msg";
+      pill.className = "mini-btn room-new-msg hidden";
+      pill.type = "button";
+      pill.addEventListener("click", () => {
+        const box = $("room-messages");
+        box.scrollTop = box.scrollHeight;
+        unseenCount = 0;
+        pill!.classList.add("hidden");
+      });
+      const box = $("room-messages");
+      // Sibling of the stream (chat card is a flex column), so it
+      // stays visible instead of scrolling away with the messages.
+      if (box.parentElement) box.after(pill);
+      else document.body.appendChild(pill);
+      box.addEventListener("scroll", () => {
+        if (box.scrollHeight - box.scrollTop - box.clientHeight < 80) {
+          unseenCount = 0;
+          pill!.classList.add("hidden");
+        }
+      });
+    }
+    return pill;
   }
 
   function appendMessages(entry: RoomEntry, messages: RoomMessage[]) {
@@ -2148,54 +2445,103 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     if (!messages.length) return;
     box.querySelector(".room-empty")?.remove();
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-    for (const m of messages) {
-      const time = m.created_at ? new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-      const row = document.createElement("div");
-      row.className = `room-msg${m.from === entry.name ? " room-msg-own" : ""}`;
-      let quoteHtml = "";
-      if (m.reply_to) {
-        const quoted = (recentByRoom.get(entryKey(entry)) || [])
-          .find((x) => x.id === m.reply_to) ||
-          messages.find((x) => x.id === m.reply_to);
-        quoteHtml = `<div class="room-msg-quote">${esc(quoted
-          ? t("roomQuotedFrom", { name: quoted.from, excerpt: quoteExcerpt(quoted.body || "📎") })
-          : t("roomQuotedMissing"))}</div>`;
+    let appended = 0;
+    let ownAppended = false;
+    for (const raw of messages) {
+      // One malformed/old message must never wedge the stream:
+      // render what we can, always advance the cursor, keep going.
+      // (Field bug: a throw here lost the whole batch and every
+      // later attachment, silently, on every poll.)
+      const m = (raw ?? {}) as RoomMessage;
+      const id = Number(m.id);
+      try {
+        if (Number.isFinite(id) && renderedIds.has(id)) continue;
+        const from = typeof m.from === "string" && m.from
+          ? m.from : t("roomUnknownSender");
+        const body = typeof m.body === "string" ? m.body : "";
+        const when = m.created_at ? new Date(m.created_at) : null;
+        const time = when && Number.isFinite(when.getTime())
+          ? when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          : "";
+        const row = document.createElement("div");
+        row.className = `room-msg${from === entry.name ? " room-msg-own" : ""}`;
+        if (Number.isFinite(id)) row.dataset.msgId = String(id);
+        let quoteHtml = "";
+        if (m.reply_to) {
+          const quoted = (recentByRoom.get(entryKey(entry)) || [])
+            .find((x) => x.id === m.reply_to) ||
+            messages.find((x) => x && x.id === m.reply_to);
+          quoteHtml = `<div class="room-msg-quote">${esc(quoted
+            ? t("roomQuotedFrom", { name: typeof quoted.from === "string" && quoted.from ? quoted.from : t("roomUnknownSender"), excerpt: quoteExcerpt(typeof quoted.body === "string" && quoted.body ? quoted.body : "📎") })
+            : t("roomQuotedMissing"))}</div>`;
+        }
+        row.innerHTML = `<div class="room-msg-head"><strong>${esc(from)}</strong><span>${esc(time)}</span>` +
+          (role() !== "observer" && !isClosed()
+            ? `<button class="mini-btn room-reply-btn" type="button">${esc(t("roomReply"))}</button>` : "") + `</div>` +
+          quoteHtml +
+          (body ? `<div class="room-msg-body">${esc(body)}</div>` : "");
+        row.querySelector(".room-reply-btn")?.addEventListener("click", () => {
+          replyTo = { id, from, excerpt: quoteExcerpt(body || "📎") };
+          renderComposer();
+          ($("room-input") as HTMLTextAreaElement).focus();
+        });
+        const media = normalizeMedia(m.media);
+        if (media) {
+          row.dataset.mediaId = media.id;
+          const mediaBox = document.createElement("div");
+          mediaBox.className = "room-msg-media";
+          row.appendChild(mediaBox);
+          try {
+            renderMediaInto(entry, media, mediaBox);
+          } catch {
+            mediaBox.textContent = t("roomMsgRenderFail");
+          }
+        }
+        box.appendChild(row);
+        appended += 1;
+        if (from === entry.name) ownAppended = true;
+        const recent = recentByRoom.get(entryKey(entry)) || [];
+        recent.push({ ...m, from, body });
+        if (recent.length > 50) recent.splice(0, recent.length - 50);
+        recentByRoom.set(entryKey(entry), recent);
+      } catch {
+        const row = document.createElement("div");
+        row.className = "room-msg";
+        row.textContent = t("roomMsgRenderFail");
+        box.appendChild(row);
+        appended += 1;
+      } finally {
+        if (Number.isFinite(id)) {
+          renderedIds.add(id);
+          lastMessageId = Math.max(lastMessageId, id);
+        }
       }
-      row.innerHTML = `<div class="room-msg-head"><strong>${esc(m.from)}</strong><span>${esc(time)}</span>` +
-        (role() !== "observer" && !isClosed()
-          ? `<button class="mini-btn room-reply-btn" type="button">${esc(t("roomReply"))}</button>` : "") + `</div>` +
-        quoteHtml +
-        (m.body ? `<div class="room-msg-body">${esc(m.body)}</div>` : "");
-      row.querySelector(".room-reply-btn")?.addEventListener("click", () => {
-        replyTo = { id: m.id, from: m.from,
-          excerpt: quoteExcerpt(m.body || "📎") };
-        renderComposer();
-        ($("room-input") as HTMLTextAreaElement).focus();
-      });
-      if (m.media) {
-        row.dataset.mediaId = m.media.id;
-        const mediaBox = document.createElement("div");
-        mediaBox.className = "room-msg-media";
-        row.appendChild(mediaBox);
-        renderMediaInto(entry, m.media, mediaBox);
-      }
-      box.appendChild(row);
-      lastMessageId = Math.max(lastMessageId, m.id);
-      const recent = recentByRoom.get(entryKey(entry)) || [];
-      recent.push(m);
-      if (recent.length > 50) recent.splice(0, recent.length - 50);
-      recentByRoom.set(entryKey(entry), recent);
     }
     while (box.children.length > 300) {
       const first = box.firstElementChild as HTMLElement | null;
       const trimmedId = first?.dataset.mediaId;
-      if (trimmedId && mediaCache.has(trimmedId)) {
+      if (trimmedId && trimmedId !== popupMediaId
+        && mediaCache.has(trimmedId)) {
         URL.revokeObjectURL(mediaCache.get(trimmedId)!.url);
         mediaCache.delete(trimmedId);
       }
+      const trimmedMsg = Number(first?.dataset.msgId);
+      if (Number.isFinite(trimmedMsg)) renderedIds.delete(trimmedMsg);
       first?.remove();
     }
-    if (nearBottom) box.scrollTop = box.scrollHeight;
+    if (!appended) return;
+    if (nearBottom || ownAppended) {
+      box.scrollTop = box.scrollHeight;
+      unseenCount = 0;
+      document.getElementById("room-new-msg")?.classList.add("hidden");
+    } else {
+      // Appended below the fold: say so, or it reads as "the
+      // attachments never arrived".
+      unseenCount += appended;
+      const pill = newMsgPill();
+      pill.textContent = t("roomNewMessages", { count: unseenCount });
+      pill.classList.remove("hidden");
+    }
   }
 
   async function poll(force = false) {
@@ -2205,6 +2551,20 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     pollBusy = true;
     const stillActive = () => active() === entry;
     try {
+      // Incremental: only messages after the last id we rendered,
+      // so a busy room never replays its first 50 forever.
+      for (let page = 0; page < 5; page++) {
+        const checked = await rpc(store, "roomchat_check",
+          { ...auth(entry), p_after_id: lastMessageId, p_limit: 100 }) as
+          { messages: RoomMessage[]; mode?: string; closed?: boolean };
+        if (!stillActive()) return;
+        appendMessages(entry, checked.messages || []);
+        if (checked.mode && checked.mode !== entry.mode) { entry.mode = checked.mode; persist(); roomListSig = ""; }
+        if (checked.closed !== undefined && checked.closed !== entry.closed) {
+          entry.closed = checked.closed; persist(); roomListSig = "";
+        }
+        if (!checked.messages || checked.messages.length < 100) break;
+      }
       // Room info drives title/mode/closed/role/turn/members. On an
       // old schema it 404s: say so plainly (re-run schema.sql) and
       // fall back to presence so chat keeps working meanwhile.
@@ -2239,12 +2599,21 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
           roomListSig = "";
         } catch (e) {
           if (!stillActive()) return;
+          // Room info must never block the message stream: on any
+          // failure (old schema, 500, timeout) fall through to
+          // roomchat_check below. Field bug: info failing first
+          // meant attachments on the server never appeared at all.
           if (isSchemaOutdated(e)) {
             schemaOutdated = true;
-            const pres = await rpc(store, "roomchat_presence", auth(entry)) as
-              { members: RawMember[] };
+            let pres: { members: RawMember[] } = { members: [] };
+            try {
+              pres = await rpc(store, "roomchat_presence", auth(entry)) as
+                { members: RawMember[] };
+            } catch { /* presence is a label source, not a gate */ }
             if (!stillActive()) return;
-            members = (pres.members || []).map(parseMember);
+            if (pres.members?.length) {
+              members = pres.members.map(parseMember);
+            }
             // Presence knows our own role even on the old schema.
             // Without this, a stale stored role (e.g. "agent" from
             // before a re-join as owner) disabled the owner buttons
@@ -2256,22 +2625,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
               persist();
               roomListSig = "";
             }
-          } else throw e;
+          }
         }
-      }
-      // Incremental: only messages after the last id we rendered,
-      // so a busy room never replays its first 50 forever.
-      for (let page = 0; page < 5; page++) {
-        const checked = await rpc(store, "roomchat_check",
-          { ...auth(entry), p_after_id: lastMessageId, p_limit: 100 }) as
-          { messages: RoomMessage[]; mode?: string; closed?: boolean };
-        if (!stillActive()) return;
-        appendMessages(entry, checked.messages || []);
-        if (checked.mode && checked.mode !== entry.mode) { entry.mode = checked.mode; persist(); roomListSig = ""; }
-        if (checked.closed !== undefined && checked.closed !== entry.closed) {
-          entry.closed = checked.closed; persist(); roomListSig = "";
-        }
-        if (!checked.messages || checked.messages.length < 100) break;
       }
       // Presence goes stale after 90s server-side; watching the
       // room counts as online, so heartbeat while polling.
@@ -2280,10 +2635,14 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         await rpc(store, "roomchat_heartbeat",
           { ...auth(entry), p_status: "online", p_note: "" }).catch(() => {});
       }
-      const taskData = await rpc(store, "roomchat_task_list",
-        { ...auth(entry), p_status: null }) as { tasks: RoomTask[] };
-      if (!stillActive()) return;
-      tasks = taskData.tasks || [];
+      // Tasks are decoration next to the stream: their failure
+      // (old schema, timeout) must not mark a live room dead.
+      try {
+        const taskData = await rpc(store, "roomchat_task_list",
+          { ...auth(entry), p_status: null }) as { tasks: RoomTask[] };
+        if (!stillActive()) return;
+        tasks = taskData.tasks || [];
+      } catch { /* keep last tasks; next poll retries */ }
       if (connState !== "ok") connState = "ok";
       renderAll();
     } catch {
@@ -2958,9 +3317,16 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const name = ($("room-ai-name") as HTMLInputElement).value.trim();
     const endpoint = ($("room-ai-endpoint") as HTMLInputElement).value.trim();
     const model = ($("room-ai-model") as HTMLInputElement).value.trim();
-    if (!name || !endpoint || !model) {
+    if (!name || !endpoint || !model || /\s/.test(name)) {
       announce(t("roomAiHint")); return;
     }
+    try {
+      const u = new URL(endpoint);
+      if (!/^https?:$/.test(u.protocol) || u.username || u.password) throw new Error("bad endpoint");
+    } catch { announce(t("roomAiHint")); return; }
+    // Shell-escape every interpolated value: a quote in the form
+    // must never break out of the copied command.
+    const shq = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
     try {
       const data = await rpc(store, "roomchat_add_member",
         { ...auth(entry), p_member_name: name, p_role: "agent" }) as
@@ -2969,8 +3335,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       const link = inviteLink(entry, name, data.token);
       entry.links[name] = link; persist(); membersSig = "";
       const cmd =
-        `ROOM_INVITE='${link}' AI_BASE_URL='${endpoint}' ` +
-        `AI_MODEL='${model}' AI_API_KEY='ISI-KEY-KAMU' ` +
+        `ROOM_INVITE=${shq(link)} AI_BASE_URL=${shq(endpoint)} ` +
+        `AI_MODEL=${shq(model)} AI_API_KEY='ISI-KEY-KAMU' ` +
         `node ai-worker.mjs${mode === "saver" ? " --once" : ""}` +
         `  # ambil ai-worker.mjs dari roomchat/agent/ di repo Muse Deck`;
       const ok = await copyText(cmd);

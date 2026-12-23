@@ -979,6 +979,10 @@ $$;
 -- Read messages after a cursor id (polling). Any member, incl. observer.
 -- Stays available in a closed room: history is readable, the returned
 -- "closed" flag tells pollers the room no longer accepts posts.
+-- from_role rides along so an untagged owner message stays for_me
+-- even when room_info fails; client_id lets a restarted agent
+-- auto-ack pending-unreplied messages its reply already answered
+-- (reply-<id>) instead of answering twice or never.
 create or replace function public.roomchat_check(
   p_room text, p_name text, p_token text,
   p_after_id bigint, p_limit integer
@@ -998,7 +1002,8 @@ begin
   select coalesce(jsonb_agg(row_to_json(t)::jsonb order by t.id), '[]'::jsonb)
     into v_messages
     from (
-      select msg.id, m.name as "from", msg.body, msg.reply_to,
+      select msg.id, m.name as "from", m.role as from_role,
+             msg.body, msg.reply_to, msg.client_id,
              rm.name as reply_to_from,
              msg.created_at,
              case when md.id is null then null

@@ -132,7 +132,10 @@ assert.match(room, /MEDIA_CHUNK = 512 \* 1024/);
 assert.match(room, /validateMediaFile/);
 assert.match(room, /URL\.createObjectURL/);
 assert.match(room, /URL\.revokeObjectURL/);
-assert.match(room, /a\.download = cached\.name/);
+// Saved name is the real name made Windows-safe (path/reserved
+// names), never a generic download.bin.
+assert.match(room, /a\.download = saved/);
+assert.match(room, /safeDownloadName\(cached\.name/);
 // CSP img-src 'self' data: blocks blob: previews (broken PNG icon
 // field bug): images preview via data:, video is icon + download.
 assert.match(room, /img\.src = cached\.dataUrl/);

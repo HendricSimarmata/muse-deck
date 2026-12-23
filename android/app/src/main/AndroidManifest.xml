@@ -49,6 +49,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Room invite links (musedeck://room?...) open the
+                 app with the join form prefilled; joining still
+                 needs the user's own tap, never auto-join. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="musedeck" android:host="room" />
+            </intent-filter>
         </activity>
 
         <provider
