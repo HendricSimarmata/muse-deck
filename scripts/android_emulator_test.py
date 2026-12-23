@@ -207,7 +207,7 @@ def settings_open(xml=None):
     xml = xml or dump_ui()
     # Halaman bisa sedang ter-scroll: baris mana pun cukup bukti.
     return any(find(xml, text=row) is not None for row in (
-        "Jalur internet / VPN", "Internet route / VPN",
+        "Jalur internet / VPN (tab Privasi)", "Internet route / VPN (Privacy tab)",
         "Ulangi tour", "Replay tour", "Notifikasi", "Notifications",
     ))
 
@@ -832,7 +832,7 @@ def main():
 
     # Layar Setelan: semua pengaturan lama, teks utuh.
     open_settings()
-    for row in ("Jalur internet / VPN", "Privasi",
+    for row in ("Jalur internet / VPN (tab Privasi)", "Privasi",
                 "Tes kebocoran", "Bahasa", "Pembaruan",
                 "Diagnostik", "Unduhan", "Notifikasi",
                 "Ulangi tour"):
@@ -1250,7 +1250,7 @@ def main():
         print(f"[ok] baris Privasi utuh 360dp {row}", flush=True)
     screenshot("privacy-360dp-font-besar")
     open_settings()
-    for row in ("Jalur internet / VPN", "Privasi",
+    for row in ("Jalur internet / VPN (tab Privasi)", "Privasi",
                 "Tes kebocoran", "Bahasa", "Pembaruan",
                 "Diagnostik", "Unduhan", "Notifikasi",
                 "Ulangi tour"):
