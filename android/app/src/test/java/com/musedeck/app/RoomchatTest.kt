@@ -690,4 +690,137 @@ class RoomchatTest {
         assertNull(parseRoomExport("{\"kind\":\"lain\",\"messages\":[]}"))
         assertNull(parseRoomExport("# Catatan\n\nhalo dunia"))
     }
+
+    @Test
+    fun `both setup mode replaces stale fast saver, old invite intact`() {
+        val plain = buildInviteLink(
+            "tim-a-x", "Sari", "rc_tok",
+            "https://abcd.supabase.co", "sb_publishable_x", "Tim A"
+        )
+        // Plain invite carries no mode (old invites keep working).
+        assertFalse(plain.contains("mode="))
+        val both = inviteLinkWithMode(plain, "both")
+        assertTrue(both.endsWith("&mode=both"))
+        assertEquals("tim-a-x", parseInviteLink(both)?.room)
+        // A stale mode is replaced, never duplicated or kept.
+        val stale = inviteLinkWithMode(
+            plain + "&mode=saver", "both"
+        )
+        assertTrue(stale.endsWith("&mode=both"))
+        assertFalse(stale.contains("saver"))
+        val staleFirst = inviteLinkWithMode(
+            "musedeck://room?mode=fast&room=tim-a-x&token=rc_tok",
+            "both"
+        )
+        assertFalse(staleFirst.contains("fast"))
+        assertEquals("tim-a-x", parseInviteLink(staleFirst)?.room)
+        // Old fast/saver invites still parse (mode ignored).
+        assertEquals(
+            "tim-a-x",
+            parseInviteLink(plain + "&mode=fast")?.room
+        )
+    }
+
+    @Test
+    fun `import dedupe occurrence preview cap and truncation`() {
+        val msg = RoomExportMessage(
+            id = 0L, from = "Sari", body = "halo",
+            createdAt = "2026-12-23T00:00:00Z", replyTo = 0L,
+            mediaName = ""
+        )
+        // Same message + occurrence dedupes; identical legit
+        // duplicates (occurrence 1) stay distinct.
+        assertEquals(
+            importClientId("tim-a-x", msg, 0),
+            importClientId("tim-a-x", msg)
+        )
+        assertFalse(
+            importClientId("tim-a-x", msg, 0) ==
+                importClientId("tim-a-x", msg, 1)
+        )
+        val preview = roomImportPreview(
+            listOf(
+                msg,
+                msg.copy(body = "", mediaName = "foto.png"),
+                msg.copy(from = "Budi", body = "siap"),
+                msg.copy(body = "keempat")
+            ),
+            indonesian = true
+        )
+        assertTrue(preview.startsWith("Pratinjau:"))
+        assertTrue(preview.contains("Sari: halo"))
+        assertTrue(preview.contains("foto.png"))
+        assertTrue(preview.contains("1 pesan lain"))
+        assertTrue(
+            roomImportPreview(listOf(msg), false)
+                .startsWith("Preview:")
+        )
+
+        // Markdown v2 parity with desktop: quote line, id,
+        // reply_to and media meta round-trip; the quote/media
+        // labels do not leak into the imported body.
+        val md = buildRoomExportMarkdown(
+            "Tim", "2026-12-23T00:00:00Z",
+            listOf(
+                JSONObject(
+                    "{\"id\":1,\"from\":\"Sari\"," +
+                        "\"body\":\"pertanyaan awal\"," +
+                        "\"created_at\":\"2026-12-23T00:00:00Z\"}"
+                ),
+                JSONObject(
+                    "{\"id\":2,\"from\":\"Budi\",\"body\":\"jawaban\"," +
+                        "\"created_at\":\"2026-12-23T00:01:00Z\"," +
+                        "\"reply_to\":1,\"media\":{\"name\":\"foto.png\"," +
+                        "\"kind\":\"image\",\"mime\":\"image/png\"," +
+                        "\"size\":2048}}"
+                )
+            )
+        )
+        assertTrue(md.contains("> ↩ Sari: pertanyaan awal"))
+        val roundTrip = parseRoomExport(md)
+        assertEquals(2, roundTrip?.messages?.size)
+        val second = roundTrip!!.messages[1]
+        assertEquals(2L, second.id)
+        assertEquals(1L, second.replyTo)
+        assertEquals("jawaban", second.body)
+        assertEquals("foto.png", second.mediaName)
+        assertEquals("image/png", second.mediaMime)
+        assertEquals(2048L, second.mediaSize)
+        val imported = importMessageBody(second, indonesian = true)
+        assertTrue(imported.contains("balasan untuk pesan #1"))
+        assertTrue(imported.contains("foto.png (image/png"))
+
+        // Over-cap file: stored list capped, total counted.
+        val sb = StringBuilder(
+            "{\"app\":\"muse-deck\",\"kind\":\"roomchat-export\"," +
+                "\"version\":1,\"room\":\"Tim\",\"messages\":["
+        )
+        for (i in 0..ROOM_EXPORT_MAX_MESSAGES) {
+            if (i > 0) sb.append(',')
+            sb.append(
+                "{\"id\":$i,\"from\":\"Sari\",\"body\":\"m$i\"}"
+            )
+        }
+        sb.append("]}")
+        val capped = parseRoomExport(sb.toString())
+        assertEquals(
+            ROOM_EXPORT_MAX_MESSAGES, capped?.messages?.size
+        )
+        assertEquals(
+            ROOM_EXPORT_MAX_MESSAGES + 1, capped?.totalMessages
+        )
+        assertTrue(capped?.truncated == true)
+
+        // Over-long body is flagged, not silently cut.
+        val long = "{\"app\":\"muse-deck\"," +
+            "\"kind\":\"roomchat-export\",\"version\":1," +
+            "\"room\":\"Tim\",\"messages\":[{\"id\":1," +
+            "\"from\":\"Sari\",\"body\":\"" +
+            "x".repeat(9000) + "\"}]}"
+        val parsedLong = parseRoomExport(long)
+        assertEquals(8000, parsedLong?.messages?.get(0)?.body?.length)
+        assertTrue(
+            parsedLong?.messages?.get(0)?.bodyTruncated == true
+        )
+    }
 }

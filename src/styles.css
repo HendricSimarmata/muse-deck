@@ -1149,8 +1149,12 @@ html[data-theme="dark"] .room-warn { background: rgba(255,159,10,.18); }
 /* Attachment card + preview popup: every kind is a visible,
    clickable card; the popup is portalled to <body> and uses the
    scrollable flex backdrop + margin:auto dialog pattern. */
-.room-media-preview { cursor: pointer; border-radius: 10px; min-width: 44px; min-height: 44px; display: flex; align-items: center; }
+.room-media-preview { cursor: pointer; border-radius: 10px; min-width: 44px; min-height: 44px; display: flex; align-items: center; padding: 4px; transition: background .12s ease, outline-color .12s ease; }
+.room-media-preview:hover { background: var(--fill); outline: 1px solid var(--border, rgba(127,127,127,.35)); }
+.room-media-preview:active { background: var(--fill); }
 .room-media-preview:focus-visible { outline: 2px solid var(--accent, #0071e3); outline-offset: 2px; }
+.room-media-download { font-weight: 650; min-height: 36px; }
+.room-media-download:disabled { opacity: .55; cursor: wait; }
 .room-media-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .room-media-actions .hidden { display: none; }
 .room-new-msg { align-self: center; flex: none; margin: 4px auto; min-height: 32px; font-weight: 650; }

@@ -634,6 +634,169 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    // Room attachment download (SAF CreateDocument): tapping
+    // Unduh/Simpan on a live attachment card opens the system
+    // location picker (desktop save-dialog parity) instead of
+    // silently writing to the download folder. The bytes are
+    // already fetched+verified into the preview cache before
+    // the picker opens, so cancelling saves nothing anywhere
+    // user-visible and a failed fetch never leaves an empty
+    // chosen file behind. Mime is */* because one launcher
+    // serves every attachment kind; the suggested name (with
+    // its real extension) is passed at launch.
+    private var pendingAttachmentName: String = ""
+    private var pendingAttachmentPath: String = ""
+    private var pendingAttachmentMime: String = ""
+    private val roomAttachmentSaveLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("*/*")
+        ) { uri -> onAttachmentSaveResult(uri) }
+
+    private fun persistPendingAttachmentSave() {
+        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
+            .putString("pending_attach_name", pendingAttachmentName)
+            .putString("pending_attach_path", pendingAttachmentPath)
+            .putString("pending_attach_mime", pendingAttachmentMime)
+            .commit()
+    }
+
+    private fun clearPendingAttachmentSave() {
+        pendingAttachmentName = ""
+        pendingAttachmentPath = ""
+        pendingAttachmentMime = ""
+        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
+            .remove("pending_attach_name")
+            .remove("pending_attach_path")
+            .remove("pending_attach_mime")
+            .commit()
+    }
+
+    /** Pending attachment save, memory first, prefs after death. */
+    private fun takePendingAttachmentSave():
+        Triple<String, String, String>? {
+        if (pendingAttachmentPath.isNotEmpty()) {
+            val pending = Triple(
+                pendingAttachmentName,
+                pendingAttachmentPath,
+                pendingAttachmentMime
+            )
+            clearPendingAttachmentSave()
+            return pending
+        }
+        val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
+        val path = prefs.getString("pending_attach_path", null)
+            ?: return null
+        val pending = Triple(
+            prefs.getString("pending_attach_name", "").orEmpty(),
+            path,
+            prefs.getString("pending_attach_mime", "").orEmpty()
+        )
+        clearPendingAttachmentSave()
+        return pending
+    }
+
+    private fun onAttachmentSaveResult(uri: Uri?) {
+        val pending = takePendingAttachmentSave()
+        val name = pending?.first.orEmpty()
+            .ifEmpty { s("lampiran", "the attachment") }
+        if (uri == null) {
+            // Honest cancel: nothing was written to any folder.
+            toast(
+                s(
+                    "Unduh dibatalkan — $name tidak disimpan.",
+                    "Download cancelled — $name was not saved."
+                )
+            )
+            return
+        }
+        val cacheFile = pending?.second?.let { File(it) }
+        val mime = pending?.third.orEmpty()
+            .ifEmpty { "application/octet-stream" }
+        val actualName = safDisplayName(uri)
+            ?.takeIf { it.isNotBlank() } ?: name
+        val location = s(
+            "folder yang kamu pilih",
+            "the folder you chose"
+        )
+        io.execute {
+            var failure: String? = null
+            try {
+                if (cacheFile == null || !cacheFile.exists() ||
+                    cacheFile.length() <= 0
+                ) {
+                    throw IllegalStateException(
+                        s(
+                            "isi lampiran sudah tidak ada di cache",
+                            "the attachment bytes are gone from cache"
+                        )
+                    )
+                }
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    cacheFile.inputStream().use { input ->
+                        input.copyTo(out)
+                    }
+                } ?: throw IllegalStateException(
+                    "openOutputStream null"
+                )
+            } catch (e: Exception) {
+                failure = e.message
+                // Never leave the empty/partial document the
+                // picker created at the chosen location.
+                try {
+                    DocumentsContract.deleteDocument(
+                        contentResolver, uri
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            val failText = failure
+            runOnUiThread {
+                if (failText == null) {
+                    try {
+                        contentResolver
+                            .takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                    } catch (_: Exception) {
+                        // Grant may be session-only; the file
+                        // itself is saved either way.
+                    }
+                    if (::store.isInitialized) {
+                        store.recordRecentDownload(
+                            actualName, location,
+                            uri.toString(), mime
+                        )
+                        EventNotifications.notifyDownloadDone(
+                            this, store, actualName, location,
+                            uri.toString(), mime
+                        )
+                    }
+                    refreshFiles()
+                    toast(
+                        downloadOutcomeMessage(
+                            true, actualName, location, null,
+                            uiLang == UiLanguage.INDONESIAN
+                        )
+                    )
+                } else {
+                    if (::store.isInitialized) {
+                        EventNotifications.notifyDownloadFailed(
+                            this, store, actualName, location,
+                            failText
+                        )
+                    }
+                    toast(
+                        downloadOutcomeMessage(
+                            false, actualName, location, failText,
+                            uiLang == UiLanguage.INDONESIAN
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     private fun toastRoomPickLost() {
         toast(
             s(
@@ -651,8 +814,22 @@ class MainActivity : AppCompatActivity() {
     private fun onRoomFileSaveResult(uri: Uri?) {
         val page = activeRoomPage
         if (uri == null) {
+            // Honest cancel (export/invite alike): name the
+            // file that was NOT saved instead of silent nothing.
+            val persistedName = getSharedPreferences(
+                "roomchat", MODE_PRIVATE
+            ).getString("pending_save_name", "").orEmpty()
             clearPendingRoomFileSave()
-            page?.clearPendingFileSave()
+            val pageName = page?.clearPendingFileSave().orEmpty()
+            val name = pageName.ifEmpty { persistedName }
+                .ifEmpty { s("file itu", "that file") }
+            toast(
+                s(
+                    "Simpan dibatalkan — $name tidak disimpan.",
+                    "Save cancelled — $name was not saved."
+                )
+            )
+            page?.announceSaveCancelled(name)
             return
         }
         if (page != null) {
@@ -3239,10 +3416,22 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        /** SAF save cancelled: drop the pending content. */
-        fun clearPendingFileSave() {
+        /** SAF save cancelled: drop content, return file name. */
+        fun clearPendingFileSave(): String {
+            val name = pendingFileSaveName
             pendingFileSaveContent = ""
             pendingFileSaveName = ""
+            return name
+        }
+
+        /** SAF picker cancelled: say so where the user tapped. */
+        fun announceSaveCancelled(name: String) {
+            setStatus(
+                s(
+                    "Simpan dibatalkan — $name tidak disimpan.",
+                    "Save cancelled — $name was not saved."
+                )
+            )
         }
 
         /** SAF save result: write the pending content. */
@@ -5183,11 +5372,21 @@ class MainActivity : AppCompatActivity() {
                 wrapLabel(
                     s(
                         "● siap balas · ◔ cek berkala · ○ offline. " +
-                            "Centang akun di desktop, salin teks setup, " +
-                            "tempel sekali ke akun itu.",
+                            "Setup agen sekarang keduanya aktif " +
+                            "sekaligus (standby balas hitungan " +
+                            "detik + cek cadangan tiap 1 menit) — " +
+                            "tidak perlu pilih Cepat/Hemat. " +
+                            "Salin teks setup anggota " +
+                            "di Pilihan lanjutan, tempel sekali ke " +
+                            "akun itu.",
                         "● ready · ◔ checks periodically · ○ offline. " +
-                            "Tick accounts on desktop, copy the setup " +
-                            "text, paste it into that account once."
+                            "Agent setup is now both active at " +
+                            "once (standby replies in seconds + a " +
+                            "backup check every minute) — " +
+                            "no need to pick Fast/Saver. Copy a " +
+                            "member's setup text under Advanced " +
+                            "options and paste it into that " +
+                            "account once."
                     )
                 )
             )
@@ -7229,26 +7428,55 @@ class MainActivity : AppCompatActivity() {
         }
 
         /**
-         * Real save to the download folder (not the preview
-         * cache): started toast, then the saved toast +
-         * notification carry the ACTUAL final file name.
+         * Download = pick where it goes (SAF CreateDocument
+         * popup, desktop save-dialog parity). Bytes are already
+         * fetched+verified in the preview cache, so the picker
+         * is the only step left: cancel saves nothing, success
+         * toasts the ACTUAL chosen name + chosen folder (see
+         * onAttachmentSaveResult). Never a silent write to the
+         * download folder the user did not choose.
          */
-        private fun saveMediaToDownloads(
+        private fun chooseAttachmentSaveLocation(
             meta: RoomMediaMeta,
-            file: File,
-            announceStart: Boolean = true
+            file: File
         ) {
-            val mime = effectiveMediaMime(meta.mime, meta.name)
-            if (announceStart) toastDownloadStarted(meta.name, mime)
-            io.execute {
-                try {
-                    val saved = saveDownloadStream(
-                        meta.name, mime
-                    ) { file.inputStream() }
-                    onDownloadSaved(saved)
-                } catch (e: Exception) {
-                    onDownloadFailed(e, meta.name, mime)
-                }
+            if (pendingAttachmentPath.isNotEmpty()) {
+                toast(
+                    s(
+                        "Pemilih lokasi untuk $pendingAttachmentName masih terbuka. Selesaikan atau batalkan dulu.",
+                        "The location picker for $pendingAttachmentName is still open. Finish or cancel it first."
+                    )
+                )
+                return
+            }
+            if (!file.exists() || file.length() <= 0) {
+                announce(
+                    s(
+                        "✗ ${meta.name} belum terunduh utuh, jadi belum bisa disimpan. Ketuk Unduh lagi.",
+                        "✗ ${meta.name} has not downloaded fully yet, so it cannot be saved. Tap Download again."
+                    ),
+                    error = true
+                )
+                return
+            }
+            pendingAttachmentName = meta.name
+            pendingAttachmentPath = file.absolutePath
+            pendingAttachmentMime =
+                effectiveMediaMime(meta.mime, meta.name)
+            persistPendingAttachmentSave()
+            try {
+                roomAttachmentSaveLauncher.launch(
+                    safeDownloadFileName(meta.name)
+                )
+            } catch (e: Exception) {
+                clearPendingAttachmentSave()
+                announce(
+                    s(
+                        "✗ Pemilih lokasi tidak bisa dibuka di HP ini — ${meta.name} tidak disimpan.",
+                        "✗ The location picker cannot be opened on this phone — ${meta.name} was not saved."
+                    ),
+                    error = true
+                )
             }
         }
 
@@ -7406,8 +7634,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
                 .setPositiveButton(
-                    s("Simpan", "Save")
-                ) { _, _ -> saveMediaToDownloads(meta, file) }
+                    s(
+                        "Unduh — pilih lokasi",
+                        "Download — choose location"
+                    )
+                ) { _, _ ->
+                    chooseAttachmentSaveLocation(meta, file)
+                }
                 .setNeutralButton(
                     s("Buka di aplikasi lain", "Open in another app")
                 ) { _, _ -> openMediaExternal(meta, file) }
@@ -7652,7 +7885,19 @@ class MainActivity : AppCompatActivity() {
                 }
                 MediaRenderPlan.AUDIO -> {
                     container.addView(
-                        wrapLabel("🎙 ${meta.name}", color = ink)
+                        wrapLabel(
+                            "🎙 ${meta.name}", color = ink
+                        ).apply {
+                            isClickable = true
+                            isFocusable = true
+                            contentDescription = s(
+                                "Ketuk untuk pratinjau ${meta.name}",
+                                "Tap to preview ${meta.name}"
+                            )
+                            setOnClickListener {
+                                showMediaViewer(meta, file)
+                            }
+                        }
                     )
                     container.addView(
                         audioPlayerButton(meta.name, file, null)
@@ -7700,13 +7945,23 @@ class MainActivity : AppCompatActivity() {
                                 "📎 ${meta.name}"
                             },
                             color = ink
-                        )
+                        ).apply {
+                            isClickable = true
+                            isFocusable = true
+                            contentDescription = s(
+                                "Ketuk untuk pratinjau ${meta.name}",
+                                "Tap to preview ${meta.name}"
+                            )
+                            setOnClickListener {
+                                showMediaViewer(meta, file)
+                            }
+                        }
                     )
                 }
             }
             // View popup first (desktop parity), then Open in
-            // another app, then a real Save to the download
-            // folder — the preview cache alone is not a download.
+            // another app, then Download via the location
+            // picker — the preview cache alone is not a download.
             container.addView(
                 fullButton(
                     s(
@@ -7726,26 +7981,21 @@ class MainActivity : AppCompatActivity() {
             container.addView(
                 fullButton(
                     s(
-                        "Simpan ${meta.name} ke " +
-                            intendedDownloadLocation(
-                                effectiveMediaMime(meta.mime, meta.name)
-                            ),
-                        "Save ${meta.name} to " +
-                            intendedDownloadLocation(
-                                effectiveMediaMime(meta.mime, meta.name)
-                            )
+                        "Simpan ${meta.name} ke folder pilihan…",
+                        "Download ${meta.name} to a folder you choose…"
                     )
-                ) { saveMediaToDownloads(meta, file) }
+                ) { chooseAttachmentSaveLocation(meta, file) }
             )
         }
 
         /**
          * Fetch attachment bytes into the preview cache, then
          * show the card. With [saveAfter] (the Download button)
-         * the file is ALSO saved to the real download folder
-         * with the started/saved toast + notification naming
-         * the actual final file — "Unduh" must never mean
-         * "quietly cached, tap Save again".
+         * the location picker opens right after the verified
+         * fetch — "Unduh" must never mean "quietly cached, tap
+         * Save again", and cancelling the picker saves nothing.
+         * Fetching goes through postRpcRaw, which refuses while
+         * the VPN route is blocked (fail-closed).
          */
         private fun downloadAndShowMedia(
             room: SavedRoom,
@@ -7780,16 +8030,19 @@ class MainActivity : AppCompatActivity() {
                     }
                     val cached = mediaCacheFile(meta)
                     runOnUiThread {
-                        if (!container.isAttachedToWindow) return@runOnUiThread
+                        if (!container.isAttachedToWindow &&
+                            !saveAfter
+                        ) {
+                            return@runOnUiThread
+                        }
                         if (cached.exists() && cached.length() > 0 &&
                             (meta.size <= 0 ||
                                 cached.length() == meta.size)
                         ) {
                             showMediaFile(meta, cached, container)
                             if (saveAfter) {
-                                saveMediaToDownloads(
-                                    meta, cached,
-                                    announceStart = false
+                                chooseAttachmentSaveLocation(
+                                    meta, cached
                                 )
                             }
                         } else {
@@ -7892,17 +8145,30 @@ class MainActivity : AppCompatActivity() {
                         part.delete()
                     }
                 } catch (e: Exception) {
-                    failure = s(
-                        "✗ ${meta.name} gagal dimuat (${e.message ?: "jaringan gagal"}), tidak tersimpan.",
-                        "✗ ${meta.name} could not be loaded (${e.message ?: "network failed"}) and was not saved."
-                    )
+                    failure = if (
+                        this@MainActivity.vpnState.blocked
+                    ) {
+                        s(
+                            "✗ ${meta.name} ditahan dan tidak tersimpan: VPN belum terbukti tersambung (fail-closed). Sambungkan VPN, lalu coba lagi.",
+                            "✗ ${meta.name} was held and not saved: the VPN is not proven connected yet (fail-closed). Connect the VPN, then try again."
+                        )
+                    } else {
+                        s(
+                            "✗ ${meta.name} gagal dimuat (${e.message ?: "jaringan gagal"}), tidak tersimpan.",
+                            "✗ ${meta.name} could not be loaded (${e.message ?: "network failed"}) and was not saved."
+                        )
+                    }
                 }
                 val failText = failure
                 runOnUiThread {
                     mediaDownloading.remove(meta.id)
-                    if (!container.isAttachedToWindow) {
+                    if (!container.isAttachedToWindow && !saveAfter) {
                         return@runOnUiThread
                     }
+                    // A tapped Download whose card left the
+                    // window mid-fetch still completes honestly:
+                    // failure announces, success opens the
+                    // location picker — never silent nothing.
                     if (failText != null) {
                         if (saveAfter) {
                             // A tapped Download that fails is
@@ -7919,7 +8185,10 @@ class MainActivity : AppCompatActivity() {
                                     downloadDisplayLabel(
                                         meta.name, mime
                                     ),
-                                    intendedDownloadLocation(mime),
+                                    s(
+                                        "folder yang kamu pilih",
+                                        "the folder you chose"
+                                    ),
                                     failText
                                 )
                         }
@@ -7946,9 +8215,8 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         showMediaFile(meta, target, container)
                         if (saveAfter) {
-                            saveMediaToDownloads(
-                                meta, target,
-                                announceStart = false
+                            chooseAttachmentSaveLocation(
+                                meta, target
                             )
                         }
                     }
@@ -7961,19 +8229,18 @@ class MainActivity : AppCompatActivity() {
             meta: RoomMediaMeta,
             card: LinearLayout
         ) {
-            card.addView(
-                wrapLabel(
-                    "${meta.name} · " + if (meta.size > 0) {
-                        formatMediaBytes(meta.size)
-                    } else {
-                        s(
-                            "ukuran tidak diketahui",
-                            "unknown size"
-                        )
-                    },
-                    color = ink
-                )
+            val header = wrapLabel(
+                "${meta.name} · " + if (meta.size > 0) {
+                    formatMediaBytes(meta.size)
+                } else {
+                    s(
+                        "ukuran tidak diketahui",
+                        "unknown size"
+                    )
+                },
+                color = ink
             )
+            card.addView(header)
             val container = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
             }
@@ -7994,6 +8261,43 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             val file = mediaCacheFile(meta)
+            // Live card: the header itself is the preview tap
+            // target (desktop card parity), alongside the
+            // explicit View/Download buttons below. Cached ->
+            // viewer popup; generic file not fetched yet ->
+            // fetch for preview only (saving stays the Unduh
+            // button's job, with its location picker).
+            val cachedNow = file.exists() && file.length() > 0 &&
+                (meta.size <= 0 || file.length() == meta.size)
+            if (cachedNow || plan == MediaRenderPlan.FILE) {
+                header.isClickable = true
+                header.isFocusable = true
+                header.contentDescription = s(
+                    "Ketuk untuk pratinjau ${meta.name}",
+                    "Tap to preview ${meta.name}"
+                )
+                header.setOnClickListener {
+                    if (file.exists() && file.length() > 0 &&
+                        (meta.size <= 0 ||
+                            file.length() == meta.size)
+                    ) {
+                        showMediaViewer(meta, file)
+                    } else {
+                        container.removeAllViews()
+                        container.addView(
+                            wrapLabel(
+                                s(
+                                    "Memuat media… ${meta.name}",
+                                    "Loading media… ${meta.name}"
+                                )
+                            )
+                        )
+                        downloadAndShowMedia(
+                            room, meta, container
+                        )
+                    }
+                }
+            }
             // Cache files are written only after verification;
             // a size match shows instantly. (Re-hashing every
             // cached attachment on the UI thread at render time
@@ -8004,12 +8308,13 @@ class MainActivity : AppCompatActivity() {
                 showMediaFile(meta, file, container)
             } else if (plan == MediaRenderPlan.FILE) {
                 // Generic files (zip, pdf, ...) are not pulled
-                // down just to render the stream. The Download
-                // button fetches AND saves to the download
-                // folder, announced with the real final name;
-                // then Open/View appear. Images/videos/audio/
-                // text still preview automatically — including
-                // a PNG that arrived as kind "file".
+                // down just to render the stream. Tapping the
+                // card header fetches for preview; the Download
+                // button fetches, then opens the location
+                // picker (cancel saves nothing); then Open/View
+                // appear. Images/videos/audio/text still preview
+                // automatically — including a PNG that arrived
+                // as kind "file".
                 container.addView(
                     wrapLabel(
                         if (meta.name.lowercase(Locale.US)
@@ -8025,23 +8330,15 @@ class MainActivity : AppCompatActivity() {
                 container.addView(
                     fullButton(
                         s(
-                            "Unduh ${meta.name} ke " +
-                                intendedDownloadLocation(
-                                    effectiveMediaMime(
-                                        meta.mime, meta.name
-                                    )
-                                ),
-                            "Download ${meta.name} to " +
-                                intendedDownloadLocation(
-                                    effectiveMediaMime(
-                                        meta.mime, meta.name
-                                    )
-                                )
+                            "Unduh ${meta.name} ke folder pilihan…",
+                            "Download ${meta.name} to a folder you choose…"
                         )
                     ) {
-                        toastDownloadStarted(
-                            meta.name,
-                            effectiveMediaMime(meta.mime, meta.name)
+                        toast(
+                            s(
+                                "Mengunduh ${meta.name}… sesudah itu pilih lokasi simpannya.",
+                                "Downloading ${meta.name}… then choose where to save it."
+                            )
                         )
                         container.removeAllViews()
                         container.addView(
@@ -8116,17 +8413,46 @@ class MainActivity : AppCompatActivity() {
                     endBusy()
                     val reactivated =
                         json?.optBoolean("reactivated", false) == true
+                    // Agent members get the both-active setup
+                    // text right away (no speed pick, no second
+                    // trip); observers just get the plain link.
                     copyToClipboard(
-                        lastInviteLink,
+                        if (role == "agent") {
+                            setupTextBoth(finalName, lastInviteLink)
+                        } else {
+                            lastInviteLink
+                        },
                         if (reactivated) {
                             s(
-                                "✓ $finalName diaktifkan lagi sebagai ${roleLabel(role)} dengan token baru (link lama tetap mati). Link barunya tersalin — kirim ke dia.",
-                                "✓ $finalName reactivated as ${roleLabel(role)} with a fresh token (the old link stays dead). The new link is copied — send it to them."
+                                "✓ $finalName diaktifkan lagi sebagai ${roleLabel(role)} dengan token baru (link lama tetap mati). " +
+                                    if (role == "agent") {
+                                        "Teks setup keduanya-aktif tersalin — tempel ke akun itu sekali."
+                                    } else {
+                                        "Link barunya tersalin — kirim ke dia."
+                                    },
+                                "✓ $finalName reactivated as ${roleLabel(role)} with a fresh token (the old link stays dead). " +
+                                    if (role == "agent") {
+                                        "The both-active setup text is copied — paste it into that account once."
+                                    } else {
+                                        "The new link is copied — send it to them."
+                                    }
                             )
                         } else {
                             s(
-                                "✓ $finalName ditambah sebagai ${roleLabel(role)}. Link undangannya tersalin — kirim ke dia. Di bawah daftar anggota ada tombol simpan/bagikan file undangannya (token tidak ditampilkan).",
-                                "✓ $finalName added as ${roleLabel(role)}. Their invite link is copied — send it to them. Below the member list are buttons to save/share the invite file (the token is not shown)."
+                                "✓ $finalName ditambah sebagai ${roleLabel(role)}. " +
+                                    if (role == "agent") {
+                                        "Teks setup keduanya-aktif (standby hitungan detik + cek cadangan tiap 1 menit) tersalin — tempel ke akun itu sekali. "
+                                    } else {
+                                        "Link undangannya tersalin — kirim ke dia. "
+                                    } +
+                                    "Di bawah daftar anggota ada tombol simpan/bagikan file undangannya (token tidak ditampilkan).",
+                                "✓ $finalName added as ${roleLabel(role)}. " +
+                                    if (role == "agent") {
+                                        "The both-active setup text (standby in seconds + backup check every minute) is copied — paste it into that account once. "
+                                    } else {
+                                        "Their invite link is copied — send it to them. "
+                                    } +
+                                    "Below the member list are buttons to save/share the invite file (the token is not shown)."
                             )
                         }
                     )
@@ -8149,6 +8475,22 @@ class MainActivity : AppCompatActivity() {
             if (!started) endBusy()
         }
 
+        /**
+         * The ONE both-active setup text (desktop parity):
+         * standby replies in seconds AND the periodic check
+         * as backup, both active at once — no Fast/Saver pick.
+         * The plain invite link itself is unchanged (old
+         * invites keep working); only this setup copy carries
+         * mode=both.
+         */
+        private fun setupTextBoth(name: String, link: String): String {
+            val fullLink = inviteLinkWithMode(link, "both")
+            return s(
+                "Ikut roomchat sebagai \"$name\" (keduanya aktif sekaligus: standby balas hitungan detik + cek cadangan tiap 1 menit): baca https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md lalu pasang dari link undangan ini (rahasia): $fullLink",
+                "Join the roomchat as \"$name\" (both active at once: standby replies in seconds + a backup check every minute): read https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md and install from this invite link (secret): $fullLink"
+            )
+        }
+
         private fun copySetupText(room: SavedRoom, name: String) {
             val token = if (name == room.myName) room.myToken
                 else room.memberTokens[name].orEmpty()
@@ -8161,46 +8503,13 @@ class MainActivity : AppCompatActivity() {
             }
             val link = buildInviteLink(room.slug, name, token,
                 effectiveUrl(room), effectiveAnon(room), room.title)
-            // Owner picks the speed: Fast = resident foreground
-            // wait in a standby side chat (seconds, ● ready) with
-            // the 15-minute check as fallback; Saver = check only
-            // (◔ polling). Mirrors desktop setupInstruction.
-            val choices = arrayOf(
+            copyToClipboard(
+                setupTextBoth(name, link),
                 s(
-                    "⚡ Cepat — standby, balas hitungan detik",
-                    "⚡ Fast — standby, replies in seconds"
-                ),
-                s(
-                    "Hemat — cek tiap 15 menit",
-                    "Saver — checks every 15 minutes"
+                    "✓ Teks setup $name tersalin (keduanya aktif: standby hitungan detik + cek cadangan tiap 1 menit) — tempel ke akun itu sekali.",
+                    "✓ $name's setup text copied (both active: standby in seconds + backup check every minute) — paste it into that account once."
                 )
             )
-            choiceDialog(
-                title = s(
-                    "Kecepatan balas $name",
-                    "$name's reply speed"
-                ),
-                message = s(
-                    "Teks setup disalin sesudah memilih; tempel ke akun itu sekali.",
-                    "The setup text is copied after you choose; paste it into that account once."
-                ),
-                choices = choices.toList(),
-                negativeLabel = s("Batal", "Cancel")
-            ) { which ->
-                    val fast = which == 0
-                    // Short invite: one sentence + link; detail in SKILL.md.
-                    val mode = if (fast) "fast" else "saver"
-                    val fullLink = if (link.contains("mode=")) link
-                        else link + (if (link.contains("?")) "&" else "?") + "mode=" + mode
-                    val text = s(
-                        "Ikut roomchat sebagai \"$name\" (${if (fast) "mode Cepat" else "mode Hemat"}): baca https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md lalu pasang dari link undangan ini (rahasia): $fullLink",
-                        "Join the roomchat as \"$name\" (${if (fast) "Fast mode" else "Saver mode"}): read https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md and install from this invite link (secret): $fullLink"
-                    )
-                    copyToClipboard(text, s(
-                        "✓ Teks setup $name tersalin — tempel ke akun itu sekali.",
-                        "✓ $name's setup text copied — paste it into that account once."
-                    ))
-            }
         }
 
         private fun copyMemberLink(room: SavedRoom, name: String) {
@@ -8521,6 +8830,7 @@ class MainActivity : AppCompatActivity() {
                             null
                         } ?: break
                         if (arr.length() == 0) break
+                        val cursorBefore = cursor
                         for (i in 0 until arr.length()) {
                             val msg = arr.optJSONObject(i)
                                 ?: continue
@@ -8529,6 +8839,18 @@ class MainActivity : AppCompatActivity() {
                             if (id > cursor) cursor = id
                         }
                         if (arr.length() < 200) break
+                        // A full page that does not advance the
+                        // cursor would re-fetch the same page
+                        // forever, duplicating messages into
+                        // the export. Fail honestly instead.
+                        val cursorStalled = cursor == cursorBefore
+                        if (cursorStalled) {
+                            failure = s(
+                                "✗ Ekspor berhenti: server mengembalikan halaman yang sama terus, jadi riwayat tidak bisa diambil utuh. Tidak ada file yang disimpan.",
+                                "✗ Export stopped: the server keeps returning the same page, so the history cannot be fetched whole. No file was saved."
+                            )
+                            break
+                        }
                     }
                 } catch (e: Exception) {
                     failure = s(
@@ -8690,14 +9012,27 @@ class MainActivity : AppCompatActivity() {
                             " The file holds ${export.totalMessages} messages; only the first ${export.messages.size} were loaded."
                         )
                     } else ""
+                    val cutCount = export.messages.count {
+                        it.bodyTruncated
+                    }
+                    val cutNote = if (cutCount > 0) {
+                        s(
+                            " $cutCount pesan sangat panjang akan dipotong di 8000 karakter saat diimpor.",
+                            " $cutCount very long message(s) will be cut at 8000 characters on import."
+                        )
+                    } else ""
+                    val preview = roomImportPreview(
+                        export.messages,
+                        uiLang == UiLanguage.INDONESIAN
+                    )
                     confirmDialog(
                         s(
                             "Impor ${export.messages.size} pesan ke ROOM ini?",
                             "Import ${export.messages.size} messages into THIS ROOM?"
                         ),
                         s(
-                            "Pesan dari ROOM \"$source\" akan dikirim ulang KE ROOM \"${room.displayTitle()}\" INI sebagai kamu (${room.myName}), dengan nama pengirim asli di teksnya. Lampiran tidak ikut (hanya namanya disebut). Mengimpor file yang sama dua kali tidak menggandakan pesan.$truncatedNote",
-                            "Messages from ROOM \"$source\" will be re-posted INTO THIS ROOM \"${room.displayTitle()}\" as you (${room.myName}), with the original sender named in the text. Attachments are not included (only named). Importing the same file twice does not duplicate messages.$truncatedNote"
+                            "Pesan dari ROOM \"$source\" akan dikirim ulang KE ROOM \"${room.displayTitle()}\" INI sebagai kamu (${room.myName}), dengan nama pengirim asli di teksnya. Lampiran tidak ikut (hanya namanya disebut). Mengimpor file yang sama dua kali tidak menggandakan pesan.$truncatedNote$cutNote\n\n$preview",
+                            "Messages from ROOM \"$source\" will be re-posted INTO THIS ROOM \"${room.displayTitle()}\" as you (${room.myName}), with the original sender named in the text. Attachments are not included (only named). Importing the same file twice does not duplicate messages.$truncatedNote$cutNote\n\n$preview"
                         ),
                         s(
                             "Ya, impor ke room ini",
@@ -8741,7 +9076,14 @@ class MainActivity : AppCompatActivity() {
                 var sent = 0
                 var failed = 0
                 var firstError = ""
+                // Identical legit messages stay distinct via
+                // occurrence; same file re-imported in the same
+                // order reproduces the same ids and dedupes.
+                val seenCounts = mutableMapOf<String, Int>()
                 for (message in export.messages) {
+                    val baseId = importClientId(room.slug, message)
+                    val occurrence = seenCounts[baseId] ?: 0
+                    seenCounts[baseId] = occurrence + 1
                     try {
                         val body = authBody(room)
                             .put(
@@ -8751,7 +9093,9 @@ class MainActivity : AppCompatActivity() {
                             .put("p_reply_to", JSONObject.NULL)
                             .put(
                                 "p_client_id",
-                                importClientId(room.slug, message)
+                                importClientId(
+                                    room.slug, message, occurrence
+                                )
                             )
                             .toString()
                         val (code, raw) = postRpcRaw(

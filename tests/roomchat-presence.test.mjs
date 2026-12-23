@@ -146,7 +146,8 @@ for (const s of ["siap balas", "ready to reply",
   "mendengarkan — belum tentu membalas", "listening — may not reply",
   "online — belum mendengarkan", "online — not listening yet",
   "terakhir terlihat", "last seen", "cek berkala",
-  "checks periodically", "Centang akun", "Tick accounts"]) {
+  "checks periodically", "keduanya aktif", "both active",
+  "cek cadangan tiap 1 menit", "backup check every minute"]) {
   assert.ok(main.includes(s), `Android label missing: ${s}`);
 }
 assert.match(main, /member\.optString\("last_seen_at"\)/);

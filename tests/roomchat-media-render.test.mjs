@@ -23,7 +23,12 @@ const html = readFileSync(join(root, "index.html"), "utf8");
 const dir = mkdtempSync(join(tmpdir(), "media-harness-"));
 const transpile = (rel) => ts.transpileModule(readFileSync(join(root, rel), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-writeFileSync(join(dir, "tauri-stub.mjs"), "export const invoke = async () => null;\n");
+writeFileSync(join(dir, "tauri-stub.mjs"),
+  "let picked = '';\n" +
+  "export const invoke = async (cmd, args) => { " +
+  "if (cmd === 'pick_room_save_path') { picked = '/home/test/Downloads/' + args.filename; " +
+  "return { id: 't1', path: picked }; } " +
+  "if (cmd === 'write_room_saved_file') return picked; return null; };\n");
 writeFileSync(join(dir, "i18n.mjs"), transpile("src/i18n.ts"));
 writeFileSync(join(dir, "roomchat.mjs"), transpile("src/roomchat.ts")
   .replace('from "@tauri-apps/api/core"', 'from "./tauri-stub.mjs"')
@@ -208,7 +213,7 @@ const chunksOf = (list) => Object.fromEntries(list.map(k=>[`media-${k[0]}`,{byte
   // Old metadata download learns size from chunk answer, toasts.
   r.msgsEl.children[1].querySelector(".room-media-download").click();
   await sleep(60);
-  assert.ok(r.toasts.some(m=>m.includes("terunduh") && m.includes("Downloads")),
+  assert.ok(r.toasts.some(m=>m.includes("tersimpan di") && m.includes("Downloads")),
     `old-metadata download toast name+folder: ${r.toasts.join(" | ")}`);
   // Incomplete (no id) download fails honestly with toast.
   r.msgsEl.children[2].querySelector(".room-media-download").click();

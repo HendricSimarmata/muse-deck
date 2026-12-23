@@ -151,21 +151,44 @@ export function bridgeMemberName(accountName: string): string {
  *  pattern): the agent installs itself once, then polls `check`
  *  on a schedule from inside its own Muse and replies. The app
  *  never injects into chats or captures DOM replies. */
-export type SetupMode = "fast" | "saver";
+export type SetupMode = "both" | "fast" | "saver";
 
-/** One-paste setup instruction for an agent account. Two speeds,
- *  owner picks: "fast" = resident foreground `wait` in a standby
- *  side chat (replies in seconds, presence ● ready) with the
- *  15-minute scheduled check as fallback; "saver" = scheduled
- *  check only (presence ◔ polling). The app never injects into
- *  chats or captures DOM replies. Realtime websockets are NOT
- *  used: room tables have no anon grants by design and a
- *  broadcast channel keyed by the anon key would be spoofable —
- *  the token-validated RPC poll inside `wait` (every ~3 s) is
- *  the authenticated boundary. */
+/** Unknown/legacy invite modes: "fast" and "saver" from old
+ *  invites stay readable; anything else means the one current
+ *  setup, "both". */
+export function normalizeSetupMode(raw: unknown): SetupMode {
+  return raw === "fast" || raw === "saver" ? raw : "both";
+}
+
+/** Set (or replace) the mode riding in an invite link. A stored
+ *  legacy link must not silently keep saver-only behaviour when
+ *  the owner copies a fresh both-active setup. */
+export function withSetupMode(inviteLink: string, mode: SetupMode): string {
+  try {
+    const u = new URL(inviteLink);
+    u.searchParams.set("mode", mode);
+    return u.toString();
+  } catch {
+    const clean = inviteLink.replace(/([?&])mode=[^&]*/g, "$1")
+      .replace(/[?&]$/, "");
+    return `${clean}${clean.includes("?") ? "&" : "?"}mode=${mode}`;
+  }
+}
+
+/** One-paste setup instruction for an agent account. There is
+ *  one setup now, both-active: a resident foreground `wait` in a
+ *  standby side chat (replies in seconds, presence ● ready) AND
+ *  a scheduled check every minute as backup, running at the same
+ *  time — no Fast-vs-Saver choice for the owner to get wrong.
+ *  "fast"/"saver" remain only so old invite links stay readable.
+ *  The app never injects into chats or captures DOM replies.
+ *  Realtime websockets are NOT used: room tables have no anon
+ *  grants by design and a broadcast channel keyed by the anon
+ *  key would be spoofable — the token-validated RPC poll inside
+ *  `wait` (every ~3 s) is the authenticated boundary. */
 export function setupInstruction(
   memberName: string, inviteLink: string, lang: string,
-  mode: SetupMode = "saver",
+  mode: SetupMode = "both",
 ): string {
   // Short invite (owner complaint: the long paste every time).
   // One sentence + link; the agent fetches SKILL.md itself and
@@ -173,12 +196,17 @@ export function setupInstruction(
   // — cursor, dedupe, dead-room stop, replace-old — lives in
   // roomchat/agent/SKILL.md "Install from an invite link".
   const skill = "https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md";
-  const link = inviteLink.includes("mode=")
-    ? inviteLink
-    : `${inviteLink}${inviteLink.includes("?") ? "&" : "?"}mode=${mode}`;
+  const link = withSetupMode(inviteLink, mode);
+  const label = lang === "id"
+    ? mode === "both"
+      ? "standby balas hitungan detik + cek cadangan tiap 1 menit"
+      : mode === "fast" ? "mode Cepat" : "mode Hemat"
+    : mode === "both"
+      ? "standby replies in seconds + a backup check every minute"
+      : mode === "fast" ? "Fast mode" : "Saver mode";
   return lang === "id"
-    ? `Ikut roomchat sebagai "${memberName}" (${mode === "fast" ? "mode Cepat" : "mode Hemat"}): baca ${skill} lalu pasang dari link undangan ini (rahasia): ${link}`
-    : `Join the roomchat as "${memberName}" (${mode === "fast" ? "Fast mode" : "Saver mode"}): read ${skill} and install from this invite link (secret): ${link}`;
+    ? `Ikut roomchat sebagai "${memberName}" (${label}): baca ${skill} lalu pasang dari link undangan ini (rahasia): ${link}`
+    : `Join the roomchat as "${memberName}" (${label}): read ${skill} and install from this invite link (secret): ${link}`;
 }
 
 /** One-line excerpt for a quoted reply chip / quote block. */
@@ -335,21 +363,40 @@ export interface ChatExportMessage {
 }
 
 /** Export shape is deliberately token-free: no room slug secret,
- *  no member tokens, no anon key — safe to share as a file. */
+ *  no member tokens, no anon key, no media hash — safe to share
+ *  as a file. Repeated ids (a page fetched twice while exporting
+ *  a live room) collapse to the first copy, and order is by id,
+ *  so the file is the room history once, in order. */
 export function buildChatExport(
   roomTitle: string, messages: RoomMessage[], exportedAt: string,
 ): { app: string; kind: string; version: number; room: string;
      exported_at: string; messages: ChatExportMessage[] } {
+  const seen = new Set<string>();
+  const unique = messages.filter((m) => {
+    const id = Number(m?.id);
+    if (!Number.isFinite(id) || id <= 0) return true;
+    // Exact-row dedupe only: a re-fetched page repeats the same
+    // row verbatim, while two different messages that happen to
+    // share a malformed id are both real history.
+    const key = [id, m.from, m.created_at || "", m.body,
+      m.reply_to ?? "", normalizeMedia(m.media)?.name || ""].join("\n");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  unique.sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
   return {
     app: "muse-deck", kind: "roomchat-export", version: 1,
     room: roomTitle, exported_at: exportedAt,
-    messages: messages.map((m) => {
+    messages: unique.map((m) => {
       const media = normalizeMedia(m.media);
+      const replyTo = Number(m.reply_to);
       return {
-        id: m.id, from: typeof m.from === "string" ? m.from : "",
+        id: Number(m.id) || 0,
+        from: typeof m.from === "string" ? m.from : "",
         body: typeof m.body === "string" ? m.body : "",
-        created_at: m.created_at || "",
-        reply_to: m.reply_to ?? null,
+        created_at: typeof m.created_at === "string" ? m.created_at : "",
+        reply_to: Number.isFinite(replyTo) && replyTo > 0 ? replyTo : null,
         media: media ? {
           name: media.name, kind: media.kind,
           mime: media.mime, size: media.size,
@@ -380,20 +427,37 @@ const oneLine = (s: string) => s.replace(/\s*\n\s*/g, " ").trim();
 export function chatExportMarkdown(
   roomTitle: string, messages: RoomMessage[], exportedAt: string,
 ): string {
+  // Same dedupe/order/token-free shape as the .json export, so
+  // both files describe exactly the same history.
+  const exported = buildChatExport(roomTitle, messages, exportedAt);
+  const byId = new Map(exported.messages.map((m) => [m.id, m]));
   const lines = [
     `# ${oneLine(roomTitle)}`, "",
     `<!-- muse-deck roomchat chat-export v2 ${
       commentJson({ room: roomTitle, exported_at: exportedAt })} -->`, "",
   ];
-  for (const m of messages) {
+  for (const m of exported.messages) {
     const mediaLabel = m.media
-      ? `📎 ${oneLine(m.media.name)} (${formatBytes(m.media.size)})` : "";
+      ? `📎 ${oneLine(m.media.name)} (${[
+          m.media.mime || m.media.kind, formatBytes(m.media.size),
+        ].filter(Boolean).join(", ")})` : "";
+    const quoted = m.reply_to ? byId.get(m.reply_to) : undefined;
+    const quoteLabel = m.reply_to
+      ? `> ↩ ${quoted
+          ? `${oneLine(quoted.from)}: ${quoteExcerpt(quoted.body || quoted.media?.name || "")}`
+          : `#${m.reply_to}`}` : "";
     lines.push(
       `<!-- muse-deck-msg ${commentJson({
-        from: m.from, created_at: m.created_at || "",
-        mediaName: m.media?.name || "", mediaLabel })} -->`,
-      `**${oneLine(m.from)}** · ${oneLine(m.created_at || "")}`,
+        id: m.id, from: m.from, created_at: m.created_at,
+        reply_to: m.reply_to,
+        mediaName: m.media?.name || "",
+        mediaKind: m.media?.kind || "",
+        mediaMime: m.media?.mime || "",
+        mediaSize: m.media?.size || 0,
+        mediaLabel, quoteLabel })} -->`,
+      `**${oneLine(m.from)}** · ${oneLine(m.created_at)}`,
     );
+    if (quoteLabel) lines.push(quoteLabel);
     if (mediaLabel) lines.push(mediaLabel);
     lines.push("");
     if (m.body) {
@@ -410,7 +474,9 @@ export function chatExportMarkdown(
 export interface ChatImport {
   room: string;
   messages: Array<{ from: string; body: string; created_at: string;
-                    mediaName: string }>;
+                    mediaName: string; id: number | null;
+                    replyTo: number | null; mediaKind: string;
+                    mediaMime: string; mediaSize: number }>;
   /** Messages in the file; `messages` holds at most the load cap. */
   total: number;
   /** True when the file held more than the load cap — the preview
@@ -425,6 +491,42 @@ const finishImport = (room: string, all: ChatImportMessage[]): ChatImport => ({
 });
 const optString = (v: unknown): string | null =>
   v === undefined ? "" : typeof v === "string" ? v : null;
+/** Optional positive id (message id / reply_to): absent or null
+ *  is fine, anything else must be a positive integer. */
+const optId = (v: unknown): number | null | undefined =>
+  v === undefined || v === null ? null
+    : typeof v === "number" && Number.isInteger(v) && v > 0 ? v
+    : undefined;
+/** An export never carries secrets; a file that does is not one
+ *  of ours (or was tampered with) and imports nothing. */
+const SECRET_KEYS = ["token", "anon", "secret", "password", "api_key", "apikey"];
+const hasSecretKey = (o: Record<string, unknown>): boolean =>
+  SECRET_KEYS.some((k) => k in o);
+const validCreated = (s: string): boolean =>
+  s === "" || Number.isFinite(Date.parse(s));
+const blankImport = (from: string, body: string, created_at: string,
+  mediaName: string): ChatImportMessage => ({
+  from, body, created_at, mediaName, id: null, replyTo: null,
+  mediaKind: "", mediaMime: "", mediaSize: 0,
+});
+
+/** Stable client id for one imported message. Re-importing the
+ *  same file into the same room reuses the same ids, so the
+ *  server dedupe that makes mid-import retries safe also makes
+ *  a whole-file re-import post nothing twice. A different room
+ *  (or importer) gets different ids and imports normally. */
+export function importClientId(
+  room: string, importer: string, fileHash: string, index: number,
+): string {
+  const seed = `${room}\n${importer}\n${fileHash}\n${index}`;
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  for (let i = 0; i < seed.length; i++) {
+    h1 = Math.imul(h1 ^ seed.charCodeAt(i), 0x01000193);
+    h2 = Math.imul(h2 ^ seed.charCodeAt(seed.length - 1 - i), 0x811c9dc5);
+  }
+  return `import-${(h1 >>> 0).toString(16).padStart(8, "0")}` +
+    `${(h2 >>> 0).toString(16).padStart(8, "0")}-${index}`;
+}
 
 function parseChatImportJson(trimmed: string): ChatImport | null {
   let data: unknown;
@@ -438,25 +540,42 @@ function parseChatImportJson(trimmed: string): ChatImport | null {
   if (root.app !== undefined && root.app !== "muse-deck") return null;
   if (root.version !== undefined && root.version !== 1) return null;
   const room = optString(root.room);
-  if (room === null || !Array.isArray(root.messages)) return null;
+  if (room === null || room.length > 500 ||
+      !Array.isArray(root.messages)) return null;
+  if (hasSecretKey(root as Record<string, unknown>)) return null;
   const messages: ChatImportMessage[] = [];
   for (const raw of root.messages) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    const m = raw as { from?: unknown; body?: unknown;
-      created_at?: unknown; media?: unknown };
+    if (hasSecretKey(raw as Record<string, unknown>)) return null;
+    const m = raw as { id?: unknown; from?: unknown; body?: unknown;
+      created_at?: unknown; reply_to?: unknown; media?: unknown };
     const body = optString(m.body);
     const created = optString(m.created_at);
+    const id = optId(m.id);
+    const replyTo = optId(m.reply_to);
     if (typeof m.from !== "string" || !m.from.trim() ||
-        body === null || created === null) return null;
-    let mediaName = "";
+        m.from.length > 256 || body === null || created === null ||
+        !validCreated(created) || id === undefined ||
+        replyTo === undefined) return null;
+    const msg = blankImport(m.from.trim(), body, created, "");
+    msg.id = id; msg.replyTo = replyTo;
     if (m.media !== undefined && m.media !== null) {
       if (typeof m.media !== "object" || Array.isArray(m.media)) return null;
-      const name = (m.media as { name?: unknown }).name;
-      if (typeof name !== "string") return null;
-      mediaName = name;
+      if (hasSecretKey(m.media as Record<string, unknown>)) return null;
+      const media = m.media as { name?: unknown; kind?: unknown;
+        mime?: unknown; size?: unknown };
+      const kind = optString(media.kind);
+      const mime = optString(media.mime);
+      if (typeof media.name !== "string" || kind === null ||
+          mime === null) return null;
+      if (media.size !== undefined &&
+          (typeof media.size !== "number" ||
+           !Number.isInteger(media.size) || media.size < 0)) return null;
+      msg.mediaName = media.name;
+      msg.mediaKind = kind; msg.mediaMime = mime;
+      msg.mediaSize = typeof media.size === "number" ? media.size : 0;
     }
-    messages.push({ from: m.from.trim(), body,
-      created_at: created, mediaName });
+    messages.push(msg);
   }
   return finishImport(room, messages);
 }
@@ -504,15 +623,31 @@ function parseChatImportMarkdown(lines: string[]): ChatImport | null {
       if (!rest[idx].trim()) { idx++; continue; }
       const head = /^\s{0,3}<!-- muse-deck-msg (.*) -->\s*$/.exec(rest[idx]);
       if (!head) return null; // stray content between blocks
-      let meta: { from?: unknown; created_at?: unknown;
-        mediaName?: unknown; mediaLabel?: unknown };
+      let meta: { id?: unknown; from?: unknown; created_at?: unknown;
+        reply_to?: unknown; mediaName?: unknown; mediaKind?: unknown;
+        mediaMime?: unknown; mediaSize?: unknown;
+        mediaLabel?: unknown; quoteLabel?: unknown };
       try { meta = JSON.parse(head[1]); } catch { return null; }
+      if (!meta || typeof meta !== "object" ||
+          hasSecretKey(meta as Record<string, unknown>)) return null;
       const created = optString(meta.created_at);
       const mediaName = optString(meta.mediaName);
+      const mediaKind = optString(meta.mediaKind);
+      const mediaMime = optString(meta.mediaMime);
       const mediaLabel = optString(meta.mediaLabel);
+      const quoteLabel = optString(meta.quoteLabel);
+      const id = optId(meta.id);
+      const replyTo = optId(meta.reply_to);
       if (typeof meta.from !== "string" || !meta.from.trim() ||
-          created === null || mediaName === null ||
-          mediaLabel === null) return null;
+          meta.from.length > 256 || created === null ||
+          !validCreated(created) || mediaName === null ||
+          mediaKind === null || mediaMime === null ||
+          mediaLabel === null || quoteLabel === null ||
+          id === undefined || replyTo === undefined ||
+          (meta.mediaSize !== undefined &&
+            (typeof meta.mediaSize !== "number" ||
+             !Number.isInteger(meta.mediaSize) ||
+             meta.mediaSize < 0))) return null;
       const block: string[] = [];
       idx++;
       while (idx < rest.length &&
@@ -524,14 +659,19 @@ function parseChatImportMarkdown(lines: string[]): ChatImport | null {
       // Skip the readable header lines; the metadata above is exact.
       let pos = 0;
       if (block[pos]?.startsWith("**")) pos++;
+      if (quoteLabel && block[pos] === quoteLabel) pos++;
       if (mediaLabel && block[pos] === mediaLabel) pos++;
       if (block[pos] === "") pos++; // one blank separator
       const body = block.slice(pos)
         .map((l) => l.startsWith("<!-- muse-deck-esc -->")
           ? l.slice("<!-- muse-deck-esc -->".length) : l)
         .join("\n");
-      messages.push({ from: meta.from, body,
-        created_at: created, mediaName });
+      const msg = blankImport(meta.from, body, created, mediaName);
+      msg.id = id; msg.replyTo = replyTo;
+      msg.mediaKind = mediaKind; msg.mediaMime = mediaMime;
+      msg.mediaSize = typeof meta.mediaSize === "number"
+        ? meta.mediaSize : 0;
+      messages.push(msg);
     }
     return messages.length ? finishImport(room, messages) : null;
   }
@@ -562,8 +702,8 @@ function parseChatImportMarkdown(lines: string[]): ChatImport | null {
         bodyLines.pop();
       }
     }
-    messages.push({ from: current.from, body: bodyLines.join("\n"),
-      created_at: current.created_at, mediaName });
+    messages.push(blankImport(current.from, bodyLines.join("\n"),
+      current.created_at, mediaName));
     current = null;
   };
   for (const line of rest) {
@@ -642,8 +782,11 @@ export async function copyTextToClipboard(
 
 /** Invite as a downloadable file, so the secret token travels in
  *  a file the owner sends privately — never pasted into chat
- *  text. .env carries the five values roomchat/agent expects;
- *  .txt carries the same plus the one-line install instruction. */
+ *  text. .env carries the values roomchat/agent expects (MODE
+ *  included, so the file alone installs the same both-active
+ *  setup as the pasted instruction); .txt carries the same plus
+ *  the one-line install instruction. A legacy link keeps its
+ *  legacy mode in both files. */
 export function inviteFileContents(
   link: string, memberName: string, lang: string,
 ): { txt: string; env: string } | null {
@@ -655,6 +798,7 @@ export function inviteFileContents(
   const url = u.searchParams.get("url") || "";
   const anon = u.searchParams.get("anon") || "";
   if (!room || !name || !token || !url || !anon) return null;
+  const mode = normalizeSetupMode(u.searchParams.get("mode"));
   const q = (v: string) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
   const env = [
     "# Muse Deck roomchat invite — secret, keep private (chmod 600).",
@@ -663,6 +807,7 @@ export function inviteFileContents(
     `ROOM=${q(room)}`,
     `NAME=${q(name)}`,
     `TOKEN=${q(token)}`,
+    `MODE=${q(mode)}`,
     "",
   ].join("\n");
   const warn = lang === "id"
@@ -670,7 +815,7 @@ export function inviteFileContents(
     : "SECRET: this file contains a token. Send it only to the named member, never paste it into a public chat.";
   const txt = [
     warn, "",
-    setupInstruction(name, link, lang, "fast"), "",
+    setupInstruction(name, link, lang, mode), "",
     env,
   ].join("\n");
   return { txt, env };
@@ -767,13 +912,20 @@ export function roomExportFileName(title: string, kind: "json" | "md"): string {
  *  sender + time stay visible (the poster is the importer), and an
  *  attachment is named honestly — its bytes are not in the export. */
 export function importedMessageBody(
-  m: { from: string; created_at: string; body: string; mediaName: string },
+  m: { from: string; created_at: string; body: string; mediaName: string;
+       replyTo?: number | null; mediaMime?: string; mediaSize?: number },
   lang: "en" | "id" = "en",
 ): string {
   const head = `[${lang === "id" ? "Impor" : "Imported"} · ${m.from}` +
     `${m.created_at ? ` · ${m.created_at}` : ""}]`;
-  return [head, m.body, m.mediaName ? `📎 ${m.mediaName}` : ""]
-    .filter(Boolean).join("\n");
+  const quote = m.replyTo
+    ? `↩ ${lang === "id" ? "balasan untuk pesan" : "reply to message"} #${m.replyTo}`
+    : "";
+  const media = m.mediaName
+    ? `📎 ${m.mediaName}${m.mediaSize
+        ? ` (${[m.mediaMime, formatBytes(m.mediaSize)]
+            .filter(Boolean).join(", ")})` : ""}` : "";
+  return [head, quote, m.body, media].filter(Boolean).join("\n");
 }
 
 function formatBytes(n: number): string {
@@ -1061,7 +1213,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     t(m === "chain" ? "roomModeChain" : m === "single" ? "roomModeSingle" : "roomModeParallel");
 
   function inviteLink(entry: RoomEntry, name: string, token: string): string {
-    return `musedeck://room?room=${encodeURIComponent(entry.room)}&name=${encodeURIComponent(name)}&token=${encodeURIComponent(token)}&url=${encodeURIComponent(store.url)}&anon=${encodeURIComponent(store.anon)}`;
+    // Every new invite carries the one both-active setup.
+    return `musedeck://room?room=${encodeURIComponent(entry.room)}&name=${encodeURIComponent(name)}&token=${encodeURIComponent(token)}&url=${encodeURIComponent(store.url)}&anon=${encodeURIComponent(store.anon)}&mode=both`;
   }
   /** A stored link names its member; after a rename the same
    *  token keeps working under the new name. */
@@ -2069,7 +2222,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   // revoked when the room changes, so a long session cannot leak
   // blob memory room after room.
   interface CachedMedia {
-    url: string; name: string;
+    url: string; name: string; blob: Blob;
     /** data: preview for images (CSP img-src allows data:, not
      *  blob:); decoded text for text files (fetch(blob:) is not
      *  in connect-src either, so never fetch our own blob). */
@@ -2144,7 +2297,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       for (const part of parts) { all.set(part, off); off += part.length; }
       const plan = mediaRenderPlan(media.kind, media.mime, media.name);
       const cached: CachedMedia = {
-        url, name: media.name,
+        url, name: media.name, blob,
         dataUrl: plan === "image"
           ? bytesToDataUrl(all, media.mime, media.name) : "",
         text: plan === "text"
@@ -2167,32 +2320,96 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     : /\.pdf$/i.test(name) ? "📕"
     : /\.(zip|rar|7z|tar|gz)$/i.test(name) ? "🗜" : "📎";
 
-  /** Shared download: real saved name, toast + status on success
-   *  AND failure (a silent blob download reads as a dead button). */
+  /** Shared download. The native save dialog comes FIRST —
+   *  pick the folder and name, or cancel and nothing is fetched
+   *  or written. Only after a path is chosen do bytes move, and
+   *  Rust writes them to exactly that picked path (one-time id,
+   *  never an arbitrary frontend-supplied path). Where the
+   *  native dialog is unavailable the fallback is announced
+   *  honestly and the file lands in Downloads as before. Toast
+   *  + status on success, cancel, AND failure: a silent download
+   *  reads as a dead button. */
+  const downloadingMedia = new Set<string>();
   function downloadMedia(
     entry: RoomEntry, media: RoomMedia,
     btn: HTMLButtonElement, status: HTMLElement,
   ) {
     const display = media.name || t("roomMediaUnnamed");
+    if (!media.id) {
+      // Nothing to fetch: fail before asking for a save folder.
+      const fail = t("roomMediaDownloadFail",
+        { name: display, error: t("roomMediaIncomplete") });
+      status.textContent = fail;
+      announce(fail);
+      return;
+    }
+    const guardKey = media.id;
+    if (downloadingMedia.has(guardKey)) return;
+    downloadingMedia.add(guardKey);
     btn.disabled = true;
-    status.textContent = t("roomMediaDownloading", { name: display });
-    void fetchMedia(entry, media).then((cached) => {
-      const saved = safeDownloadName(cached.name || display);
-      const a = document.createElement("a");
-      a.href = cached.url;
-      a.download = saved;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      const done = t("roomMediaDownloadDone", { name: saved });
+    const saved = safeDownloadName(media.name || display);
+    void (async () => {
+      let picked: { id: string; path: string } | null = null;
+      let native = true;
+      try {
+        picked = await invoke<{ id: string; path: string } | null>(
+          "pick_room_save_path", { filename: saved });
+      } catch (e) {
+        // Locked is a refusal, not a missing dialog: never fall
+        // back to writing the file anyway.
+        if (/locked/i.test(e instanceof Error ? e.message : String(e))) {
+          throw e;
+        }
+        native = false; // no native dialog here; fallback below
+      }
+      if (native && !picked) {
+        const cancelled = t("roomMediaDownloadCancelled",
+          { name: display });
+        status.textContent = cancelled;
+        announce(cancelled);
+        return;
+      }
+      if (!native) {
+        const note = t("roomMediaSaveDialogFallback");
+        status.textContent = note;
+        announce(note);
+      }
+      status.textContent = t("roomMediaDownloading", { name: display });
+      const cached = await fetchMedia(entry, media);
+      let name = saved;
+      let folder = t("roomMediaDownloadsFolder");
+      if (native && picked) {
+        const bytes = new Uint8Array(await cached.blob.arrayBuffer());
+        const path = await invoke<string>("write_room_saved_file",
+          { id: picked.id, dataB64: bytesToB64(bytes) });
+        const cut = Math.max(path.lastIndexOf("/"),
+          path.lastIndexOf("\\"));
+        if (cut > 0) {
+          folder = path.slice(0, cut);
+          name = path.slice(cut + 1) || saved;
+        } else {
+          name = path || saved;
+        }
+      } else {
+        const a = document.createElement("a");
+        a.href = cached.url;
+        a.download = saved;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+      const done = t("roomMediaDownloadDone", { name, folder });
       status.textContent = done;
       announce(done);
-    }).catch((e: unknown) => {
+    })().catch((e: unknown) => {
       const fail = t("roomMediaDownloadFail",
         { name: display, error: friendly(e) });
       status.textContent = fail;
       announce(fail);
-    }).finally(() => { btn.disabled = false; });
+    }).finally(() => {
+      downloadingMedia.delete(guardKey);
+      btn.disabled = false;
+    });
   }
 
   // ---- media preview popup (portalled to <body>, like the room
@@ -2991,7 +3208,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
   importInput.accept = ".json,.md,application/json,text/markdown,text/plain";
   importInput.className = "hidden";
   let exportBusy = false;
-  async function exportChat(kind: "json" | "md") {
+  async function exportRoomChat(kind: "json" | "md") {
     const entry = active();
     if (!entry) { announce(t("roomNeedRoom")); return; }
     if (exportBusy) return;
@@ -3001,6 +3218,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     try {
       const all: RoomMessage[] = [];
       let after = 0;
+      let capped = false;
       for (let page = 0; page < 100; page++) {
         const checked = await rpc(store, "roomchat_check",
           { ...auth(entry), p_after_id: after, p_limit: 100 }) as
@@ -3010,10 +3228,21 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         status(t("roomExportBusy", { count: all.length }));
         if (batch.length < 100) break;
         after = batch[batch.length - 1].id;
+        // A full last page means history may continue past the
+        // 10,000-message export cap: probe one more message so
+        // the cap warning is only shown when it is true, and
+        // never present the cap as the whole room.
+        if (page === 99) {
+          const probe = await rpc(store, "roomchat_check",
+            { ...auth(entry), p_after_id: after, p_limit: 1 }) as
+            { messages: RoomMessage[] };
+          capped = (probe.messages || []).length > 0;
+        }
       }
       const title = displayTitle(entry);
       const at = new Date().toISOString();
       const name = roomExportFileName(title, kind);
+      const count = buildChatExport(title, all, at).messages.length;
       if (kind === "json") {
         downloadTextFile(name,
           JSON.stringify(buildChatExport(title, all, at), null, 2),
@@ -3023,7 +3252,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
           chatExportMarkdown(title, all, at),
           "text/markdown;charset=utf-8");
       }
-      announce(t("roomExportDone", { count: all.length, name }));
+      announce(t(capped ? "roomExportCapped" : "roomExportDone",
+        { count, name }));
     } catch (e) {
       announce(t("roomExportFail", { error: friendly(e) }));
     } finally {
@@ -3065,7 +3295,11 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
           ...auth(entry),
           p_body: importedMessageBody(parsed.messages[i], getUiLanguage()),
           p_reply_to: null,
-          p_client_id: `import-${session}-${i}`,
+          // Stable per file+room+importer: retrying after a
+          // failure continues, and re-importing the same file
+          // into the same room cannot double-post.
+          p_client_id: importClientId(
+            entry.room, entry.name, session, i),
         });
         state.done = i + 1;
         if (state.done % 10 === 0 || state.done === total) {
@@ -3093,8 +3327,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       state.busy = false;
     }
   }
-  function showImportPreview(parsed: ChatImport) {
-    importState = { parsed, session: rand(8), done: 0, busy: false };
+  function showImportPreview(parsed: ChatImport, fileHash: string) {
+    importState = { parsed, session: fileHash, done: 0, busy: false };
     importPreview.innerHTML = "";
     const head = document.createElement("p");
     head.className = "note";
@@ -3121,11 +3355,15 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       when.textContent = m.created_at ? ` · ${m.created_at}` : "";
       const body = document.createElement("div");
       body.className = "room-msg-body";
-      // Body and media both: hiding the attachment behind a
-      // caption made the preview claim less than the file holds.
-      body.textContent = [m.body,
-        m.mediaName ? `📎 ${m.mediaName}` : ""]
-        .filter(Boolean).join("\n");
+      // Quote, body and media all: hiding any of them made the
+      // preview claim less than the file holds.
+      body.textContent = [
+        m.replyTo ? `↩ #${m.replyTo}` : "",
+        m.body,
+        m.mediaName ? `📎 ${m.mediaName}${m.mediaSize
+          ? ` (${[m.mediaMime, formatBytes(m.mediaSize)]
+              .filter(Boolean).join(", ")})` : ""}` : "",
+      ].filter(Boolean).join("\n");
       row.append(who, when, body);
       list.appendChild(row);
     }
@@ -3169,7 +3407,14 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const parsed = parseChatImport(text);
     if (!parsed) { fail("roomImportBad"); return; }
     if (!parsed.total) { fail("roomImportEmpty"); return; }
-    showImportPreview(parsed);
+    // Canonical-content hash keys the stable import client ids:
+    // the same history re-imported into the same room posts
+    // nothing twice, whether it arrives as the .md or the .json
+    // export of that history.
+    const canonical = JSON.stringify([parsed.room, parsed.messages]);
+    const fileHash = (await sha256Hex(
+      new TextEncoder().encode(canonical).buffer as ArrayBuffer)).slice(0, 24);
+    showImportPreview(parsed, fileHash);
     announce(t("roomImportOk", {
       count: parsed.total,
       room: parsed.room
@@ -3177,8 +3422,8 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     }));
   });
   for (const [label, fn] of [
-    ["roomExportJson", () => void exportChat("json")],
-    ["roomExportMd", () => void exportChat("md")],
+    ["roomExportJson", () => void exportRoomChat("json")],
+    ["roomExportMd", () => void exportRoomChat("md")],
     ["roomImportChat", () => importInput.click()],
   ] as const) {
     const btn = document.createElement("button");
@@ -3298,8 +3543,7 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
       const link = entry?.links[memberName] || "";
       const card = checked && link
         ? `<div class="room-setup-card"><p class="note">${esc(t("roomSetupChoice", { name: acct.name }))}</p>` +
-          `<button class="btn btn-primary" type="button" data-setup-copy="${esc(acct.id)}" data-setup-mode="fast">${esc(t("roomSetupCopyFast"))}</button> ` +
-          `<button class="btn btn-secondary" type="button" data-setup-copy="${esc(acct.id)}" data-setup-mode="saver">${esc(t("roomSetupCopySaver"))}</button></div>`
+          `<button class="btn btn-primary" type="button" data-setup-copy="${esc(acct.id)}">${esc(t("roomSetupCopyBoth"))}</button></div>`
         : checked ? `<div class="room-setup-card"><p class="note">${esc(t("roomSetupPreparing"))}</p></div>` : "";
       return `<div><label class="room-bridge-row"><input type="checkbox" data-bridge-account="${esc(acct.id)}"` +
         `${checked ? " checked" : ""}${disabled ? " disabled" : ""}> ${esc(acct.name)}${note}</label>${card}</div>`;
@@ -3382,24 +3626,27 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     const name = bridgeNameFor(entry, account.name, account.id);
     const link = entry.links[name] || "";
     if (!link) { announce(t("roomSetupPreparing")); return; }
-    const mode = btn.dataset.setupMode === "fast" ? "fast" : "saver";
-    void copyText(setupInstruction(name, link, getUiLanguage(), mode))
+    void copyText(setupInstruction(name, link, getUiLanguage(), "both"))
       .then((ok) => announce(ok
         ? t("roomSetupCopied", { name: account.name })
         : t("roomSetupCopyFailed")));
   });
 
   // Generic AI agent: creates a normal room member and copies a
-  // run command for roomchat/agent/ai-worker.mjs. The API key is
-  // a placeholder the owner fills in locally — it never enters
-  // this app, the repo, or chat.
-  async function addAiAgent(mode: "fast" | "saver") {
+  // run command for roomchat/agent/ai-worker.mjs. One both-active
+  // mode, like account setup: resident standby plus a backup
+  // check every minute (`--both`). The API key is a placeholder
+  // the owner fills in locally — it never enters this app, the
+  // repo, or chat.
+  async function addAiAgent() {
     const entry = active();
     if (!entry) { announce(t("roomNeedRoom")); return; }
     const name = ($("room-ai-name") as HTMLInputElement).value.trim();
     const endpoint = ($("room-ai-endpoint") as HTMLInputElement).value.trim();
     const model = ($("room-ai-model") as HTMLInputElement).value.trim();
-    if (!name || !endpoint || !model || /\s/.test(name)) {
+    if (!NAME_RE.test(name) || !endpoint || !model ||
+        endpoint.length > 500 || model.length > 200 ||
+        /[\s\u0000-\u001f]/.test(model)) {
       announce(t("roomAiHint")); return;
     }
     try {
@@ -3414,20 +3661,19 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
         { ...auth(entry), p_member_name: name, p_role: "agent" }) as
         { token?: string };
       if (!data?.token) throw new Error("no token returned");
-      const link = inviteLink(entry, name, data.token);
+      const link = withSetupMode(inviteLink(entry, name, data.token), "both");
       entry.links[name] = link; persist(); membersSig = "";
       const cmd =
         `ROOM_INVITE=${shq(link)} AI_BASE_URL=${shq(endpoint)} ` +
         `AI_MODEL=${shq(model)} AI_API_KEY='ISI-KEY-KAMU' ` +
-        `node ai-worker.mjs${mode === "saver" ? " --once" : ""}` +
+        `node ai-worker.mjs --both` +
         `  # ambil ai-worker.mjs dari roomchat/agent/ di repo Muse Deck`;
       const ok = await copyText(cmd);
       announce(ok ? t("roomAiCopied", { name }) : cmd);
       void poll(true);
     } catch (e) { noteActionError(e); }
   }
-  $("room-ai-add-fast").addEventListener("click", () => void addAiAgent("fast"));
-  $("room-ai-add-saver").addEventListener("click", () => void addAiAgent("saver"));
+  $("room-ai-add").addEventListener("click", () => void addAiAgent());
 
   document.getElementById("room-advanced")?.addEventListener("toggle", () => {
     membersSig = "";
@@ -3519,13 +3765,6 @@ export function initRoomchat(getAccounts: () => Array<{ id: string; name: string
     localStorage.setItem(LS_PROMPTS, JSON.stringify(list.slice(0, 50))); renderPrompts();
   });
   renderPrompts();
-
-  $("export-chat").addEventListener("click", async () => {
-    const account = getAccounts().find((a) => a.active && !a.sleeping) ?? getAccounts().find((a) => !a.sleeping);
-    if (!account) { toast(t("broadcastNone")); return; }
-    toast(account.name);
-    try { await invoke("export_chat", { accountId: account.id }); } catch (e) { toast(String(e)); }
-  });
 
   // Ctrl+F find in account page (not while typing in the room).
   document.addEventListener("keydown", (e) => {

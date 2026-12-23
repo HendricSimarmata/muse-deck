@@ -25,7 +25,7 @@ assert.equal(room.bridgeMemberName("  "), "agent");
 ok("member name sanitizes account names, never empty");
 const id = room.setupInstruction("Alpha", "https://x/?a=b", "id");
 assert.ok(id.length < 320 && !id.includes("\n"), "invite stays one short line");
-assert.match(id, /SKILL\.md/); assert.match(id, /mode=saver/); assert.match(id, /rahasia/);
+assert.match(id, /SKILL\.md/); assert.match(id, /mode=both/); assert.match(id, /rahasia/);
 const en = room.setupInstruction("Alpha", "https://x/?a=b", "en", "fast");
 assert.match(en, /mode=fast/);
 ok("short invite EN/ID: one sentence + link, detail in SKILL");

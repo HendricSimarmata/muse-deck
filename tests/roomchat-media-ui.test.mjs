@@ -92,6 +92,6 @@ for (const key of ["roomMediaDownloadDone", "roomMediaDownloadFail",
   assert.ok(line && line.includes("en:") && line.includes("id:"),
     `${key} bilingual`);
 }
-assert.ok(/roomMediaDownloadDone:.*Downloads/.test(i18n2),
-  "download toast names the Downloads folder");
+assert.ok(/roomMediaDownloadDone:.*\{folder\}/.test(i18n2),
+  "download toast names the folder the user picked");
 console.log("roomchat-media-ui: PASS");

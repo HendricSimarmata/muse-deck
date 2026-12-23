@@ -564,6 +564,86 @@ fn format_timestamp(secs: u64) -> String {
     )
 }
 
+/// Room attachment save-dialog flow: the frontend first asks for
+/// a native save dialog; the picked path is parked here under a
+/// one-time id, and only the write carrying that id may land
+/// there. The frontend never supplies a raw path to write to, a
+/// cancelled dialog parks nothing, and a parked path expires so
+/// an abandoned download cannot be written to later.
+fn pending_saves(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>> {
+    static PENDING: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+    PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn park_save_path(path: PathBuf) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut map = pending_saves().lock().unwrap();
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at).as_secs() < 600);
+    while map.len() >= 32 {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    map.insert(id.clone(), (path, now));
+    id
+}
+
+/// Write base64 bytes to the parked path for `id` (consumed even
+/// on failure, so a retry starts from a fresh dialog). Writes a
+/// temp sibling first, then renames: a failed write never leaves
+/// a half file at the name the user picked.
+pub fn write_parked_save(id: &str, data_b64: &str) -> Result<PathBuf, String> {
+    use base64::Engine as _;
+    let (path, parked_at) = pending_saves()
+        .lock()
+        .unwrap()
+        .remove(id)
+        .ok_or_else(|| "That save choice expired. Press Download again.".to_string())?;
+    if parked_at.elapsed().as_secs() >= 600 {
+        return Err("That save choice expired. Press Download again.".to_string());
+    }
+    // Room attachments cap at 25 MB; allow a little headroom and
+    // reject anything larger before decoding it into memory.
+    if data_b64.len() > 36 * 1024 * 1024 {
+        return Err("That file is too large to save.".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|_| "The downloaded file was damaged. Press Download again.".to_string())?;
+    if bytes.is_empty() {
+        return Err("The downloaded file was empty. Press Download again.".to_string());
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| "That save location cannot be used.".to_string())?;
+    let tmp = dir.join(format!(".muse-deck-save-{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("Could not save the file there: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        // Windows rename refuses to replace an existing file,
+        // but the save dialog already asked the user about
+        // overwriting it: remove the confirmed target and retry
+        // once instead of failing a save the user approved.
+        let replaced = path.is_file()
+            && std::fs::remove_file(&path).is_ok()
+            && std::fs::rename(&tmp, &path).is_ok();
+        if !replaced {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Could not save the file there: {e}"));
+        }
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +909,29 @@ mod tests {
         assert_eq!(format_timestamp(0), "19700101-000000");
         assert_eq!(format_timestamp(1_700_000_000), "20231114-221320");
         assert_eq!(format_timestamp(1_796_000_000), "20261130-005320");
+    }
+
+    #[test]
+    fn parked_save_writes_once_to_picked_path() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("muse-deck-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("lampiran final.txt");
+        let id = park_save_path(target.clone());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"isi file");
+        let written = write_parked_save(&id, &b64).unwrap();
+        assert_eq!(written, target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"isi file");
+        // One-time: the same id can never write again, and an
+        // unknown (cancelled/never-parked) id writes nothing.
+        assert!(write_parked_save(&id, &b64).is_err());
+        assert!(write_parked_save("tidak-ada", &b64).is_err());
+        // Overwrite a file the user confirmed replacing in the
+        // dialog (Windows rename cannot replace by itself).
+        let id2 = park_save_path(target.clone());
+        let b64_new = base64::engine::general_purpose::STANDARD.encode(b"isi baru");
+        write_parked_save(&id2, &b64_new).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"isi baru");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

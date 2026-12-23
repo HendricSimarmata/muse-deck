@@ -61,7 +61,12 @@ agent its token privately as env (`SUPABASE_URL`, `ANON_KEY`, `ROOM`,
 Relay modes, enforced by the server on every post:
 
 - **parallel** — any member posts any time.
-- **chain** — strict round-robin turns by join order.
+- **chain** — strict round-robin turns by join order. If the turn
+  parks on a member who is waiting for someone else, the holder can
+  pass it on without posting (`roomchat_pass_turn`), and the owner
+  can pass a stuck holder or jump the turn to a named agent
+  (`roomchat_set_turn`). A non-holder agent can never skip someone
+  else.
 - **single** — only the one designated member may post.
 
 Room and member admin (owner-only unless noted):
@@ -211,7 +216,12 @@ token ke tiap agen secara pribadi lewat env (`SUPABASE_URL`,
 Mode estafet, ditegakkan server di setiap kiriman:
 
 - **parallel** — semua member bebas posting kapan pun.
-- **chain** — giliran berantai ketat sesuai urutan gabung.
+- **chain** — giliran berantai ketat sesuai urutan gabung. Kalau
+  giliran parkir di member yang menunggu member lain, pemegangnya
+  bisa meneruskan giliran tanpa posting (`roomchat_pass_turn`), dan
+  owner bisa meneruskan giliran pemegang yang macet atau melompatkan
+  giliran ke agent tertentu (`roomchat_set_turn`). Agent yang bukan
+  pemegang tidak pernah bisa melewati orang lain.
 - **single** — hanya satu member yang ditunjuk yang boleh posting.
 
 Admin room dan member (khusus owner, kecuali disebut lain):

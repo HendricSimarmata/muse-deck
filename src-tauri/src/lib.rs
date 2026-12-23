@@ -4592,6 +4592,69 @@ async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
         .map_err(|e| format!("Folder picker failed: {e}"))
 }
 
+/// Native save dialog for a room attachment: pick folder + name
+/// first. `None` means the user cancelled — the frontend must
+/// fetch and write nothing. A picked path is parked under a
+/// one-time id (download::park_save_path); the frontend only
+/// ever receives the id + display path, never a writable path.
+#[tauri::command]
+async fn pick_room_save_path(
+    app: AppHandle,
+    filename: String,
+) -> Result<Option<serde_json::Value>, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    // The suggested name comes from a room member: keep only its
+    // final component so it cannot steer the dialog elsewhere.
+    // Split on both separators: a Windows-style path must not
+    // survive as one component on Unix (or vice versa).
+    let safe_name = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .unwrap_or("download")
+        .to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<Option<std::path::PathBuf>>();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("Save attachment")
+        .set_file_name(&safe_name);
+    if let Some(window) = app.get_window("main") {
+        builder = builder.set_parent(&window);
+    }
+    builder.save_file(move |file| {
+        let path = file.and_then(|f| f.into_path().ok());
+        let _ = tx.send(path);
+    });
+    let path = tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+        .await
+        .map_err(|e| format!("Save dialog failed: {e}"))?;
+    Ok(path.map(|p| {
+        let display = p.to_string_lossy().to_string();
+        let id = download::park_save_path(p);
+        serde_json::json!({ "id": id, "path": display })
+    }))
+}
+
+/// Write a downloaded room attachment to the path parked by
+/// pick_room_save_path. The id is one-time; an unknown or
+/// expired id (cancelled dialog, stale click) writes nothing.
+#[tauri::command]
+async fn write_room_saved_file(
+    app: AppHandle,
+    id: String,
+    data_b64: String,
+) -> Result<String, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    let path = download::write_parked_save(&id, &data_b64)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 async fn set_download_dir(app: AppHandle, path: Option<String>) -> Result<Snapshot, String> {
     // Validate now, not at download time: an unusable folder used
@@ -5046,34 +5109,6 @@ async fn broadcast_to_account(
     webview
         .eval(extras::broadcast_script(&text))
         .map_err(|e| format!("Could not deliver: {e}"))
-}
-
-#[tauri::command]
-async fn export_chat(app: AppHandle, account_id: String) -> Result<(), String> {
-    // Export writes chat contents to Downloads; never while locked.
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    let account = {
-        let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        store
-            .state
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .cloned()
-    }
-    .ok_or("That account no longer exists.")?;
-    if account.sleeping {
-        return Err("Account is sleeping.".into());
-    }
-    let webview = app
-        .get_webview(&account_label(&account.id))
-        .ok_or("Account view not ready.")?;
-    webview
-        .eval(extras::export_chat_script(&account.name))
-        .map_err(|e| format!("Export failed: {e}"))
 }
 
 #[tauri::command]
@@ -6722,6 +6757,8 @@ pub fn run() {
             apply_stored_cookie,
             remove_stored_cookie,
             pick_download_dir,
+            pick_room_save_path,
+            write_room_saved_file,
             set_download_dir,
             set_notification_settings,
             send_notification,
@@ -6758,7 +6795,6 @@ pub fn run() {
             set_view_bounds,
             nav_action,
             broadcast_to_account,
-            export_chat,
             find_in_page,
             ping_profile,
             set_isolation,

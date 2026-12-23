@@ -19,6 +19,11 @@
 --     parallel : any non-observer member may post at any time.
 --     chain    : strict round-robin by join order; only the member
 --                whose turn it is may post, then the turn advances.
+--                Deadlock escape: roomchat_pass_turn lets the holder
+--                (or the owner moderator) advance without posting,
+--                and roomchat_set_turn lets the owner jump the turn
+--                to a named active agent. A non-holder agent can
+--                never skip someone else.
 --     single   : only the designated member may post.
 -- * Rooms can be closed (rooms.closed_at): post/join/add-member/
 --   set-mode/task-create are rejected, but history stays readable
@@ -883,6 +888,170 @@ begin
 
   return jsonb_build_object(
     'room', p_room, 'mode', p_mode, 'designated', v_designated_name
+  );
+end;
+$$;
+
+-- Chain deadlock escape: advance the turn without posting. The turn
+-- can park on a member who is waiting for another member (the room's
+-- agreed speaking order differs from server join order), and then
+-- nobody may post. Only the current holder may pass their own turn;
+-- the owner moderator may pass anyone's (e.g. a stuck/offline
+-- holder, or a legacy turn parked on an observer/revoked/null).
+-- A non-holder agent can never skip someone else, and observers,
+-- revoked members, and closed rooms are rejected. Passing moves to
+-- the next active agent by join order, wrapping (a sole agent passes
+-- to themselves, exactly like posting). No message is inserted:
+-- clients observe the new turn via roomchat_room_info / join.
+--
+-- p_expected_turn is the compare-and-swap guard clients should
+-- always send: the turn holder name the caller saw. Under the room
+-- row lock, a mismatch raises "turn changed" instead of advancing,
+-- so a retry after a lost response and two concurrent passes
+-- (holder + owner) advance the turn exactly once, never twice.
+-- Empty string means "I saw a null turn" (the null-repair CAS:
+-- a retry/concurrency then raises instead of skipping the
+-- first agent); null alone = unguarded (an owner retry then
+-- advances again).
+-- There is deliberately no pass-count cap: every pass needs the
+-- holder's or owner's token and only moves one step in join order,
+-- so it cannot skip or starve anyone beyond the holder's own choice.
+create or replace function public.roomchat_pass_turn(
+  p_room text, p_name text, p_token text, p_expected_turn text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_room public.rooms%rowtype;
+  v_role text;
+  v_prev_name text;
+  v_next_id uuid;
+  v_next_name text;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  v_room := public.roomchat__lock_open_room(a.room_id);
+
+  -- Re-read the caller under the lock: a revoke/role change that
+  -- raced the auth above must not let a stale holder/owner pass.
+  select role into v_role from public.members
+   where id = a.member_id and revoked_at is null;
+  if v_role is null then
+    raise exception 'roomchat: invalid room, name, or token'
+      using errcode = 'P0001';
+  end if;
+  if v_role = 'observer' then
+    raise exception 'roomchat: observers cannot pass the turn'
+      using errcode = 'P0001';
+  end if;
+  if v_room.relay_mode <> 'chain' then
+    raise exception 'roomchat: pass_turn only works in chain mode'
+      using errcode = 'P0001';
+  end if;
+
+  select name into v_prev_name from public.members
+   where id = v_room.turn_member_id;
+  if p_expected_turn is not null
+     and nullif(p_expected_turn, '') is distinct from v_prev_name then
+    raise exception
+      'roomchat: turn changed (now %); re-check before passing',
+      coalesce(v_prev_name, 'nobody') using errcode = 'P0001';
+  end if;
+  if v_role <> 'owner'
+     and v_room.turn_member_id is distinct from a.member_id then
+    raise exception 'roomchat: not your turn (chain mode, waiting for %)',
+      coalesce(v_prev_name, 'nobody') using errcode = 'P0001';
+  end if;
+  if not exists (select 1 from public.members
+                  where room_id = a.room_id and role = 'agent'
+                    and revoked_at is null) then
+    raise exception 'roomchat: no active agent can take the turn'
+      using errcode = 'P0001';
+  end if;
+
+  if v_room.turn_member_id is null then
+    -- Repair a parked null turn (owner only reaches here: a null
+    -- turn is nobody's, so the holder check above rejected agents).
+    select id, name into v_next_id, v_next_name from public.members
+     where room_id = a.room_id and role = 'agent'
+       and revoked_at is null
+     order by position asc limit 1;
+    update public.rooms set turn_member_id = v_next_id
+     where id = a.room_id;
+  else
+    v_next_name := public.roomchat__advance_chain(
+      a.room_id, v_room.turn_member_id);
+  end if;
+
+  return jsonb_build_object(
+    'room', p_room, 'mode', 'chain',
+    'previous_turn', v_prev_name, 'turn', v_next_name
+  );
+end;
+$$;
+
+-- Owner-only: set the chain turn to a named member explicitly (the
+-- direct jump when the agreed order differs from join order, or the
+-- holder is offline). The target must be an active agent: never an
+-- observer (cannot post), a revoked member (cannot auth), or the
+-- owner (a turn parked on the owner would open the relay gate).
+-- Idempotent: setting the turn to its current holder succeeds and
+-- changes nothing, so retries are safe. Chain mode only; a closed
+-- room is rejected. Returns the same shape as roomchat_pass_turn.
+create or replace function public.roomchat_set_turn(
+  p_room text, p_name text, p_token text, p_member_name text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  a record;
+  v_room public.rooms%rowtype;
+  v_role text;
+  v_target public.members%rowtype;
+  v_prev_name text;
+begin
+  select * into a from public.roomchat__auth(p_room, p_name, p_token);
+  if a.member_role <> 'owner' then
+    raise exception 'roomchat: only the room owner can set the turn'
+      using errcode = 'P0001';
+  end if;
+  v_room := public.roomchat__lock_open_room(a.room_id);
+
+  -- Re-check ownership under the lock (revoke/role-change race).
+  select role into v_role from public.members
+   where id = a.member_id and revoked_at is null;
+  if v_role is distinct from 'owner' then
+    raise exception 'roomchat: only the room owner can set the turn'
+      using errcode = 'P0001';
+  end if;
+  if v_room.relay_mode <> 'chain' then
+    raise exception 'roomchat: set_turn only works in chain mode'
+      using errcode = 'P0001';
+  end if;
+
+  select * into v_target from public.members
+   where room_id = a.room_id and name = p_member_name
+     and role = 'agent' and revoked_at is null;
+  if not found then
+    raise exception
+      'roomchat: turn can only be set to an active agent in this room'
+      using errcode = '22023';
+  end if;
+
+  select name into v_prev_name from public.members
+   where id = v_room.turn_member_id;
+  update public.rooms set turn_member_id = v_target.id
+   where id = a.room_id;
+
+  return jsonb_build_object(
+    'room', p_room, 'mode', 'chain',
+    'previous_turn', v_prev_name, 'turn', v_target.name
   );
 end;
 $$;
@@ -2132,6 +2301,8 @@ revoke execute on function
   public.roomchat_add_member(text, text, text, text, text),
   public.roomchat_join(text, text, text),
   public.roomchat_set_mode(text, text, text, text, text),
+  public.roomchat_pass_turn(text, text, text, text),
+  public.roomchat_set_turn(text, text, text, text),
   public.roomchat_post(text, text, text, text, bigint, text),
   public.roomchat_check(text, text, text, bigint, integer),
   public.roomchat_task_create(text, text, text, text, text, text),
@@ -2163,6 +2334,8 @@ grant execute on function
   public.roomchat_add_member(text, text, text, text, text),
   public.roomchat_join(text, text, text),
   public.roomchat_set_mode(text, text, text, text, text),
+  public.roomchat_pass_turn(text, text, text, text),
+  public.roomchat_set_turn(text, text, text, text),
   public.roomchat_post(text, text, text, text, bigint, text),
   public.roomchat_check(text, text, text, bigint, integer),
   public.roomchat_task_create(text, text, text, text, text, text),
