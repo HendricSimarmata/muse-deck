@@ -380,6 +380,8 @@ class MainActivity : AppCompatActivity() {
     private val appliedIsolationScript = mutableMapOf<WebView, String>()
     private val autoApproveHandlers =
         mutableMapOf<WebView, ScriptHandler>()
+    private val chatEnterHandlers =
+        mutableMapOf<WebView, ScriptHandler>()
     // Auto-approve: kartu menunggu pilihan percaya, kartu yang
     // sudah di-auto-klik sesi ini (sekali per kartu), klik yang
     // disetujui Kotlin dan menunggu konfirmasi halaman, log klik.
@@ -407,7 +409,9 @@ class MainActivity : AppCompatActivity() {
     private enum class DeckTab {
         CHAT, ACCOUNTS, PROJECTS, FILES, PRIVACY, SETTINGS
     }
+    private enum class SettingsSubTab { GENERAL, CHAT }
     private var currentTab: DeckTab = DeckTab.CHAT
+    private var currentSettingsSubTab: SettingsSubTab = SettingsSubTab.GENERAL
     private var chatPage: LinearLayout? = null
     private var accountsPage: LinearLayout? = null
     private var projectsPage: LinearLayout? = null
@@ -2870,13 +2874,56 @@ class MainActivity : AppCompatActivity() {
         updateManageProfilesLabel()
     }
 
-    /** Layar Setelan: semua pengaturan lama, teks utuh. */
+    /** Layar Setelan: tab Umum (semua pengaturan lama) + tab Chat (baris baru & kirim). */
     private fun buildSettingsPage(): ScrollView {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(10), dp(16), dp(24))
         }
         content.addView(pageTitle(s("Setelan", "Settings")))
+
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundedBg(fillControl, 12)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        val generalTabBtn = TextView(this).apply {
+            text = s("Umum", "General")
+            textSize = 15f
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            isSingleLine = false
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+        val chatTabBtn = TextView(this).apply {
+            text = s("Chat", "Chat")
+            textSize = 15f
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            isSingleLine = false
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+        tabBar.addView(generalTabBtn)
+        tabBar.addView(chatTabBtn)
+        content.addView(tabBar)
+
+        val generalPane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
         val rows: List<Pair<String, () -> Unit>> = listOf(
             s(
                 "Jalur internet / VPN (tab Privasi)",
@@ -2918,9 +2965,9 @@ class MainActivity : AppCompatActivity() {
             }
         )
         for ((text, action) in rows) {
-            content.addView(menuRow(text, action))
+            generalPane.addView(menuRow(text, action))
         }
-        content.addView(
+        generalPane.addView(
             label(
                 "Muse Deck ${BuildConfig.VERSION_NAME}",
                 13f, color = inkSecondary
@@ -2929,6 +2976,156 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(18), 0, 0)
             }
         )
+        content.addView(generalPane)
+
+        val chatPane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        chatPane.addView(
+            label(
+                s(
+                    "Baris baru & kirim di chat Muse",
+                    "New line & send in Muse chat"
+                ),
+                16f,
+                bold = true,
+                color = ink
+            ).apply {
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+        )
+        chatPane.addView(
+            label(
+                s(
+                    "Pilih cara menambah baris baru dan mengirim pesan untuk chat setiap akun Muse. Langsung aktif tanpa memuat ulang halaman.",
+                    "Choose how new lines and sending work in every Muse account chat. Takes effect right away without reloading."
+                ),
+                14f,
+                color = inkSecondary
+            ).apply {
+                setPadding(dp(4), 0, dp(4), dp(12))
+            }
+        )
+        val chatModeList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        chatPane.addView(chatModeList)
+        content.addView(chatPane)
+
+        fun renderChatModeCards() {
+            chatModeList.removeAllViews()
+            val currentMode = store.chatEnterMode
+            val options = listOf(
+                Triple(
+                    CHAT_ENTER_MODE_DOUBLE_ENTER,
+                    s(
+                        "Enter 1x baris baru, Enter 2x kirim",
+                        "1x Enter new line, 2x Enter send"
+                    ),
+                    s(
+                        "Cara saat ini (Android): tekan Enter 1x untuk baris baru ke bawah, tekan Enter 2x cepat untuk mengirim (jeda sebentar untuk baris kosong).",
+                        "Current Android way: press Enter once for a new line, press Enter twice quickly to send (pause briefly for a blank line)."
+                    )
+                ),
+                Triple(
+                    CHAT_ENTER_MODE_CTRL_ENTER,
+                    s(
+                        "Enter baris baru, Ctrl+Enter kirim",
+                        "Enter new line, Ctrl+Enter send"
+                    ),
+                    s(
+                        "Cocok untuk tablet/keyboard fisik: tekan Enter untuk baris baru, tekan Ctrl+Enter untuk mengirim.",
+                        "Great for tablets/hardware keyboards: press Enter for a new line, Ctrl+Enter to send."
+                    )
+                ),
+                Triple(
+                    CHAT_ENTER_MODE_DEFAULT,
+                    s(
+                        "Cara sebelumnya (bawaan Muse)",
+                        "Previous way (Muse default)"
+                    ),
+                    s(
+                        "Perilaku asli Muse: tekan Enter langsung mengirim pesan, Shift+Enter untuk baris baru.",
+                        "Original Muse behavior: press Enter to send immediately, Shift+Enter for a new line."
+                    )
+                )
+            )
+            for ((mode, title, desc) in options) {
+                val selected = currentMode == mode
+                val cardView = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundedBg(
+                        card,
+                        14,
+                        strokeColor = if (selected) accent else hairline
+                    )
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                    minimumHeight = dp(64)
+                    isClickable = true
+                    isFocusable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(10) }
+                    setOnClickListener {
+                        if (store.chatEnterMode != mode) {
+                            store.chatEnterMode = mode
+                            refreshChatEnterScripts()
+                        }
+                        renderChatModeCards()
+                        val msg = when (mode) {
+                            CHAT_ENTER_MODE_DOUBLE_ENTER -> s(
+                                "Chat Muse: Enter 1x baris baru, Enter 2x kirim.",
+                                "Muse chat: 1x Enter new line, 2x Enter send."
+                            )
+                            CHAT_ENTER_MODE_CTRL_ENTER -> s(
+                                "Chat Muse: Enter baris baru, Ctrl+Enter kirim.",
+                                "Muse chat: Enter new line, Ctrl+Enter send."
+                            )
+                            else -> s(
+                                "Chat Muse kembali ke cara sebelumnya (bawaan Muse).",
+                                "Muse chat restored to previous way (Muse default)."
+                            )
+                        }
+                        toast(msg)
+                    }
+                }
+                cardView.addView(
+                    label(
+                        if (selected) "$title  ✓" else title,
+                        15f,
+                        bold = true,
+                        color = if (selected) accent else ink
+                    )
+                )
+                cardView.addView(
+                    label(desc, 13f, color = inkSecondary).apply {
+                        setPadding(0, dp(4), 0, 0)
+                    }
+                )
+                chatModeList.addView(cardView)
+            }
+        }
+
+        fun applySettingsSubTab(tab: SettingsSubTab) {
+            currentSettingsSubTab = tab
+            val generalActive = tab == SettingsSubTab.GENERAL
+            generalPane.visibility = if (generalActive) View.VISIBLE else View.GONE
+            chatPane.visibility = if (generalActive) View.GONE else View.VISIBLE
+            generalTabBtn.background = if (generalActive) roundedBg(card, 10) else null
+            generalTabBtn.setTextColor(if (generalActive) ink else inkSecondary)
+            generalTabBtn.setTypeface(null, if (generalActive) Typeface.BOLD else Typeface.NORMAL)
+            chatTabBtn.background = if (!generalActive) roundedBg(card, 10) else null
+            chatTabBtn.setTextColor(if (!generalActive) ink else inkSecondary)
+            chatTabBtn.setTypeface(null, if (!generalActive) Typeface.BOLD else Typeface.NORMAL)
+            if (!generalActive) renderChatModeCards()
+        }
+
+        generalTabBtn.setOnClickListener { applySettingsSubTab(SettingsSubTab.GENERAL) }
+        chatTabBtn.setOnClickListener { applySettingsSubTab(SettingsSubTab.CHAT) }
+        renderChatModeCards()
+        applySettingsSubTab(currentSettingsSubTab)
+
         return ScrollView(this).apply {
             setBackgroundColor(canvas)
             isFillViewport = true
@@ -14299,6 +14496,7 @@ class MainActivity : AppCompatActivity() {
         isolationHandlers.keys.removeAll { it !in webViews.values }
         downloadNameHandlers.keys.removeAll { it !in webViews.values }
         autoApproveHandlers.keys.removeAll { it !in webViews.values }
+        chatEnterHandlers.keys.removeAll { it !in webViews.values }
         appliedIsolationScript.keys.removeAll {
             it !in webViews.values && it != popupWebView
         }
@@ -14834,6 +15032,8 @@ class MainActivity : AppCompatActivity() {
                 AutoApproveBridge(accountId), "MuseDeckApprove"
             )
             installAutoApproveScript(web, accountId)
+            // Chat Muse: Enter 1x baris baru, Enter 2x cepat kirim.
+            installChatEnterScript(web)
         }
         installDownloadNameCapture(web)
         installMediaLongPress(web, accountId)
@@ -16159,6 +16359,19 @@ class MainActivity : AppCompatActivity() {
                         ), null
                     )
                 }
+                if (!WebViewFeature.isFeatureSupported(
+                        WebViewFeature.DOCUMENT_START_SCRIPT
+                    )
+                ) {
+                    view.evaluateJavascript(
+                        chatEnterInitScript(store.chatEnterMode),
+                        null
+                    )
+                }
+                view.evaluateJavascript(
+                    chatEnterUpdateScript(store.chatEnterMode),
+                    null
+                )
             }
             flushCookies()
             touchAccount(accountId, url)
@@ -17215,6 +17428,32 @@ class MainActivity : AppCompatActivity() {
                 ),
                 setOf("https://muse.ai", "https://*.muse.ai")
             )
+    }
+
+    private fun installChatEnterScript(web: WebView) {
+        if (!WebViewFeature.isFeatureSupported(
+                WebViewFeature.DOCUMENT_START_SCRIPT
+            )
+        ) {
+            return
+        }
+        chatEnterHandlers.remove(web)?.remove()
+        chatEnterHandlers[web] = WebViewCompat
+            .addDocumentStartJavaScript(
+                web,
+                chatEnterInitScript(store.chatEnterMode),
+                setOf("https://muse.ai", "https://*.muse.ai")
+            )
+    }
+
+    /** Dorong perubahan mode Enter ke semua WebView akun yang terbuka tanpa reload. */
+    private fun refreshChatEnterScripts() {
+        val mode = store.chatEnterMode
+        val update = chatEnterUpdateScript(mode)
+        for (web in webViews.values) {
+            installChatEnterScript(web)
+            web.evaluateJavascript(update, null)
+        }
     }
 
     /**
@@ -18525,6 +18764,7 @@ class MainActivity : AppCompatActivity() {
         isolationHandlers.keys.removeAll { it !in webViews.values }
         downloadNameHandlers.keys.removeAll { it !in webViews.values }
         autoApproveHandlers.keys.removeAll { it !in webViews.values }
+        chatEnterHandlers.keys.removeAll { it !in webViews.values }
         appliedIsolationScript.keys.removeAll {
             it !in webViews.values && it != popupWebView
         }

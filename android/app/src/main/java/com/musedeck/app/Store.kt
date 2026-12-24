@@ -497,6 +497,20 @@ class Store(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_SOUND, value).apply()
 
     /**
+     * Mode tombol Enter di chat setiap akun Muse:
+     * `"double_enter"` (bawaan Android: 1x baris baru, 2x kirim),
+     * `"ctrl_enter"` (Enter baris baru, Ctrl+Enter kirim), atau
+     * `"default"` (cara sebelumnya / bawaan Muse).
+     */
+    var chatEnterMode: String
+        get() = normalizeChatEnterMode(
+            prefs.getString(KEY_CHAT_ENTER_MODE, CHAT_ENTER_MODE_DOUBLE_ENTER)
+        )
+        set(value) = prefs.edit()
+            .putString(KEY_CHAT_ENTER_MODE, normalizeChatEnterMode(value))
+            .apply()
+
+    /**
      * Notifikasi radar agent: selesai / diduga macet / menunggu
      * persetujuan. Bawaan menyala (tetap butuh izin notifikasi
      * Android); ketuk notifikasi hanya membuka akunnya —
@@ -861,5 +875,6 @@ class Store(context: Context) {
         private const val KEY_AUTO_APPROVE_LOG = "autoApproveLog"
         private const val KEY_FOLDERS = "accountFolders"
         private const val KEY_PROJECTS = "projects"
+        private const val KEY_CHAT_ENTER_MODE = "chatEnterMode"
     }
 }

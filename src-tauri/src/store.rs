@@ -237,6 +237,12 @@ pub struct State {
     /// Projects with saved side chats, in display order.
     #[serde(default)]
     pub projects: Vec<Project>,
+    /// Muse account chat Enter-key mode:
+    /// `"ctrl_enter"` (desktop default: Enter = newline, Ctrl+Enter = send),
+    /// `"double_enter"` (Enter 1x = newline, Enter 2x = send), or
+    /// `"default"` (previous Muse behavior: Enter = send, Shift+Enter = newline).
+    #[serde(default = "default_chat_enter_mode")]
+    pub chat_enter_mode: String,
 }
 
 /// One activity-log entry. `ts` is unix seconds; `account_id` is
@@ -375,6 +381,10 @@ fn default_zoom() -> f64 {
     1.0
 }
 
+fn default_chat_enter_mode() -> String {
+    crate::chatenter::MODE_CTRL_ENTER.to_string()
+}
+
 impl Default for State {
     fn default() -> Self {
         State {
@@ -407,6 +417,7 @@ impl Default for State {
             auto_approve_log: Vec::new(),
             folders: Vec::new(),
             projects: Vec::new(),
+            chat_enter_mode: default_chat_enter_mode(),
         }
     }
 }

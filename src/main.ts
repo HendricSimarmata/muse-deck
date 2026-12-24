@@ -177,6 +177,7 @@ interface Snapshot {
   zoom: number;
   checkUpdates: boolean;
   closeToTray: boolean;
+  chatEnterMode: string;
   hotkey: string;
   lockEnabled: boolean;
   autoLockMinutes: number;
@@ -1634,6 +1635,13 @@ function render(snap: Snapshot, force = false) {
   };
   setChecked("set-check-updates", snap.checkUpdates);
   setChecked("set-close-tray", snap.closeToTray);
+  document
+    .querySelectorAll<HTMLInputElement>('input[name="chat-enter-mode"]')
+    .forEach((radio) => {
+      const selected = radio.value === (snap.chatEnterMode || "ctrl_enter");
+      if (force || document.activeElement !== radio) radio.checked = selected;
+      radio.closest(".choice-card")?.classList.toggle("active", selected);
+    });
   setSelect("set-hotkey", snap.hotkey);
   setSelect("set-auto-lock", String(snap.autoLockMinutes));
   document
@@ -5272,6 +5280,48 @@ function wireEvents() {
 
 
   // App settings, backup, lock, leak test, updates.
+  const setSettingsSubTab = (tab: "general" | "chat") => {
+    document
+      .querySelectorAll<HTMLButtonElement>(".settings-tab-btn")
+      .forEach((btn) => {
+        const active = btn.dataset.settingsTab === tab;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
+      });
+    $("settings-tab-general").classList.toggle("hidden", tab !== "general");
+    $("settings-tab-chat").classList.toggle("hidden", tab !== "chat");
+  };
+  document
+    .querySelectorAll<HTMLButtonElement>(".settings-tab-btn")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.settingsTab === "chat" ? "chat" : "general";
+        setSettingsSubTab(tab);
+      });
+    });
+
+  document
+    .querySelectorAll<HTMLInputElement>('input[name="chat-enter-mode"]')
+    .forEach((radio) => {
+      radio.addEventListener("change", () => {
+        if (!radio.checked) return;
+        const mode = radio.value;
+        document
+          .querySelectorAll<HTMLInputElement>('input[name="chat-enter-mode"]')
+          .forEach((other) => {
+            other.closest(".choice-card")?.classList.toggle("active", other === radio);
+          });
+        void serializeSettings(async () => {
+          try {
+            await invoke("set_chat_enter_mode", { mode });
+          } catch (error) {
+            fail(error);
+            if (snapshot) render(snapshot, true);
+          }
+        });
+      });
+    });
+
   const applyAppSettings = () => serializeSettings(async () => {
     try {
       await invoke("set_app_settings", {
@@ -5285,7 +5335,12 @@ function wireEvents() {
       if (snapshot) render(snapshot, true);
     }
   });
-  for (const id of ["set-check-updates", "set-close-tray", "set-hotkey", "set-auto-lock"]) {
+  for (const id of [
+    "set-check-updates",
+    "set-close-tray",
+    "set-hotkey",
+    "set-auto-lock",
+  ]) {
     $(id).addEventListener("change", applyAppSettings);
   }
 

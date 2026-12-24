@@ -2,6 +2,7 @@ mod altroute;
 mod autoapprove;
 mod autofill;
 mod backup;
+mod chatenter;
 mod cookie;
 mod diag;
 mod download;
@@ -328,6 +329,7 @@ struct Snapshot {
     zoom: f64,
     check_updates: bool,
     close_to_tray: bool,
+    chat_enter_mode: String,
     hotkey: String,
     lock_enabled: bool,
     auto_lock_minutes: u32,
@@ -414,6 +416,7 @@ fn sanitize_loaded_state(state: &mut store::State) {
     if !matches!(state.theme.as_str(), "auto" | "light" | "dark") {
         state.theme = "auto".to_string();
     }
+    state.chat_enter_mode = chatenter::normalize_mode(&state.chat_enter_mode).to_string();
     state.sanitize_activity();
     if !matches!(
         state.hotkey.as_str(),
@@ -610,6 +613,38 @@ fn refresh_auto_approve(app: &AppHandle, account_id: &str) {
     };
     if let Some(webview) = app.get_webview(&account_label(account_id)) {
         let _ = webview.eval(autoapprove::update_script(enabled, test_home_active()));
+    }
+}
+
+/// Push the desktop chat-Enter mode (`ctrl_enter`, `double_enter`, or `default`)
+/// into one open account webview without recreating or reloading it.
+fn refresh_chat_enter(app: &AppHandle, account_id: &str) {
+    let mode = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.chat_enter_mode.clone()
+    };
+    if let Some(webview) = app.get_webview(&account_label(account_id)) {
+        let _ = webview.eval(chatenter::update_script(&mode, test_home_active()));
+    }
+}
+
+/// Push the desktop chat-Enter mode into every currently open
+/// account webview (Settings -> Chat change, backup import).
+fn refresh_all_chat_enter(app: &AppHandle) {
+    let (mode, ids): (String, Vec<String>) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        (
+            store.state.chat_enter_mode.clone(),
+            store.state.accounts.iter().map(|a| a.id.clone()).collect(),
+        )
+    };
+    let script = chatenter::update_script(&mode, test_home_active());
+    for id in ids {
+        if let Some(webview) = app.get_webview(&account_label(&id)) {
+            let _ = webview.eval(script.clone());
+        }
     }
 }
 
@@ -924,6 +959,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         zoom: store.state.zoom,
         check_updates: store.state.check_updates,
         close_to_tray: store.state.close_to_tray,
+        chat_enter_mode: store.state.chat_enter_mode.clone(),
         hotkey: store.state.hotkey.clone(),
         lock_enabled: store.state.lock_enabled,
         auto_lock_minutes: store.state.auto_lock_minutes,
@@ -1402,7 +1438,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         let store = state.store.lock().unwrap();
         (
             format!(
-                "{}{}{}{}{}",
+                "{}{}{}{}{}{}",
                 isolation::init_script(&current_effective_for(&store, &account.id)),
                 autofill::init_script(
                     account.email.as_deref(),
@@ -1413,7 +1449,10 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 radar::init_script(),
                 // Auto-approve detection; only the on/off flag is
                 // seeded, trust lists never enter the page.
-                autoapprove::init_script(account.auto_approve.enabled, test_home_active(),)
+                autoapprove::init_script(account.auto_approve.enabled, test_home_active()),
+                // Desktop chat composer Enter-key mode (ctrl_enter /
+                // double_enter / default), muse.ai account pages only.
+                chatenter::init_script(&store.state.chat_enter_mode, test_home_active()),
             ),
             store.state.zoom,
         )
@@ -1724,6 +1763,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 // Heal a stale auto-approve flag seed the same way:
                 // the stored per-account setting wins on every load.
                 refresh_auto_approve(&app_load, &account_id);
+                // Re-assert the desktop chat-Enter preference on load.
+                refresh_chat_enter(&app_load, &account_id);
                 emit_state(&app_load);
             }
         });
@@ -5618,6 +5659,22 @@ async fn set_app_settings(
     Ok(snapshot(&app))
 }
 
+#[tauri::command]
+async fn set_chat_enter_mode(app: AppHandle, mode: String) -> Result<Snapshot, String> {
+    if !chatenter::is_valid_mode(&mode) {
+        return Err("Unknown chat Enter mode.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.chat_enter_mode = mode;
+        store.save_state()?;
+    }
+    refresh_all_chat_enter(&app);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
 fn register_hotkeys(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let manager = app.global_shortcut();
@@ -6233,6 +6290,7 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
                 let _ = webview.set_zoom(zoom);
             }
         }
+        refresh_all_chat_enter(&app);
     }
     emit_state(&app);
     toast(
@@ -7057,6 +7115,7 @@ pub fn run() {
             pick_conf_file,
             open_external,
             set_app_settings,
+            set_chat_enter_mode,
             set_lock_password,
             unlock_app,
             lock_now,

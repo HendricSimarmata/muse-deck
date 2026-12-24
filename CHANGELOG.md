@@ -3,8 +3,16 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
-## Unreleased
+## v0.4.2
 
+- **Muse chat Enter-key modes + Settings Chat tab (desktop +
+  Android)**: choose how new lines and sending work across every
+  Muse account chat under **Settings → Chat** (live update, no
+  webview reload or lost draft). Pick **Enter new line, Ctrl+Enter
+  send** (desktop default), **1x Enter new line, 2x Enter send**
+  (Android default, supporting soft-keyboard IME and pausing for a
+  blank line), or **Previous way (Muse default)** (Enter sends,
+  Shift+Enter adds a new line).
 - **Project labels, status + decision notes (desktop +
   Android)**: saved side chats can carry free-form labels
   (automatic colour per label; tap a label or use the filter

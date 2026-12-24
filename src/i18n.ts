@@ -426,6 +426,50 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Close button hides to tray (instead of quitting)",
     id: "Tombol tutup menyembunyikan ke tray (bukan keluar)",
   },
+  settingsTabsLabel: {
+    en: "Settings sections",
+    id: "Bagian pengaturan",
+  },
+  settingsTabGeneral: {
+    en: "General",
+    id: "Umum",
+  },
+  settingsTabChat: {
+    en: "Chat",
+    id: "Chat",
+  },
+  chatEnterTitle: {
+    en: "New line & send in Muse chat",
+    id: "Baris baru & kirim di chat Muse",
+  },
+  chatEnterIntro: {
+    en: "Choose how the Enter key works in every Muse account chat. Takes effect right away without reloading.",
+    id: "Pilih cara menambah baris baru dan mengirim pesan di chat setiap akun Muse. Langsung aktif tanpa memuat ulang halaman.",
+  },
+  chatEnterCtrlTitle: {
+    en: "Enter new line, Ctrl+Enter send",
+    id: "Enter baris baru, Ctrl+Enter kirim",
+  },
+  chatEnterCtrlDesc: {
+    en: "Current PC way: press Enter for a new line, Ctrl+Enter (Cmd+Enter on macOS) to send.",
+    id: "Cara saat ini (PC): tekan Enter untuk baris baru, Ctrl+Enter (Cmd+Enter di macOS) untuk mengirim.",
+  },
+  chatEnterDoubleTitle: {
+    en: "1x Enter new line, 2x Enter send",
+    id: "Enter 1x baris baru, Enter 2x kirim",
+  },
+  chatEnterDoubleDesc: {
+    en: "Press Enter once for a new line; press Enter twice quickly to send (pause briefly for a blank line).",
+    id: "Tekan Enter 1x untuk baris baru; tekan Enter 2x cepat untuk mengirim (jeda sebentar untuk baris kosong).",
+  },
+  chatEnterDefaultTitle: {
+    en: "Previous way (Muse default)",
+    id: "Cara sebelumnya (bawaan Muse)",
+  },
+  chatEnterDefaultDesc: {
+    en: "Original Muse behavior: press Enter to send immediately, Shift+Enter for a new line.",
+    id: "Perilaku asli Muse: tekan Enter langsung mengirim pesan, Shift+Enter untuk baris baru.",
+  },
   hotkeyLabel: { en: "Global hotkey: toggle VPN", id: "Hotkey global: nyala/matikan VPN" },
   off: { en: "Off", id: "Mati" },
   exportBackup: { en: "Export backup…", id: "Ekspor backup…" },

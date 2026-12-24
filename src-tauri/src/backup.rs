@@ -256,6 +256,7 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     if !matches!(state.theme.as_str(), "auto" | "light" | "dark") {
         state.theme = "auto".to_string();
     }
+    state.chat_enter_mode = crate::chatenter::normalize_mode(&state.chat_enter_mode).to_string();
     // Activity entries: known kinds and clean machine-label
     // details only, capped — a backup must not smuggle arbitrary
     // strings into the shell. Account ids may legitimately point

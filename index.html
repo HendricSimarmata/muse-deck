@@ -256,6 +256,11 @@
 
     <!-- Settings panel -->
     <section id="panel-settings" class="panel hidden" data-i18n-aria="appBackupLock" aria-label="App, backup &amp; lock">
+      <div class="segmented settings-tabs" role="tablist" data-i18n-aria="settingsTabsLabel" aria-label="Settings sections">
+        <button id="settings-tab-btn-general" class="seg settings-tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="settings-tab-general" data-settings-tab="general" data-i18n="settingsTabGeneral">General</button>
+        <button id="settings-tab-btn-chat" class="seg settings-tab-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-tab-chat" data-settings-tab="chat" data-i18n="settingsTabChat">Chat</button>
+      </div>
+      <div id="settings-tab-general" class="settings-tab-pane" role="tabpanel" aria-labelledby="settings-tab-btn-general">
       <details id="app-box" open>
         <summary data-i18n="appBackupLock">App, backup &amp; lock</summary>
         <label class="field-label" data-i18n="themeLabel">Theme</label>
@@ -342,6 +347,34 @@
         <p class="note" data-i18n="quotaNote">Muse does not offer a stable way for other apps to read account quota/credits, so Muse Deck shows session status and last active instead of inventing numbers.</p>
         <p class="note" id="lock-note">App lock is off. While locked, account pages are hidden and account traffic is blocked until you unlock.</p>
       </details>
+      </div>
+      <div id="settings-tab-chat" class="settings-tab-pane hidden" role="tabpanel" aria-labelledby="settings-tab-btn-chat">
+        <h3 class="settings-chat-title" data-i18n="chatEnterTitle">New line &amp; send in Muse chat</h3>
+        <p class="note" data-i18n="chatEnterIntro">Choose how the Enter key works in every Muse account chat. Takes effect right away without reloading.</p>
+        <div id="chat-enter-modes" class="choice-stack" role="radiogroup" data-i18n-aria="chatEnterTitle" aria-label="New line &amp; send in Muse chat">
+          <label class="choice-card" for="chat-mode-ctrl-enter">
+            <input id="chat-mode-ctrl-enter" type="radio" name="chat-enter-mode" value="ctrl_enter" checked>
+            <span class="choice-card-body">
+              <strong data-i18n="chatEnterCtrlTitle">Enter new line, Ctrl+Enter send</strong>
+              <span class="choice-card-desc" data-i18n="chatEnterCtrlDesc">Current PC way: press Enter for a new line, Ctrl+Enter (Cmd+Enter on macOS) to send.</span>
+            </span>
+          </label>
+          <label class="choice-card" for="chat-mode-double-enter">
+            <input id="chat-mode-double-enter" type="radio" name="chat-enter-mode" value="double_enter">
+            <span class="choice-card-body">
+              <strong data-i18n="chatEnterDoubleTitle">1x Enter new line, 2x Enter send</strong>
+              <span class="choice-card-desc" data-i18n="chatEnterDoubleDesc">Press Enter once for a new line; press Enter twice quickly to send (pause briefly for a blank line).</span>
+            </span>
+          </label>
+          <label class="choice-card" for="chat-mode-default">
+            <input id="chat-mode-default" type="radio" name="chat-enter-mode" value="default">
+            <span class="choice-card-body">
+              <strong data-i18n="chatEnterDefaultTitle">Previous way (Muse default)</strong>
+              <span class="choice-card-desc" data-i18n="chatEnterDefaultDesc">Original Muse behavior: press Enter to send immediately, Shift+Enter for a new line.</span>
+            </span>
+          </label>
+        </div>
+      </div>
       <div id="warnings"></div>
       <button type="button" class="note version-note" id="version-note"></button>
     </section>
